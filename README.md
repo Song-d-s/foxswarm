@@ -36,22 +36,9 @@
 
 Single-pass AI outputs optimize for speed and routinely ship subtle regressions: broken keyboard flows, unverified edge cases, or drifting contracts across files. `/foxswarm` turns any coding, UI/UX, video, 3D, game, or research prompt into a deterministic 3-stage pipeline that scales from 2 to 50+ parallel specialists and gates delivery on local probes and an independent Jury.
 
-```mermaid
-flowchart TD
-    P["/foxswarm Raw Prompt"] --> S1["Stage 1 · Reframe & Sharpen<br/>Vocabulary, scope & contracts"]
-    S1 --> S2["Stage 2 · Parallel Specialists (2 to 50+)<br/>Disjoint builders + 8-10 group synthesis"]
-    S2 --> S3["Stage 3 · 0-Token Preflight & Independent Jury<br/>Engineering · Design · Polish"]
-    S3 -->|"Blockers found (e.g. 81/100)"| R["Surgical Patch Round"]
-    R --> S3
-    S3 -->|"Verified (e.g. 96/100 · 0 blockers)"| OUT["Git Checkpoint Kept & Delivered"]
-
-    style P fill:#1f1912,stroke:#f5a623,stroke-width:2px,color:#f7f8fa
-    style S1 fill:#181a1f,stroke:#4a4f5c,stroke-width:1.5px,color:#f7f8fa
-    style S2 fill:#181a1f,stroke:#4a4f5c,stroke-width:1.5px,color:#f7f8fa
-    style S3 fill:#181a1f,stroke:#4a4f5c,stroke-width:1.5px,color:#f7f8fa
-    style R fill:#241b12,stroke:#e09f3e,stroke-width:1.5px,color:#f7f8fa
-    style OUT fill:#12241a,stroke:#5fb878,stroke-width:2px,color:#f7f8fa
-```
+<p align="center">
+  <img src="marketing/github/pipeline-diagram.svg" alt="FoxSwarm 3-stage pipeline: Raw Prompt into Stage 1 Reframe and Sharpen, Stage 2 Parallel Specialists (2 to 50+) with 8-10 group synthesis, and Stage 3 0-Token Preflight and Independent Jury with Surgical Patch loop and Git checkpoint delivery" width="100%" />
+</p>
 
 ### Stage 1: Reframe & Sharpen
 
