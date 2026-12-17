@@ -30,9 +30,9 @@
 
 ---
 
-## Ship 96/100, Not Draft 81
+## From First Draft to Verified Output
 
-Single-pass AI outputs often look clean at first glance while hiding edge-case bugs, broken keyboard navigation, or layout defects. Type `/foxswarm` on any coding, UI/UX, video, 3D, game, or research task: FoxSwarm sharpens your prompt, dispatches **2 to 50+ parallel specialists** across disjoint scopes, verifies real artifacts with **0-token local probes**, scores the result across **Engineering, Design, and Polish** via an independent Jury, and automatically patches blockers before finishing.
+Single-pass AI outputs often look clean at first glance while hiding edge-case bugs, broken keyboard navigation, or layout defects. Type `/foxswarm` on any coding, UI/UX, video, 3D, game, or research task: FoxSwarm sharpens your prompt, dispatches **2 to 50+ parallel specialists** across disjoint scopes, verifies real artifacts with **0-token local probes**, grades the result across **Engineering, Design, and Polish** via an independent Jury, and automatically patches blockers before delivery.
 
 <p align="center">
   <img src="marketing/twitter/01-raw-prompt-vs-foxswarm.png" alt="First pass scores 81/100. FoxSwarm ships 96." width="100%" />
