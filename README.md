@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4">
+<a href="#launch-film">
   <img src="marketing/github/readme-hero-banner.png" alt="FoxSwarm multi-stage orchestration and independent Jury verification for Antigravity" width="100%" />
 </a>
 
@@ -15,7 +15,7 @@
   <a href="https://antigravity.google">
     <img src="https://img.shields.io/badge/Built%20for-Google%20Antigravity-181A1F?style=flat-square&logo=google&logoColor=white" alt="Built for Google Antigravity" />
   </a>
-  <a href="https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4">
+  <a href="#launch-film">
     <img src="https://img.shields.io/badge/Launch%20Film-36s%20%C2%B7%201080p60-F5A623?style=flat-square&logo=youtube&logoColor=white" alt="Watch 36s Launch Film" />
   </a>
   <a href="https://github.com/YanisYK/foxswarm/actions/workflows/ci.yml">
@@ -32,9 +32,17 @@
   </a>
 </p>
 
-[Watch Launch Film (1080p60)](https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4) · [Pipeline](#the-3-stage-pipeline) · [Comparison](#single-pass-vs-foxswarm) · [Live Monitor](#live-monitor) · [Quick Start](#quick-start) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
+[Launch Film](#launch-film) · [Pipeline](#the-3-stage-pipeline) · [Comparison](#single-pass-vs-foxswarm) · [Live Monitor](#live-monitor) · [Quick Start](#quick-start) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
 </div>
+
+---
+
+## Launch Film
+
+https://github.com/user-attachments/assets/364e49e1-1603-4d43-87d5-35914cf1e40f
+
+<sub>36s · 1080p60 launch film. Full-bitrate master also available in <a href="https://github.com/YanisYK/foxswarm/releases/tag/v1.0.0">Release v1.0.0</a>.</sub>
 
 ---
 
