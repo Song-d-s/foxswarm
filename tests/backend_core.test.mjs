@@ -4155,13 +4155,17 @@ describe('FoxSwarm v33: Single-surface Dynamic Island A+E morph, 180ms hover-int
       'id="focusDetail"',
       'class="focus-rail"',
       'id="focusClock"',
-      'class="focus-open-cue"',
-      'Open chat &gt;',
     ]) {
       ok(sh.includes(tok) && bun.includes(tok), `shell.html & bundle must include ${tok}`);
     }
+    eq(sh.includes('class="focus-open-cue"'), false, 'redundant .focus-open-cue must be removed from shell.html');
+    eq(sh.includes('Open chat &gt;'), false, 'redundant Open chat cue must be removed from Dynamic Island');
+    eq(bun.includes('class="focus-open-cue"'), false, 'redundant .focus-open-cue must be absent from built bundle');
+    eq(/<section[^>]*id="focusIsland"[^>]*\stitle=/i.test(sh), false, '#focusIsland must not expose a native hover title tooltip');
+    eq(/islandEl\.title\s*=/.test(appJs), false, 'app.js must not assign islandEl.title hover tooltip');
+    eq(/badgeEl\.title\s*=/.test(appJs), false, 'app.js must not assign badgeEl.title hover tooltip');
 
-    // 2. Contracts 2-4 CSS invariants: 0 transition: all, single-surface morph, exact 14px/14px symmetry, non-selectable, static Open chat cue
+    // 2. Contracts 2-4 CSS invariants: 0 transition: all, single-surface morph, exact 14px/14px symmetry, non-selectable, clean pointer focus
     eq(/transition\s*:\s*all\b/i.test(css), false, '0 transition: all anywhere in styles.css');
     ok(/\.focus-collapse\s*\{[^}]*z-index\s*:\s*25\b/s.test(css), '.focus-collapse must establish stacking z-index above #mainPanels');
     ok(/\.focus-collapse\.is-open\s+\.focus-collapse-inner\s*\{[^}]*height\s*:\s*54px[^}]*overflow\s*:\s*visible/s.test(css), 'fixed 54px open slot (14px top + 40px pill)');
@@ -4170,10 +4174,11 @@ describe('FoxSwarm v33: Single-surface Dynamic Island A+E morph, 180ms hover-int
     ok(/#focusIsland,\s*#focusIsland\s*\*\s*\{[^}]*user-select\s*:\s*none[^}]*-webkit-user-select\s*:\s*none/s.test(css), 'non-selectable pure-click surface required');
     ok(/#focusIsland\s+img,\s*#focusIsland\s+video\s*\{[^}]*-webkit-user-drag\s*:\s*none/s.test(css), 'non-draggable media inside island');
     ok(/\.focus-tray\s*\{[^}]*grid-template-rows\s*:\s*0fr/s.test(css) && /\.focus-island\.is-expanded\s+\.focus-tray\s*\{[^}]*grid-template-rows\s*:\s*1fr/s.test(css), 'single-surface tray 0fr -> 1fr morph required');
-    ok(/\.focus-open-cue\s*\{[^}]*color\s*:\s*var\(--ar-fg\)/s.test(css), 'static monochrome .focus-open-cue required');
-    eq(/\.focus-open-cue[^\n{]*:hover|:hover[^{]*\.focus-open-cue/i.test(css), false, '.focus-open-cue must never change color on hover');
+    eq(/\.focus-open-cue\b/.test(css), false, '.focus-open-cue CSS must be removed with the redundant Dynamic Island cue');
+    ok(/\.g-node:focus,\s*\.g-node:focus-visible\s*\{\s*outline:\s*none;\s*\}/s.test(css), 'SVG graph nodes must never show browser rectangular focus frame');
+    ok(/:focus\s*\{\s*outline:\s*none;\s*\}/s.test(css), 'default browser focus rectangle must be suppressed on pointer selection');
     ok(/@media\s*\(hover:\s*hover\)[\s\S]*\.focus-island:hover\s*\{/s.test(css), 'hover rules must be gated inside @media (hover: hover)');
-    ok(/\.focus-island:focus-visible/.test(css), 'crisp :focus-visible outline required on #focusIsland');
+    ok(/\.focus-island:focus-visible/.test(css), 'keyboard :focus-visible rule preserved on #focusIsland');
     ok(/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.focus-island[\s\S]*translate3d\(-50%,\s*0,\s*0\)/s.test(css), 'reduced-motion must preserve centering');
 
     // 3. Real behavioral displayedFocusAgent click fidelity under hover dwell buffering

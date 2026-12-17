@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
@@ -34,6 +42,224 @@ jobs:
 
       - name: Run Python orchestrator & Jury test suite
         run: python skills/foxswarm/scripts/test_foxswarm.py
+
+      - name: Validate YAML files under .github/
+        run: |
+          python - << 'EOF'
+          import pathlib, sys, yaml
+
+          gh_dir = pathlib.Path(".github")
+          yaml_files = sorted(
+              p for p in gh_dir.rglob("*")
+              if p.is_file() and p.suffix.lower() in {".yml", ".yaml"}
+          )
+          if not yaml_files:
+              print("No YAML files found under .github/")
+              sys.exit(1)
+
+          errors = []
+          for p in yaml_files:
+              rel = p.as_posix()
+              try:
+                  data = yaml.safe_load(p.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  errors.append(f"Invalid YAML in {rel}: {exc}")
+                  continue
+              if not isinstance(data, dict) or not data:
+                  errors.append(f"Expected non-empty YAML mapping in {rel}")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          print(f"YAML validation passed: {len(yaml_files)} files checked under .github/.")
+          EOF
+
+      - name: Check local Markdown links
+        run: |
+          python - << 'EOF'
+          import os, pathlib, re, sys, urllib.parse
+
+          root = pathlib.Path.cwd().resolve()
+          targets = [pathlib.Path("README.md"), pathlib.Path("CONTRIBUTING.md")]
+          docs_dir = pathlib.Path("docs")
+          docs_files = sorted(docs_dir.rglob("*.md")) if docs_dir.is_dir() else []
+          targets.extend(docs_files)
+
+          def strip_code_and_comments(text: str) -> str:
+              text = text.replace("\r\n", "\n").replace("\r", "\n")
+              out = []
+              fence_char = None
+              fence_len = 0
+              for line in text.splitlines(keepends=True):
+                  stripped = line.lstrip(" ")
+                  if fence_char is None:
+                      m = re.match(r"^(`{3,}|~{3,})", stripped)
+                      if m:
+                          fence_char = m.group(1)[0]
+                          fence_len = len(m.group(1))
+                          out.append("\n")
+                          continue
+                      out.append(line)
+                  else:
+                      if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*\n?$", stripped):
+                          fence_char = None
+                          fence_len = 0
+                      out.append("\n")
+              text = "".join(out)
+              text = re.sub(r"<!--[\s\S]*?-->", lambda m: "\n" * m.group(0).count("\n"), text)
+              res = []
+              i, n = 0, len(text)
+              while i < n:
+                  if text[i] == "`":
+                      j = i
+                      while j < n and text[j] == "`":
+                          j += 1
+                      ticks = text[i:j]
+                      end = text.find(ticks, j)
+                      while end != -1 and (
+                          (end > j and text[end - 1] == "`")
+                          or (end + len(ticks) < n and text[end + len(ticks)] == "`")
+                      ):
+                          end = text.find(ticks, end + 1)
+                      if end != -1 and "\n\n" not in text[j:end]:
+                          res.append("".join("\n" if ch == "\n" else " " for ch in text[i : end + len(ticks)]))
+                          i = end + len(ticks)
+                          continue
+                      res.append(ticks)
+                      i = j
+                  else:
+                      res.append(text[i])
+                      i += 1
+              return "".join(res)
+
+          def extract_inline_links(text: str):
+              links = []
+              n = len(text)
+              i = 0
+              while i < n - 1:
+                  if text[i] == "]" and text[i + 1] == "(" and (i == 0 or text[i - 1] != "\\"):
+                      depth = 1
+                      k = i - 1
+                      found_open = False
+                      while k >= 0:
+                          if k > 0 and text[k - 1] == "\n" and text[k] == "\n":
+                              break
+                          if text[k] == "]" and (k == 0 or text[k - 1] != "\\"):
+                              depth += 1
+                          elif text[k] == "[" and (k == 0 or text[k - 1] != "\\"):
+                              depth -= 1
+                              if depth == 0:
+                                  found_open = True
+                                  break
+                          k -= 1
+                      if found_open:
+                          pos = i + 2
+                          while pos < n and text[pos] in " \t":
+                              pos += 1
+                          dest = ""
+                          if pos < n and text[pos] == "<":
+                              end = text.find(">", pos + 1)
+                              if end != -1 and "\n" not in text[pos + 1 : end]:
+                                  dest = text[pos + 1 : end]
+                                  pos = end + 1
+                          else:
+                              start = pos
+                              paren_depth = 0
+                              while pos < n:
+                                  ch = text[pos]
+                                  if ch in " \t\n":
+                                      break
+                                  if ch == "(":
+                                      paren_depth += 1
+                                  elif ch == ")":
+                                      if paren_depth == 0:
+                                          break
+                                      paren_depth -= 1
+                                  pos += 1
+                              dest = text[start:pos]
+                          if dest:
+                              tail_end = text.find("\n\n", pos)
+                              close_paren = text.find(")", pos, tail_end if tail_end != -1 else n)
+                              if close_paren != -1:
+                                  line_no = text.count("\n", 0, i) + 1
+                                  links.append((line_no, dest))
+                  i += 1
+              return links
+
+          def extract_links(text: str):
+              cleaned = strip_code_and_comments(text)
+              links = extract_inline_links(cleaned)
+              ref_re = re.compile(
+                  r"""^[ ]{0,3}\[(?!\^)[^\]]+\]:[ \t]*(?:<([^>\n]+)>|([^\s]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$""",
+                  re.MULTILINE,
+              )
+              for m in ref_re.finditer(cleaned):
+                  dest = m.group(1) or m.group(2)
+                  line_no = cleaned.count("\n", 0, m.start()) + 1
+                  links.append((line_no, dest))
+              for tm in re.finditer(r"<(?:a|img|source|video)\b[^>]*>", cleaned, re.IGNORECASE | re.DOTALL):
+                  tag = tm.group(0)
+                  line_no = cleaned.count("\n", 0, tm.start()) + 1
+                  for am in re.finditer(r"""\b(?:href|src|poster)\s*=\s*(?:"([^"]+)"|'([^']+)')""", tag, re.IGNORECASE):
+                      links.append((line_no, am.group(1) or am.group(2)))
+                  for sm in re.finditer(r"""\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')""", tag, re.IGNORECASE):
+                      raw_set = sm.group(1) or sm.group(2)
+                      for item in raw_set.split(","):
+                          token = item.strip().split()
+                          if token:
+                              links.append((line_no, token[0]))
+              return links
+
+          def exists_exact(base: pathlib.Path, candidate: pathlib.Path) -> bool:
+              norm = pathlib.Path(os.path.normpath(str(candidate)))
+              if not norm.exists():
+                  return False
+              try:
+                  rel_parts = norm.relative_to(base).parts
+              except ValueError:
+                  return False
+              cur = base
+              for part in rel_parts:
+                  if part not in {e.name for e in cur.iterdir()}:
+                      return False
+                  cur = cur / part
+              return True
+
+          external_re = re.compile(r"^(?:https?|mailto|tel|data|javascript|ftp):", re.IGNORECASE)
+          errors = []
+          checked_links = 0
+          checked_files = 0
+
+          if not docs_files:
+              errors.append("No Markdown files found under docs/")
+
+          for md_path in targets:
+              rel_md = md_path.as_posix()
+              if not md_path.is_file():
+                  errors.append(f"Missing required Markdown file: {rel_md}")
+                  continue
+              checked_files += 1
+              content = md_path.read_text(encoding="utf-8")
+              for line_no, raw_target in extract_links(content):
+                  target = raw_target.strip()
+                  if not target or target.startswith(("#", "//")) or external_re.match(target):
+                      continue
+                  path_part = urllib.parse.unquote(target.split("#", 1)[0].split("?", 1)[0])
+                  if not path_part:
+                      continue
+                  checked_links += 1
+                  if path_part.startswith("/"):
+                      candidate = root / path_part.lstrip("/")
+                  else:
+                      candidate = root / md_path.parent / path_part
+                  if not exists_exact(root, candidate):
+                      errors.append(f"{rel_md}:{line_no}: broken local link '{raw_target}'")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          print(f"Markdown link check passed: {checked_files} files scanned, {checked_links} local links verified.")
+          EOF
 
       - name: Static portability & dash hygiene check
         run: |

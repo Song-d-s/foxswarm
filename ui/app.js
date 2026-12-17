@@ -1974,7 +1974,7 @@
 
     const islandEl = $('focusIsland');
     if (islandEl) {
-      islandEl.title = payload.ariaLabel;
+      islandEl.removeAttribute('title');
       islandEl.setAttribute('aria-label', payload.ariaLabel);
       if (payload.agentId) islandEl.dataset.agentId = payload.agentId;
       else delete islandEl.dataset.agentId;
@@ -2010,11 +2010,7 @@
       badgeEl.textContent = badgeText;
       badgeEl.classList.toggle('hidden', !badgeText);
       badgeEl.setAttribute('aria-hidden', String(!badgeText));
-      if (payload.activeCount > 1) {
-        badgeEl.title = `${payload.activeCount} active agents`;
-      } else {
-        badgeEl.removeAttribute('title');
-      }
+      badgeEl.removeAttribute('title');
     }
     const clkEl = $('focusClock');
     if (clkEl) {
@@ -4384,8 +4380,9 @@
         setFocusIslandExpanded(false);
       }
     });
-    focusIslandEl.addEventListener('click', () => {
+    focusIslandEl.addEventListener('click', (e) => {
       cancelFocusEnterTimer();
+      if (e.detail > 0) focusIslandEl.blur();
       openFocusIslandAgent();
     });
     focusIslandEl.addEventListener('keydown', (e) => {
@@ -4405,6 +4402,32 @@
       }
     });
   }
+
+  // Only reveal keyboard focus rings during actual keyboard navigation, never on pointer selection
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (
+        e.key === 'Tab' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'Home' ||
+        e.key === 'End'
+      ) {
+        document.documentElement.classList.add('is-kbd-nav');
+      }
+    },
+    true
+  );
+  document.addEventListener(
+    'pointerdown',
+    () => {
+      document.documentElement.classList.remove('is-kbd-nav');
+    },
+    true
+  );
 
   document.addEventListener('click', (e) => {
     // Explicit "Open chat" opens the real Antigravity conversation (or falls back to agent drawer outside Sidecar)
@@ -4437,7 +4460,7 @@
         state.overviewFilter = nextF;
         state.lastMembersHtml = '';
         renderMembersTab(state.snap);
-        document.querySelector(`[data-overview-filter="${CSS.escape(nextF)}"]`)?.focus();
+        if (e.detail === 0) document.querySelector(`[data-overview-filter="${CSS.escape(nextF)}"]`)?.focus();
       }
       return;
     }
@@ -4446,7 +4469,7 @@
       state.overviewFilter = 'all';
       state.lastMembersHtml = '';
       renderMembersTab(state.snap);
-      document.querySelector('[data-overview-filter="all"]')?.focus();
+      if (e.detail === 0) document.querySelector('[data-overview-filter="all"]')?.focus();
       return;
     }
 
@@ -4458,7 +4481,7 @@
         state.overviewGroupsOpen[wKey] = !wasOpen;
         state.lastMembersHtml = '';
         renderMembersTab(state.snap);
-        document.querySelector(`[data-toggle-wave="${CSS.escape(wKey)}"]`)?.focus();
+        if (e.detail === 0) document.querySelector(`[data-toggle-wave="${CSS.escape(wKey)}"]`)?.focus();
       }
       return;
     }
@@ -4479,7 +4502,7 @@
       }
       state.lastMembersHtml = '';
       renderMembersTab(state.snap);
-      document.querySelector('[data-toggle-all-waves]')?.focus();
+      if (e.detail === 0) document.querySelector('[data-toggle-all-waves]')?.focus();
       return;
     }
 
@@ -4488,7 +4511,7 @@
       state.juryHistoryOpen = !state.juryHistoryOpen;
       state.lastJuryHistorySig = '';
       renderJuryHistoryBubble(state.snap);
-      document.querySelector('[data-toggle-jury-history]')?.focus();
+      if (e.detail === 0) document.querySelector('[data-toggle-jury-history]')?.focus();
       return;
     }
 
@@ -4500,7 +4523,7 @@
         state.juryHistoryRunOpen[rKey] = !wasOpen;
         state.lastJuryHistorySig = '';
         renderJuryHistoryBubble(state.snap);
-        document.querySelector(`[data-toggle-jury-history-run="${CSS.escape(rKey)}"]`)?.focus();
+        if (e.detail === 0) document.querySelector(`[data-toggle-jury-history-run="${CSS.escape(rKey)}"]`)?.focus();
       }
       return;
     }

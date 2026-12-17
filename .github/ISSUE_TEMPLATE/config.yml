@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Architecture Documentation
+    url: https://github.com/YanisYK/foxswarm/blob/main/docs/ARCHITECTURE.md
+    about: Inspect the FoxSwarm plugin architecture (Skill, Sidecar Aux Pane, Global MCP App, and Shared Core).
+  - name: Workflow Stages Reference
+    url: https://github.com/YanisYK/foxswarm/blob/main/docs/WORKFLOW_STAGES.md
+    about: Review how FoxSwarm coordinates parallel specialists, synthesis, and independent Jury review.
+  - name: Contributing Guidelines
+    url: https://github.com/YanisYK/foxswarm/blob/main/CONTRIBUTING.md
+    about: Read local setup instructions, coding conventions, and pull request verification requirements.
+  - name: Report a Security Vulnerability
+    url: https://github.com/YanisYK/foxswarm/security/advisories/new
+    about: Privately disclose security vulnerabilities through GitHub Security Advisories instead of public issues.

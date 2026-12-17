@@ -1,0 +1,312 @@
+# FoxSwarm Architecture
+
+FoxSwarm is a native Antigravity plugin that combines an adaptive multi-agent orchestration engine with a read-only, real-time monitoring UI across two native host surfaces: the Right Side Aux Pane (`Sidecar`) and the Full-Screen Left Sidebar (`MCP App`).
+
+The architecture enforces a strict separation between the **write-side orchestration plane** (Python workflow engine executing inside Antigravity `run_workflow`) and the **read-only observation plane** (Node.js shared engine powering both the HTTP sidecar and stdio MCP App).
+
+---
+
+## System Topology
+
+```mermaid
+flowchart LR
+  subgraph Host["Antigravity Host"]
+    Chat["Main Conversation"]
+    AuxPane["Right Aux Pane (Sidecar WebView)"]
+    GlobalApp["Left Sidebar Global View (MCP App Iframe)"]
+    Brain["~/.gemini/antigravity/brain/{convId}/transcript.jsonl"]
+    Meta["annotations/*.pbtxt + conversation_summaries.db"]
+  end
+
+  subgraph WritePlane["Orchestration Plane (Python stdlib)"]
+    Skill["skills/foxswarm/SKILL.md"]
+    WF["scripts/foxswarm_workflow.py"]
+    Core["scripts/foxswarm_core.py"]
+    Studios["studios/studio_profiles.json"]
+    GitSafe["Isolated GIT_INDEX_FILE + Non-Git Backups"]
+  end
+
+  subgraph RunStore["Portable Run State (~/.gemini/foxswarm/)"]
+    Runs["runs/{run_id}/ (live_events.jsonl, arena_state.json, brief.md, tracks/)"]
+    Latest["runs/latest_run.json"]
+    Mem["memory/lessons_learned.md"]
+  end
+
+  subgraph ReadPlane["Read-Only Observation Plane (Node.js ESM)"]
+    Backend["shared/backend_core.mjs"]
+    Sidecar["sidecars/foxswarm/main.mjs (HTTP / sidecar_sdk)"]
+    McpSrv["mcp/foxswarm_app_server.mjs (MCP stdio)"]
+    Bundle["ui/foxswarm.html (Offline MCP App Bundle)"]
+  end
+
+  Chat -->|"run_workflow"| WF
+  Skill -.->|"dispatch contract"| Chat
+  WF --> Core
+  Core --> Studios
+  Core --> GitSafe
+  WF -->|"append JSONL + atomic checkpoints"| Runs
+  WF -->|"atomic pointer"| Latest
+  WF -->|"domain lessons"| Mem
+
+  Runs -->|"read-only (statKey cached)"| Backend
+  Latest -->|"read-only"| Backend
+  Brain -->|"read-only (head/tail bounded)"| Backend
+  Meta -->|"read-only (pbtxt + node:sqlite)"| Backend
+
+  Backend --> Sidecar
+  Backend --> McpSrv
+  Sidecar -->|"HTTP GET + ETag polling"| AuxPane
+  McpSrv -->|"ui://foxswarm/app.html + callServerTool"| GlobalApp
+  Bundle -.->|"served by"| McpSrv
+```
+
+---
+
+## Repository Component Map
+
+| Path | Runtime / Stack | Role |
+| --- | --- | --- |
+| `plugin.json` | Antigravity manifest | Registers plugin identity (`foxswarm`, v1.0.0), icon (`assets/logo.svg`), and suggested prompts. |
+| `mcp_config.json` | Antigravity MCP config | Registers the stdio MCP App server (`node ${PLUGIN_ROOT}/mcp/foxswarm_app_server.mjs`). |
+| `package.json` | Node.js ESM (`"type": "module"`) | Declares only two runtime dependencies: `@modelcontextprotocol/sdk` and `@modelcontextprotocol/ext-apps`. |
+| `skills/foxswarm/SKILL.md` | Agent skill prompt | Defines `/foxswarm` activation, same-conversation follow-up continuity, Turn-1 launch plan, and `run_workflow` defaults. |
+| `skills/foxswarm/scripts/foxswarm_workflow.py` | Python 3 stdlib (`run_workflow`) | Async 4-stage pipeline (Stage 0 to Stage 3), watchdog execution, Jury rounds, rollback, and final telemetry output. |
+| `skills/foxswarm/scripts/foxswarm_core.py` | Python 3 stdlib (zero third-party deps) | Pure-Python core library: studio detection, ecosystem auto-discovery, RAM wave sizing, 0-token preflight probes, dual score caps, Git checkpoints, non-Git backups, and memory persistence. |
+| `skills/foxswarm/studios/studio_profiles.json` | JSON (`schema_version: "5.5"`) | Declarative registry of 7 domain studio profiles with detection keywords, workspace signals, skills/MCP mappings, quality gates, rubrics, and anti-patterns. |
+| `shared/backend_core.mjs` | Node.js ESM + built-in `node:sqlite` | Read-only run indexer, transcript parser, conversation-scoped snapshot builder, continuous multi-run merger, Jury pillar aggregator, and safe artifact reader. |
+| `sidecars/foxswarm/main.mjs` & `sidecar.json` | Node.js ESM + `sidecar_sdk` | RAM-preloaded Sidecar HTTP server powering the Aux Pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) plus `--standalone` HTTP server for local QA. |
+| `mcp/foxswarm_app_server.mjs` | Node.js ESM + MCP SDK | Stdio MCP server exposing `open_foxswarm` (global sidebar entrypoint), `ui://foxswarm/app.html`, and 5 app-only read-only tools. |
+| `ui/shell.html`, `ui/app.js`, `ui/graph.js`, `ui/styles.css` | Vanilla JS / CSS / SVG | 4-tab live monitor (`Overview`, `Members`, `Graph`, `Jury`), Dynamic Island activity pill, and dual `Steps`/`Network` SVG graph engine. |
+| `ui/bridge_entry.mjs` & `ui/build_ui.mjs` | Bun bundler + `@modelcontextprotocol/ext-apps` | Dual-transport runtime bridge (`window.ArenaBridge`) and build script producing the single-file offline `ui/foxswarm.html` bundle under a 4 MiB ceiling. |
+
+---
+
+## 1. Adaptive Skill and Orchestration Engine
+
+### Entrypoint and Zero-Dependency Core Loading
+
+When a user triggers `/foxswarm`, the host orchestrator emits an uncollapsed launch plan with a direct `[Open FoxSwarm](sidecar://foxswarm/foxswarm/)` link and calls `run_workflow` in the same assistant turn (`t=0s`) pointing to `skills/foxswarm/scripts/foxswarm_workflow.py`.
+
+`foxswarm_workflow.py` dynamically resolves and loads `foxswarm_core.py` via `importlib.util.spec_from_file_location` with zero hardcoded user paths, checking in order:
+1. Explicit workflow overrides: `args["foxswarm_core_path"]`, `args["arena_core_path"]`, or `FOXSWARM_CORE_PATH`.
+2. Sibling file beside `foxswarm_workflow.py` (`foxswarm_core.py` or legacy `arena_core.py`).
+3. Standard plugin and global skill directories under `~/.gemini/config/plugins/*/skills/foxswarm/scripts/` and `~/.gemini/config/skills/foxswarm/scripts/`.
+
+`foxswarm_core.py` uses only the Python standard library (`ast`, `ctypes`, `difflib`, `fnmatch`, `importlib`, `json`, `os`, `pathlib`, `re`, `shutil`, `subprocess`, `tempfile`, `unicodedata`). Opportunistic tools (`ruff`, `playwright`, `ffmpeg`, `ffprobe`, `PIL`) are detected dynamically and degrade cleanly when absent.
+
+### Portable Storage and Environment Overrides
+
+All mutable workflow state lives outside the target repository under `~/.gemini/foxswarm/` by default, preventing workspace pollution and keeping `git status` clean. Every path supports an environment variable override:
+
+| Variable | Default Location | Purpose |
+| --- | --- | --- |
+| `FOXSWARM_ROOT` | Parent of `scripts/` | Skill root containing `studios/studio_profiles.json`. |
+| `FOXSWARM_DATA_DIR` | `~/.gemini/foxswarm` | Root directory for runs and persistent memory. |
+| `FOXSWARM_RUNS_DIR` | `<FOXSWARM_DATA_DIR>/runs` | Per-run telemetry, checkpoints, briefs, tracks, and backups. |
+| `FOXSWARM_MEMORY_FILE` | `<FOXSWARM_DATA_DIR>/memory/lessons_learned.md` | Domain-tagged lessons carried across runs. |
+| `FOXSWARM_BRAIN_DIR` | `~/.gemini/antigravity/brain` | Antigravity conversation logs for live transcript correlation. |
+| `FOXSWARM_SKILLS_ROOT` | `~/.gemini/config/skills` | Global skills directory scanned during Stage 0 discovery. |
+| `FOXSWARM_SKILLS_INDEX` | Sibling `skills_index.md` (optional) | Fallback skill index if dynamic scan returns empty. |
+| `FOXSWARM_PLUGINS_DIR` | `~/.gemini/config/plugins` | Enabled plugins scanned for skills and MCP definitions. |
+| `FOXSWARM_MCP_REGISTRY` | `~/.gemini/mcp-servers/mcp-lazy-gateway/data/registry.json` | Optional lazy-gateway registry (silently skipped if absent). |
+| `FOXSWARM_PREFS_FILE` | `<pluginRoot>/.cache/ui_prefs.json` | Cross-conversation UI preference persistence (`ARENA_PREFS_FILE` alias). |
+
+### On-Disk Run Layout
+
+Each workflow execution allocates a unique `run_id` formatted as `YYYYMMDD_HHMMSS_<task_slug>_<4-hex>` (`create_run_id`) and writes structured artifacts into `<FOXSWARM_RUNS_DIR>/<run_id>/`:
+
+```text
+~/.gemini/foxswarm/
+├── memory/
+│   └── lessons_learned.md          # Domain-tagged persistent lessons (max 12/studio, 60 total)
+└── runs/
+    ├── latest_run.json             # Atomic pointer updated at run start, goal update, and completion
+    └── <run_id>/
+        ├── live_events.jsonl       # Append-only telemetry stream consumed by the live UI
+        ├── arena_state.json        # Atomic crash-safe checkpoint (Stage 1, Stage 2, every Stage 3 round)
+        ├── brief.md                # Full project dossier (optional deep reference for sub-agents)
+        ├── tracks/                 # Lossless disk handoffs (track_*.md, group_p*_g*.md, champion_r*.md)
+        ├── visual_ab/              # Optional headless PNG A/B variants (stored outside target repo)
+        └── backups/                # Non-Git file snapshots (pre_run_disjoint/, round_<n>/)
+```
+
+`save_checkpoint()` writes `arena_state.json` atomically via `tempfile.mkstemp` + `os.replace` (`_atomic_write_text`) and calls `prune_old_runs(max_runs=20)` so disk usage remains bounded.
+
+### Live Event Protocol (`live_events.jsonl`)
+
+Every line in `live_events.jsonl` is compact, dash-sanitized JSON (`{"ts": "<UTC ISO ms>", "run_id": "...", "type": "...", "data": {...}}`). The engine emits 13 event types:
+
+- Lifecycle: `run_started`, `phase_started`, `goal_updated`, `plan_ready`, `run_finished`
+- Worker execution: `wave_progress`, `agent_started`, `agent_finished`, `agent_stalled`
+- Steering and verification: `followup_injected`, `ab_decision`, `preflight_done`, `round_judged`
+
+### Resilience, Worker Routing, and Anti-Hang Watchdog
+
+`safe_run_agent()` and `safe_call_stateful_agent()` wrap every Antigravity `agent(...)` invocation with four resilience layers:
+
+1. **Worker Type Routing (`resolve_worker_type_name`)**: Routes read-only intermediate group synthesis (`stage_2_semi`) to the sandboxed `research` agent type whenever no write or external access is required; automatically falls back once to `self` if the host harness rejects `type_name`.
+2. **Workspace Fallback (`is_workspace_share_error`)**: If an isolated `share` workspace cannot be provisioned (for example, unsupported worktree or non-Git folder), retries once on `inherit` with explicit patch-only instructions so shared files are never edited concurrently.
+3. **Transient Transport Retry (`is_transient_transport_error`)**: Retries transient network/API faults (HTTP 404/429/500/502/503/504, rate limits, connection resets, deadline exceeded) up to `2` times with exponential backoff (`2s`, `4s`).
+4. **Active Stall Watchdog (`await_with_stall_watchdog`)**: Polls the in-flight worker's `transcript.jsonl` file signature `(st_mtime_ns, st_size)` via `find_agent_transcript_file` (resolved by `conversation_id` or `[ARENA_TAG run=<run_id> agent=<agent_key>]` header scan) every `10.0s` (clamped to `<= stall_timeout_s / 3.0`).
+
+| Phase | Standard Stall Timeout | Standard Hard Timeout | Heavy Media (`video_motion` / `3d_webgl`) Stall | Heavy Media Hard |
+| --- | --- | --- | --- | --- |
+| `judge` | `240s` | `480s` | `240s` | `480s` |
+| `stage_1` / `director` / `grounding` | `300s` | `600s` | `300s` | `600s` |
+| `semi` (Group Synthesis) | `360s` | `900s` | `360s` | `900s` |
+| `compete` / `improve` | `420s` | `1500s` | `600s` | `2400s` |
+| `synth` / `visual_ab` | `480s` | `1800s` | `660s` | `2700s` |
+| Default fallback | `360s` | `1200s` | `360s` | `1200s` |
+
+When an agent exceeds its stall or hard ceiling, `AgentStallError` cancels the hung coroutine cleanly, emits `agent_stalled`, and (when `recover_on_stall=True`) runs at most `1` focused recovery attempt at `0.75x` tightened timeout ceilings. If recovery also fails, peer waves continue unblocked and the incomplete track is explicitly handed to the Lead Integrator for direct takeover.
+
+All local probe subprocesses execute through `run_subprocess_bounded()` with `CREATE_NO_WINDOW` on Windows and guaranteed process-tree termination on timeout (`taskkill /F /T /PID` on Windows plus `proc.kill()`), preventing visible pop-up windows or orphaned child processes.
+
+---
+
+## 2. Sidecar HTTP Server (`sidecars/foxswarm/`)
+
+`sidecars/foxswarm/main.mjs` runs in two modes from the same route handlers:
+- **Native Antigravity Sidecar mode (default)**: Imports `SidecarApp` and `Response` from `sidecar_sdk`, configured by `sidecars/foxswarm/sidecar.json` (`restart_policy: "always"`, `has_web_ui: true`, `agent_permissions.allows_user_interactions: false`, and `views[0].entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE"`).
+- **Standalone HTTP mode**: `node sidecars/foxswarm/main.mjs --standalone --port 4389` binds a standard Node.js `http.createServer` instance on `127.0.0.1` for isolated local QA and visual captures.
+
+### Zero-I/O Static RAM Preloading
+
+At startup, `buildStaticAssets()` reads `ui/shell.html`, `ui/styles.css`, `ui/graph.js`, `ui/app.js`, `assets/logo.svg`, and every `.webp` / `.webm` mascot sprite under `assets/mascots/` into an in-memory `Map` once, computes an 8-character SHA-1 asset version (`window.__ARENA_ASSET_VER__`), exposes available animated `.webm` keys (`window.__ARENA_VIDEO_MASCOTS__`), and pre-warms both `ensureSqliteReady()` and `listRuns()`.
+
+Versioned static assets (`/styles.css`, `/graph.js`, `/app.js`, `/mascots/*`) are served from RAM with `Cache-Control: public, max-age=31536000, immutable`. In native Sidecar mode, `/` injects `<script src="/preload.js"></script>` so `window.sidecar` is available synchronously before application scripts run.
+
+### HTTP API Routes and Adaptive ETag Transport
+
+All API endpoints are read-only HTTP `GET` routes with `Cache-Control: no-store` (except `/api/prefs`, which updates synced UI display toggles):
+
+| Route | Query Parameters | Response |
+| --- | --- | --- |
+| `GET /api/health` | None | `{"ok":true,"service":"foxswarm"}` |
+| `GET /api/runs` | `convId` (or `conversationId`), `strict` (`1`/`true`) | `{ runs, conversationId, rootConversationId, chatTitle, scoped, uiPrefs }` |
+| `GET /api/run` | `runId` (required), `etag` (optional), `demoStep` (optional) | Full snapshot with composite `etag` and `ui_prefs`, or `{"unchanged":true}` on ETag hit (404 `run_not_found` if missing). |
+| `GET /api/chat` | `runId`, `agentId`, `convId` | Plain-English translated timeline events and current activity for the target agent transcript. |
+| `GET /api/artifact` | `runId`, `artifactId` | Binary image response (`image/png`, `image/webp`, `image/svg+xml`, etc.) or 404 `artifact_not_found`. |
+| `GET /api/prefs` | Optional `showSubagents`, `focusMode`, `hideInactive`, `graphView` (`steps`/`network`) | Reads or atomically updates synced UI preferences and returns `{ prefs }`. |
+
+**Transport Design Note (Adaptive ETag Polling vs SSE):** FoxSwarm does **not** open persistent Server-Sent Events (`EventSource`) or WebSocket streams. Instead, the workflow engine appends events to `live_events.jsonl` on disk, and the UI controller (`ui/app.js`) runs adaptive polling against `/api/run?etag=...` (or `foxswarm_get_run` over MCP stdio):
+- **Active cadence**: `800 ms` while a run or any agent is `running` (or immediately on window focus).
+- **Idle cadence**: `2500 ms` once finished, cancelled, or idle.
+- **Zero-waste diffing**: Every snapshot carries a composite ETag `${snap.etag}|p${prefs.updatedAt}`. When neither run files, transcripts, nor preferences changed, the backend returns `{"unchanged":true}` in under 1 ms and the frontend skips DOM reconciliation entirely.
+
+Using identical request/response semantics with composite ETag short-circuiting avoids stale streaming sockets across sidecar reloads and keeps the Sidecar HTTP transport 100% parity-aligned with the MCP App stdio transport.
+
+---
+
+## 3. Global MCP App Server and Offline UI Bundle
+
+### Stdio MCP App Server (`mcp/foxswarm_app_server.mjs`)
+
+Registered in `mcp_config.json`, the MCP App server runs over `StdioServerTransport` using `@modelcontextprotocol/sdk` and serves the full-screen left-sidebar view without duplicating the Sidecar's right-pane entry (`aux_pane` is intentionally omitted here).
+
+- **Resource (`ListResources` / `ReadResource`)**: Exposes `ui://foxswarm/app.html` (`mimeType: text/html;profile=mcp-app`, `_meta.ui.prefersBorder: false`), reading `ui/foxswarm.html` with `mtimeMs` caching.
+- **Public Global Tool**: `open_foxswarm` (optional `runId`), carrying `_meta.ui.resourceUri = "ui://foxswarm/app.html"` and `_meta["com.google.antigravity/ui"].entrypoints = [{ type: "global", title: "FoxSwarm" }]`.
+- **App-Only Read-Only Tools (`_meta.ui.visibility: ["app"]`)**:
+  - `foxswarm_list_runs` (`convId`, `strict`)
+  - `foxswarm_get_run` (`runId`, `etag`, `demoStep`)
+  - `foxswarm_get_chat` (`runId`, `agentId`, `convId`)
+  - `foxswarm_get_artifact` (`runId`, `artifactId`, returns a base64 `dataUri` instead of raw bytes)
+  - `foxswarm_prefs` (`showSubagents`, `focusMode`, `hideInactive`, `graphView`)
+
+### Single-File Offline Bundle (`ui/build_ui.mjs`)
+
+Because MCP App HTML resources run in sandboxed iframes without external network access and are subject to SEP-1865 resource size limits (10 MiB protocol cap), `ui/build_ui.mjs` compiles a self-contained offline bundle into `ui/foxswarm.html`:
+
+1. Bundles and minifies `ui/bridge_entry.mjs` (containing `@modelcontextprotocol/ext-apps`) via `bun build --bundle --minify --target=browser`.
+2. Sanitizes all embedded scripts against `</script>` breakouts and forbidden long dashes (`\u2013`, `\u2014`).
+3. Packs all 12 awake mascot sprites and 11 dedicated sleeping sprites (`23` total WebP entries) into `window.ARENA_MASCOTS`, while leaving `window.ARENA_MASCOT_VIDEOS = {}` (zero base64 `.webm` videos).
+4. Runs `extractFirstWebpFrame()` on each RIFF/WEBP buffer to extract lossless Frame 0 (preserving canvas dimensions, ICC profile, and alpha channel, setting single-pass static playback) so the entire HTML bundle remains strictly below the **4 MiB hard ceiling** (`MAX_BUNDLE_BYTES`). On-disk animated `.webp` and `.webm` files stay untouched for live serving by the Sidecar HTTP server.
+
+### Dual-Transport Runtime Bridge (`ui/bridge_entry.mjs`) and Frontend (`ui/`)
+
+`window.ArenaBridge.init()` selects the fastest available transport automatically:
+1. **Sidecar HTTP (`0 ms`)**: Detects `window.sidecar` injected by `/preload.js`, routes API requests through `window.sidecar.fetch`, and enables native one-click conversation navigation via `window.sidecar.ui.toggleConversation(convId)`.
+2. **Standalone HTTP (`0 ms`)**: Detects `http:`/`https:` origin and uses standard `fetch`.
+3. **MCP App Iframe**: Connects via `@modelcontextprotocol/ext-apps` `App` over `postMessage` (`1500 ms` connect timeout), applies host theme/variables/fonts via `applyDocumentTheme`, `applyHostStyleVariables`, and `applyHostFonts`, and routes calls through `mcpApp.callServerTool(...)`.
+
+The UI (`ui/shell.html`, `ui/app.js`, `ui/graph.js`) implements:
+- **Strict per-conversation scoping**: Passes `strict=1` with `window.sidecar.conversationId` (or `?conversationId=`). Conversations without FoxSwarm activity display a calm sleeping-fox empty state and never leak agents from unrelated chats.
+- **Dynamic Island (`#focusIslandShell`)**: Single-surface activity indicator below the tab bar that reveals live agent status, animated mascot media (automatically paused when hidden or off-tab), and one-click chat access.
+- **4 Synchronized Tabs**:
+  - `Overview`: Reformulated goal card (with queued mid-run follow-ups), Jury score hero card, and grouped agent status list (`Orchestrator`, `Active`, `Planned`, collapsible `Inactive`).
+  - `Members`: Complete team directory with filters and compact wave accordions.
+  - `Graph`: Interactive SVG renderer (`ui/graph.js`) supporting `Steps` (5-lane constellation: `Prep`, `Tracks`, `Groups`, `Champion`, `Jury`) and `Network` (radial hub-and-spoke topology with exchange counters), playback timeline scrubbing, `Current`/`History` scope toggle, `Hide inactive` live filter, and `prefers-reduced-motion` compliance.
+  - `Jury`: Output Quality summary card with 3 pillar bars (`Engineering`, `Design`, `Polish`), chronological round/verdict timeline, verified artifact previews, and collapsible `Previous jury runs` archive.
+
+---
+
+## 4. Shared Read-Only Transcript and Run Engine (`shared/backend_core.mjs`)
+
+`shared/backend_core.mjs` is the single source of truth shared by both `sidecars/foxswarm/main.mjs` and `mcp/foxswarm_app_server.mjs`. Outside of atomic UI preference writes to `.cache/ui_prefs.json`, it operates strictly read-only.
+
+### Data Sources and `statKey` Caching
+
+1. **Run Directories (`resolveRunsDirs`)**: Checks `FOXSWARM_RUNS_DIR` / `ARENA_RUNS_DIR`, or searches `~/.gemini/foxswarm/runs`, `<pluginRoot>/skills/foxswarm/runs`, `~/.gemini/config/skills/foxswarm/runs`, and legacy `max-quality-arena` directories.
+2. **Agent Transcripts (`BRAIN_DIR`)**: Reads `~/.gemini/antigravity/brain/<convId>/.system_generated/logs/transcript.jsonl`.
+3. **Conversation Titles (`getConversationTitle`)**: Checks `<appData>/annotations/<convId>.pbtxt` first (decoding octal UTF-8 escape sequences via `decodePbtxtString` so live renames appear immediately), falling back to a read-only `node:sqlite` (`DatabaseSync(..., { readOnly: true })`) query on `<appData>/conversation_summaries.db`.
+
+Every file-backed read is keyed by `statKey(path)` (`${mtimeMs}:${size}`) across dedicated in-memory caches (`_liveEventsCache`, `_arenaStateCache`, `_transcriptCache`, `_snapshotCache`, `_brainHeadCache`, `_continuousChatCache`, `_runsListCache`, `_convTitleCache`). Large transcripts (> 4 MiB) are read via bounded tail slices (`readTailBytes`, 2 MiB) and brain discovery scans only the first 128 KB (`readHeadBytes`) once per modification, keeping hot refreshes below 1 ms.
+
+### Deterministic Transcript Correlation
+
+`attachBrainConversationIds()` links every FoxSwarm worker and judge card to its real Antigravity sub-agent conversation so clicking any agent opens its live transcript or native conversation pane:
+1. **Primary (Deterministic, In-Flight Safe)**: Matches the trailing `[ARENA_TAG run=<run_id> agent=<agent_key>]` header injected by `foxswarm_core.attach_arena_tag()` into every sub-agent prompt.
+2. **Secondary (Legacy Fallback)**: Matches sub-agent prompts within the run's time window using primary task tokens and role signatures, preventing cross-project bleed.
+
+`readAgentTranscript()` translates raw `USER_INPUT`, `PLANNER_RESPONSE` (thinking, tool calls via `translateToolCall`, final responses), and `GENERIC` tool outputs into clean English activity timelines with all long dashes stripped.
+
+### Snapshot Resolution Modes (`getRunSnapshot`)
+
+| `runId` Format | Resolver | Behavior |
+| --- | --- | --- |
+| `chat_<rootConvId>` | `buildContinuousChatSnapshot` | Merges multiple sequential `/foxswarm` runs inside one conversation into a continuous timeline: merges agents, cumulative `experiment_log`, board posts, and artifacts, while keeping live status and active Jury verdicts scoped strictly to the latest run and archiving earlier runs in `previous_jury_runs`. |
+| `<run_id>` | `buildRawRunSnapshot` + `overlayLiveParentChat` | Builds a single-run snapshot from `live_events.jsonl`, `arena_state.json`, and correlated brain transcripts, then overlays live parent-chat cancellation and mid-run queued follow-ups. |
+| `live_<convId>` | `buildLiveConversationSnapshot` | Live fallback when `/foxswarm` activity is detected in the parent transcript (`conversationHasFoxSwarmActivity`) before `run_started` hits disk. |
+| `demo_live_studio` | `buildDemoRunSnapshot` | Built-in offline demo snapshot supporting `demoStep` playback for UI testing. |
+
+### Read-Only Engine Security Invariants
+
+- **Strict Identifier Validation**: `isValidRunId` (`/^[A-Za-z0-9_.-]{3,160}$/`) and `isValidConvId` (`/^[0-9a-f-]{8,64}$/i`) reject path separators and `..` traversal segments before any path join.
+- **Realpath Containment (`isInsideDir`)**: Resolves symlinks with `realpathSync` and verifies every transcript path remains strictly inside `BRAIN_DIR`.
+- **Allowlisted Artifact Serving (`readSafeArtifact`)**: Serves only artifacts already indexed in the target run snapshot, restricts extensions to `IMAGE_EXTS` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`, `.gif`), and enforces an `8 MiB` size ceiling.
+- **Jury Pillar Computation (`computeJuryPillars`)**: Averages real multi-judge `score_engineering`, `score_design`, and `score_polish` sub-scores across verdicts, falling back per missing pillar to deterministic penalties from static checks, missing visual artifacts, and long-dash counts only for legacy verdicts lacking explicit sub-scores.
+
+---
+
+## 5. Git Checkpoint and Non-Git Rollback Safety
+
+When `apply_to_workspace=True`, FoxSwarm protects the user's working tree against failed waves, stalled runs, and regressed Jury improvement rounds without touching Git history or staging state.
+
+### Non-Destructive Isolated Git Index (`git_safety=True`)
+
+If `is_git_repo(cwd)` returns true, `foxswarm_workflow.py` creates a private temporary directory (`tempfile.mkdtemp(prefix="arena_git_")`) holding an isolated `GIT_INDEX_FILE`:
+
+1. **Snapshot (`snapshot_git_tree`)**:
+   - Copies the repository's real `.git/index` into `temp_git_index` (leaving `.git/index`, `HEAD`, branches, stash, and `git log` completely untouched).
+   - Runs `git add -A` and `git write-tree` with `GIT_INDEX_FILE=temp_git_index`, producing an immutable Git tree SHA covering both tracked and untracked files.
+   - Records the exact file set via `git ls-tree -r --name-only -z <tree_sha>`.
+   - Captured once pre-run (`pre_run_git_tree`) and refreshed after every `KEEP` Jury round (`best_git_tree`).
+2. **Rollback (`restore_git_tree`)**:
+   - Captures the current file set, computes `extra_files = current_files - target_files`, removes newly created untracked files from the regressed round, and prunes empty parent directories (`_prune_empty_parent_dirs`, stopping before `.git` and repo root).
+   - Restores every file cleanly via `git checkout <target_tree_sha> -- .` using `GIT_INDEX_FILE=temp_git_index`.
+3. **Diff Inspection (`get_git_diff_stat` & `build_preflight_change_digest`)**:
+   - Computes changed-line digests and `git diff --stat <base_tree_sha> <cur_tree>` against `pre_run_git_tree` without creating temporary commits.
+4. **Cleanup**:
+   - The `finally:` block always removes `temp_git_dir` on completion, error, or cancellation.
+
+### Non-Git File Backup Fallback (`backup_safety=True`)
+
+When the workspace is not a Git repository (or `git_safety=False`):
+- **Pre-run disjoint backup (`snapshot_owned_scopes_backup`)**: Before Stage 2 builders write in Direct Disjoint Disk Write Mode, copies all non-symlink files inside each validated `owned_scope` (verifying workspace containment via `_path_within` and skipping `SKIP_SCAN_DIRS`) to `<runs_dir>/<run_id>/backups/pre_run_disjoint/`.
+- **Per-round `KEEP` backup**: Copies touched and scoped files to `<runs_dir>/<run_id>/backups/round_<idx>/`.
+- **Rollback (`restore_workspace_files`)**: Restores saved backups automatically if all Stage 2 competitors fail or if a Stage 3 improvement round is marked `DISCARD`.
+
+### Clean Cancellation and Crash Recovery
+
+- The outer `except BaseException` block distinguishes user cancellation (`CancelledError`, `KeyboardInterrupt`, `GeneratorExit`, or `"cancel"` in message) from runtime errors, recording `status: "cancelled"` (or `"failed"`) in `arena_state.json`, emitting `run_finished`, and updating `latest_run.json`.
+- Because `arena_state.json` checkpoints atomically after Stage 1, Stage 2, and every Stage 3 round, any interrupted run can be resumed cleanly by passing `resume_run_id="<run_id>"` in `Args`.

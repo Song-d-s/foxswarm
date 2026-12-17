@@ -910,16 +910,12 @@ button { cursor: pointer; }
   display: none;
 }
 
-/* Static monochrome cue: constant color in resting AND hover states */
-.focus-open-cue {
-  margin-left: auto;
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--ar-fg);
-  white-space: nowrap;
-  flex: none;
-  pointer-events: none;
+.focus-foot:has(.focus-clock:empty) {
+  display: none;
+}
+
+.focus-rail:has(+ .focus-foot .focus-clock:empty) {
+  margin-bottom: 14px;
 }
 
 .row-tile video,
@@ -2587,8 +2583,9 @@ button { cursor: pointer; }
 
 .g-node.is-focus .g-node-box { stroke: var(--ar-fg); stroke-width: 2; }
 .g-node.is-active .g-node-box { stroke: var(--ok); stroke-width: 2; }
+.g-node:focus,
 .g-node:focus-visible { outline: none; }
-.g-node:focus-visible .g-node-box { stroke: var(--ar-fg); stroke-width: 2.2; }
+html.is-kbd-nav .g-node:focus-visible .g-node-box { stroke: var(--ar-fg); stroke-width: 2.2; }
 
 .g-count-bg {
   fill: var(--ar-card);
@@ -4331,7 +4328,11 @@ button { cursor: pointer; }
   transform: scale(0.97);
 }
 
-:where(
+:focus {
+  outline: none;
+}
+
+html.is-kbd-nav :where(
   .icon-btn,
   .ghost-btn,
   .pill-btn,
@@ -4365,26 +4366,26 @@ button { cursor: pointer; }
   outline: none;
 }
 
-.focus-island:focus-visible {
+html.is-kbd-nav .focus-island:focus-visible {
   outline: 2px solid var(--ar-fg);
   outline-offset: 2px;
 }
 
 .tab:focus { outline: none; }
-.tab:focus-visible {
+html.is-kbd-nav .tab:focus-visible {
   border-radius: 6px;
   outline: 2px solid var(--ar-fg);
   outline-offset: -2px;
 }
 
-.jury-history-toggle:focus-visible,
-.jury-history-run-head:focus-visible,
-.swarm-toolbar .seg-btn:focus-visible {
+html.is-kbd-nav .jury-history-toggle:focus-visible,
+html.is-kbd-nav .jury-history-run-head:focus-visible,
+html.is-kbd-nav .swarm-toolbar .seg-btn:focus-visible {
   outline: 2px solid var(--ar-fg);
   outline-offset: -2px;
 }
 
-.switch input:focus-visible + .switch-track {
+html.is-kbd-nav .switch input:focus-visible + .switch-track {
   outline: 2px solid var(--ar-fg);
   outline-offset: 2px;
 }
@@ -4631,7 +4632,7 @@ button { cursor: pointer; }
     <!-- 1A: Single-surface Apple Dynamic Island below tabs (Option E mascot halo + Option A fox paws) -->
     <div id="focusIslandShell" class="focus-collapse" aria-live="polite" aria-hidden="true" inert>
       <div class="focus-collapse-inner">
-        <section id="focusIsland" class="focus-island" role="button" tabindex="-1" aria-expanded="false" title="Open active agent chat" aria-label="Open active agent chat">
+        <section id="focusIsland" class="focus-island" role="button" tabindex="-1" aria-expanded="false" aria-label="Open active agent chat">
           <div class="focus-head">
             <span class="focus-avatar-wrap">
               <span class="focus-mascot-halo" aria-hidden="true">
@@ -4696,7 +4697,6 @@ button { cursor: pointer; }
               </div>
               <div class="focus-foot">
                 <span id="focusClock" class="focus-clock tnum"></span>
-                <span class="focus-open-cue">Open chat &gt;</span>
               </div>
             </div>
           </div>
@@ -5990,6 +5990,9 @@ container holding the app. Specify either width or maxWidth, and either height o
           return true;
         };
         svgEl.addEventListener('click', (e) => {
+          if (e.detail > 0) {
+            e.target?.closest?.('.g-node')?.blur?.();
+          }
           activateTarget(e.target);
         });
         svgEl.addEventListener('keydown', (e) => {
@@ -9478,7 +9481,7 @@ container holding the app. Specify either width or maxWidth, and either height o
 
     const islandEl = $('focusIsland');
     if (islandEl) {
-      islandEl.title = payload.ariaLabel;
+      islandEl.removeAttribute('title');
       islandEl.setAttribute('aria-label', payload.ariaLabel);
       if (payload.agentId) islandEl.dataset.agentId = payload.agentId;
       else delete islandEl.dataset.agentId;
@@ -9514,11 +9517,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       badgeEl.textContent = badgeText;
       badgeEl.classList.toggle('hidden', !badgeText);
       badgeEl.setAttribute('aria-hidden', String(!badgeText));
-      if (payload.activeCount > 1) {
-        badgeEl.title = `${payload.activeCount} active agents`;
-      } else {
-        badgeEl.removeAttribute('title');
-      }
+      badgeEl.removeAttribute('title');
     }
     const clkEl = $('focusClock');
     if (clkEl) {
@@ -11888,8 +11887,9 @@ container holding the app. Specify either width or maxWidth, and either height o
         setFocusIslandExpanded(false);
       }
     });
-    focusIslandEl.addEventListener('click', () => {
+    focusIslandEl.addEventListener('click', (e) => {
       cancelFocusEnterTimer();
+      if (e.detail > 0) focusIslandEl.blur();
       openFocusIslandAgent();
     });
     focusIslandEl.addEventListener('keydown', (e) => {
@@ -11909,6 +11909,32 @@ container holding the app. Specify either width or maxWidth, and either height o
       }
     });
   }
+
+  // Only reveal keyboard focus rings during actual keyboard navigation, never on pointer selection
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (
+        e.key === 'Tab' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'Home' ||
+        e.key === 'End'
+      ) {
+        document.documentElement.classList.add('is-kbd-nav');
+      }
+    },
+    true
+  );
+  document.addEventListener(
+    'pointerdown',
+    () => {
+      document.documentElement.classList.remove('is-kbd-nav');
+    },
+    true
+  );
 
   document.addEventListener('click', (e) => {
     // Explicit "Open chat" opens the real Antigravity conversation (or falls back to agent drawer outside Sidecar)
@@ -11941,7 +11967,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         state.overviewFilter = nextF;
         state.lastMembersHtml = '';
         renderMembersTab(state.snap);
-        document.querySelector(`[data-overview-filter="${CSS.escape(nextF)}"]`)?.focus();
+        if (e.detail === 0) document.querySelector(`[data-overview-filter="${CSS.escape(nextF)}"]`)?.focus();
       }
       return;
     }
@@ -11950,7 +11976,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       state.overviewFilter = 'all';
       state.lastMembersHtml = '';
       renderMembersTab(state.snap);
-      document.querySelector('[data-overview-filter="all"]')?.focus();
+      if (e.detail === 0) document.querySelector('[data-overview-filter="all"]')?.focus();
       return;
     }
 
@@ -11962,7 +11988,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         state.overviewGroupsOpen[wKey] = !wasOpen;
         state.lastMembersHtml = '';
         renderMembersTab(state.snap);
-        document.querySelector(`[data-toggle-wave="${CSS.escape(wKey)}"]`)?.focus();
+        if (e.detail === 0) document.querySelector(`[data-toggle-wave="${CSS.escape(wKey)}"]`)?.focus();
       }
       return;
     }
@@ -11983,7 +12009,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       }
       state.lastMembersHtml = '';
       renderMembersTab(state.snap);
-      document.querySelector('[data-toggle-all-waves]')?.focus();
+      if (e.detail === 0) document.querySelector('[data-toggle-all-waves]')?.focus();
       return;
     }
 
@@ -11992,7 +12018,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       state.juryHistoryOpen = !state.juryHistoryOpen;
       state.lastJuryHistorySig = '';
       renderJuryHistoryBubble(state.snap);
-      document.querySelector('[data-toggle-jury-history]')?.focus();
+      if (e.detail === 0) document.querySelector('[data-toggle-jury-history]')?.focus();
       return;
     }
 
@@ -12004,7 +12030,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         state.juryHistoryRunOpen[rKey] = !wasOpen;
         state.lastJuryHistorySig = '';
         renderJuryHistoryBubble(state.snap);
-        document.querySelector(`[data-toggle-jury-history-run="${CSS.escape(rKey)}"]`)?.focus();
+        if (e.detail === 0) document.querySelector(`[data-toggle-jury-history-run="${CSS.escape(rKey)}"]`)?.focus();
       }
       return;
     }

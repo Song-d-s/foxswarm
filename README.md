@@ -1,98 +1,116 @@
 <div align="center">
 
 <a href="https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4">
-  <img src="marketing/github/readme-hero-banner.png" alt="FoxSwarm for Antigravity" width="100%" />
+  <img src="marketing/github/readme-hero-banner.png" alt="FoxSwarm multi-stage orchestration and independent Jury verification for Antigravity" width="100%" />
 </a>
 
 <br />
 <br />
 
-# FoxSwarm for Antigravity
+# FoxSwarm
 
-**Adaptive multi-agent swarm, live native topology monitor, and independent Jury verification bundled in one self-contained Antigravity plugin.**
+**Multi-stage agent orchestration, 0-token preflight verification, and an independent Jury in one self-contained Antigravity plugin.**
 
 <p>
   <a href="https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4">
-    <img src="https://img.shields.io/badge/Launch%20Film-36s%20%C2%B7%201080p%2060fps-F5A623?style=for-the-badge&logo=youtube&logoColor=white" alt="Watch 36s Launch Film" />
+    <img src="https://img.shields.io/badge/Launch%20Film-36s%20%C2%B7%201080p60-F5A623?style=flat-square&logo=youtube&logoColor=white" alt="Watch 36s Launch Film" />
   </a>
   <a href="https://github.com/YanisYK/foxswarm/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/YanisYK/foxswarm/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" />
+    <img src="https://img.shields.io/github/actions/workflow/status/YanisYK/foxswarm/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" />
+  </a>
+  <a href="CHANGELOG.md">
+    <img src="https://img.shields.io/badge/Release-v1.0.0-181A1F?style=flat-square" alt="Release v1.0.0" />
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-5FB878?style=for-the-badge" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-MIT-5FB878?style=flat-square" alt="MIT License" />
   </a>
-  <img src="https://img.shields.io/badge/Antigravity-Plugin%20v1.0.0-181A1F?style=for-the-badge" alt="Antigravity Plugin v1.0.0" />
 </p>
 
-[Watch 36s Launch Film (1080p 60fps)](https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4) · [Quick Start](#quick-start) · [How It Works](#how-it-works) · [Side Panel](#native-four-tab-side-panel) · [Development](#architecture--development)
+[Watch Launch Film (1080p60)](https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4) · [Pipeline](#the-3-stage-pipeline) · [Comparison](#single-pass-vs-foxswarm) · [Live Monitor](#live-monitor) · [Quick Start](#quick-start) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ---
 
-## From First Draft to Verified Output
+## The 3-Stage Pipeline
 
-Single-pass AI outputs often look clean at first glance while hiding edge-case bugs, broken keyboard navigation, or layout defects. Type `/foxswarm` on any coding, UI/UX, video, 3D, game, or research task: FoxSwarm sharpens your prompt, dispatches **2 to 50+ parallel specialists** across disjoint scopes, verifies real artifacts with **0-token local probes**, grades the result across **Engineering, Design, and Polish** via an independent Jury, and automatically patches blockers before delivery.
-
-<p align="center">
-  <img src="marketing/twitter/01-raw-prompt-vs-foxswarm.png" alt="First pass scores 81/100. FoxSwarm ships 96." width="100%" />
-</p>
-
----
-
-## Native Four-Tab Side Panel
-
-Zero black-box spinners. Every swarm run streams live into Antigravity's native side panel (`Overview`, `Members`, `Graph`, `Jury`) and full-screen MCP App:
-
-- **Live Dynamic Island**: Centered floating status pill with a spinning emerald progress halo, active specialist count, animated fox paw steps, and 1-click jump to the active agent chat.
-- **Members Directory**: Filterable roster (`All`, `Active`, `Done`, `Inactive`) organized in compact wave accordions (`Prep`, `Group 1`, `Champion`, `Jury`).
-- **Interactive Graph (`Steps` and `Network`)**: Switch between 4-lane pipeline flow with dashed amber revision loops and a radial hub-and-spoke network map (with automatic clustering for large swarms), complete with a step-by-step replay scrubber.
-- **Independent Jury Verdict**: Real `Engineering`, `Design`, and `Polish` sub-scores, phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, and blocking issue tracking.
-
-<p align="center">
-  <img src="marketing/github/four-tabs-overview.png" alt="FoxSwarm Four Native Side Panel Tabs: Overview, Members, Graph, Jury" width="100%" />
-</p>
-
-### Watch Every Handoff Live
-
-Follow parallel specialist tracks, handoff counters, revision loops, and 12 animated pixel mascots in real time.
-
-<p align="center">
-  <img src="marketing/twitter/02-live-graph-and-mascots.png" alt="Live Steps and Network Graph with Dynamic Island and Animated Mascots" width="100%" />
-</p>
-
-### Judged Before You Ship
-
-Before any judge spends tokens, deterministic local probes check syntax, JSON validity, secrets, dash hygiene, visual artifacts, optional headless Playwright browser health, and optional FFmpeg `-14 LUFS` media loudness. Non-destructive Git tree checkpoints (and local backups outside Git repositories) ensure automatic rollback on regressions.
-
-<p align="center">
-  <img src="marketing/twitter/03-independent-jury-verdict.png" alt="Independent Jury Verdict: 81 to 96/100 with 0-Token Preflight" width="100%" />
-</p>
-
----
-
-## How It Works
+Single-pass AI outputs optimize for speed and routinely ship subtle regressions: broken keyboard flows, unverified edge cases, or drifting contracts across files. `/foxswarm` turns any coding, UI/UX, video, 3D, game, or research prompt into a deterministic 3-stage pipeline that scales from 2 to 50+ parallel specialists and gates delivery on local probes and an independent Jury.
 
 ```mermaid
 flowchart LR
-    P["/foxswarm Raw Prompt"] --> S1["Stage 1: Reframe + Sharpen"]
-    S1 --> S2["Stage 2: 2 to 50+ Parallel Specialists"]
+    P["/foxswarm Raw Prompt"] --> S1["Stage 1: Reframe & Sharpen"]
+    S1 --> S2["Stage 2: Parallel Specialists (2 to 50+)"]
     S2 --> G["8-10 Group Synthesis + Lead Integrator"]
-    G --> PR["0-Token Local Preflight Probes"]
-    PR --> J["Independent Jury (Engineering · Design · Polish)"]
-    J -- "Blockers Found (e.g. 81/100)" --> R["Surgical Self-Correction Loop"]
+    G --> PR["Stage 3a: 0-Token Preflight Probes"]
+    PR --> J["Stage 3b: Independent Jury (Engineering · Design · Polish)"]
+    J -- "Blockers Found (e.g. 81/100)" --> R["Surgical Patch Round"]
     R --> PR
-    J -- "Verified (e.g. 96/100 · 0 Blockers)" --> OUT["Safe Git Checkpoint Kept & Delivered"]
+    J -- "Verified (e.g. 96/100 · 0 Blockers)" --> OUT["Git Checkpoint Kept & Delivered"]
 ```
 
-### Core Capabilities
+### Stage 1: Reframe & Sharpen
 
-1. **Built-In Reframe + Sharpen Stage (inspired by [@poteto](https://github.com/poteto))**: Before dispatching workers, Stage 1 applies the `/reframe` and `/sharpen` prompt-engineering workflow (originally created by Lauren Tan / `@poteto` in `pstack` and `poteto/noodle`), surfacing exact domain vocabulary, raw source materials, and objective external verification criteria so sub-agents execute deeper, not just bigger.
-2. **Unbounded Adaptive Parallel Scaling**: Automatically selects 2 to 3 agents for targeted fixes, 4 to 8 for features, or scales to 20 to 50+ parallel specialists with hierarchical 8-10 group synthesis so lead integration never truncates.
-3. **Direct Disjoint Parallel Builders**: Detects multi-file workspace tasks and assigns disjoint `owned_scope` modules with explicit `shared_contracts`, minimizing merge conflicts and round-trip latency.
-4. **Plain-Text Contractor Memos**: Every sub-agent receives clean structured briefs with explicit ownership boundaries and `DON'T / INSTEAD / BECAUSE` constraints rather than noisy JSON dumps.
-5. **Live Mid-Run Steering**: Follow-up messages sent in the chat while a run is active are detected automatically and injected directly into synthesis and revision rounds.
-6. **Zero-Config Portability**: Dynamically discovers installed global, plugin, and project-local skills (including community skill suites) and MCP servers with zero hardcoded paths. Runtime history and lessons are stored under `~/.gemini/foxswarm/`.
+Before spawning a single worker, Stage 1 applies the `/reframe` and `/sharpen` workflow (inspired by Lauren Tan / [@poteto](https://github.com/poteto)'s `pstack` and `poteto/noodle` skills). It locks exact domain vocabulary, surfaces concrete source files, defines disjoint `owned_scope` modules with explicit `shared_contracts`, and sets objective acceptance criteria so specialists execute deeper instead of wider.
+
+### Stage 2: Parallel Specialists
+
+FoxSwarm sizes the swarm automatically: 2 to 3 specialists for targeted fixes, 4 to 8 for feature builds, or 20 to 50+ parallel specialists for large multi-module efforts. Every specialist receives a concise plain-text contractor memo with explicit ownership boundaries and `DON'T / INSTEAD / BECAUSE` constraints. Large waves fold through hierarchical 8-10 group synthesis into a Lead Integrator to prevent context truncation, while follow-up messages sent mid-run steer synthesis and revision rounds live.
+
+### Stage 3: 0-Token Preflight & Independent Jury
+
+Before any judge spends tokens, deterministic local probes validate syntax, JSON structure, secret hygiene, typography/dash rules, visual proof artifacts, optional headless Playwright browser health, and optional FFmpeg `-14 LUFS` media loudness. An independent Jury then grades **Engineering**, **Design**, and **Polish**; blocking findings trigger targeted patch rounds and re-probes. Non-destructive Git tree checkpoints (and local backups outside Git repositories) guarantee clean rollback on regressions.
+
+For the complete stage contracts, synthesis thresholds, and retry semantics, see [docs/WORKFLOW_STAGES.md](docs/WORKFLOW_STAGES.md).
+
+---
+
+## Single-Pass vs FoxSwarm
+
+| Dimension | Single-Pass Prompt | FoxSwarm (`/foxswarm`) |
+| --- | --- | --- |
+| **Prompt framing** | Executes the raw prompt verbatim with implicit assumptions | **Stage 1 Reframe & Sharpen** locks domain terms, scope, and acceptance criteria |
+| **Execution model** | Single linear context window that degrades on broad tasks | **2 to 50+ parallel specialists** working in disjoint `owned_scope` modules |
+| **Cross-file contracts** | Ad-hoc edits prone to drift and merge conflicts | Explicit `shared_contracts` with plain-text `DON'T / INSTEAD / BECAUSE` briefs |
+| **Large-scale integration** | Truncates or drops details when synthesizing many outputs | **Hierarchical 8-10 group synthesis** feeding a Lead Integrator |
+| **Automated verification** | Manual inspection or skipped checks | **0-token local preflight probes** (syntax, JSON, secrets, hygiene, optional Playwright & FFmpeg) |
+| **Quality scoring** | Self-assessed inside the same generation context | **Independent Jury** scoring **Engineering**, **Design**, and **Polish** with surgical self-correction |
+| **Rollback safety** | Direct workspace writes without run-level checkpoints | **Non-destructive Git tree checkpoints** (or local backups outside Git) |
+| **Run observability** | Opaque chat stream until completion | **Live four-tab Side Panel & full-screen MCP App** with transcript drill-down |
+
+<p align="center">
+  <img src="marketing/twitter/01-raw-prompt-vs-foxswarm.png" alt="Single-pass first draft scoring 81/100 compared against FoxSwarm verified output at 96/100" width="100%" />
+</p>
+
+---
+
+## Live Monitor
+
+FoxSwarm ships a read-only visual monitor available in two synchronized Antigravity surfaces: a native Aux Pane Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) that preloads its zero-framework HTML/CSS/JS shell and 12 animated WebP/WebM pixel mascots in RAM for `< 30 ms` cold open, and a full-screen global MCP App (`ui://foxswarm/app.html`). Both surfaces share the same read-only run engine (`shared/`) with ETag-based change detection.
+
+- **Overview**: Compact live status pill (Dynamic Island), active specialist telemetry, phase timeline, and 1-click links into active agent transcripts.
+- **Members**: Filterable roster (`All`, `Active`, `Done`, `Inactive`) grouped into wave accordions (`Prep`, `Group 1`, `Champion`, `Jury`).
+- **Graph (`Steps` & `Network`)**: Switch between a 4-lane pipeline flow with dashed amber revision loops and a radial hub-and-spoke topology map (auto-clustered for large swarms), complete with a step-by-step replay scrubber.
+- **Jury**: Structured `Engineering`, `Design`, and `Polish` sub-scores, phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, and blocking issue tracking.
+
+<p align="center">
+  <img src="marketing/github/four-tabs-overview.png" alt="FoxSwarm four-tab monitor showing Overview, Members, Graph, and Jury views" width="100%" />
+</p>
+
+### Parallel Handoffs & Live Topology
+
+Inspect specialist waves, handoff counters, revision loops, and animated pixel mascots as work progresses.
+
+<p align="center">
+  <img src="marketing/twitter/02-live-graph-and-mascots.png" alt="Live Steps and Network topology graph showing parallel specialist handoffs and animated mascots" width="100%" />
+</p>
+
+### Independent Jury Verdicts
+
+Every verdict pairs deterministic 0-token preflight results with criterion-by-criterion Jury scoring before delivery.
+
+<p align="center">
+  <img src="marketing/twitter/03-independent-jury-verdict.png" alt="Independent Jury verdict showing 0-token preflight checks and improvement from 81 to 96/100" width="100%" />
+</p>
 
 ---
 
@@ -101,12 +119,12 @@ flowchart LR
 ### Prerequisites
 
 - [Google Antigravity](https://antigravity.google) with plugins enabled
-- Node.js `>= 20` (for the sidecar monitor and MCP App server)
-- Python `>= 3.10` (for the FoxSwarm workflow orchestrator)
+- Node.js `>= 20` (for the Sidecar Aux Pane and MCP App server)
+- Python `>= 3.10` (for the `/foxswarm` workflow orchestrator and preflight suite)
 
 ### Installation
 
-1. Clone FoxSwarm into your Antigravity plugins directory:
+1. Clone FoxSwarm into your Antigravity plugins directory and install MCP server dependencies:
 
 ```bash
 git clone https://github.com/YanisYK/foxswarm.git ~/.gemini/config/plugins/foxswarm
@@ -114,79 +132,92 @@ cd ~/.gemini/config/plugins/foxswarm
 npm install
 ```
 
-2. Restart Antigravity (or reload plugins in the Plugins Manager) and verify **FoxSwarm** is enabled.
-3. Start your first swarm directly from any conversation:
+2. Reload plugins in Antigravity's Plugins Manager (or restart Antigravity) and verify **FoxSwarm** is enabled.
+3. Run your first swarm from any conversation:
 
 ```text
 /foxswarm Build a responsive pricing section with live currency toggle and full keyboard navigation
 ```
 
-Or request an explicit number of parallel specialists:
+Or specify an explicit specialist count for larger tasks:
 
 ```text
 /foxswarm Use 16 parallel agents to refactor the API layer, frontend store, and test suite
 ```
 
-Click the **Open FoxSwarm** link emitted at launch (or open **FoxSwarm** from the side panel / sidebar) to follow every agent live.
+Open **FoxSwarm** from the link emitted at launch, the right side panel (`+` Aux Pane), or the global sidebar entrypoint to watch every specialist live.
 
----
+### Optional Ecosystem Accelerators
 
-## Optional Ecosystem Accelerators
+FoxSwarm runs out of the box with **zero external dependencies**. When any of the optional skills or MCP servers below are installed in your Antigravity environment, FoxSwarm discovers and delegates to them automatically (storing run history and lessons locally under `~/.gemini/foxswarm/`):
 
-FoxSwarm works completely out of the box with **zero external dependencies**. Whenever any of the optional skills or MCP servers below are installed in your Antigravity environment, FoxSwarm discovers and leverages them automatically:
-
-| Domain | Optional Skills / MCPs Auto-Detected |
+| Domain | Auto-Detected Optional Skills & MCP Servers |
 | --- | --- |
-| **UI, Design & Motion** | `mobbin`, `60fps` (`library`), `21st-ui`, `figma`, `playwright`, `chrome-devtools`, `better-ui` |
+| **UI, Design & Motion** | `mobbin`, `60fps`, `21st-ui`, `figma`, `playwright`, `chrome-devtools`, `better-ui` |
 | **Large Codebases & Docs** | `codegraph`, `graphify`, `context7`, `sonarqube` |
 | **Video & Audio** | `ffmpeg-skill`, `remotion`, `hyperframes`, `elevenlabs`, `google-flow` |
 | **3D, CAD & Games** | `blender`, `cad`, `openscad`, `orcaslicer`, `godot-mcp`, `threejs-*`, `game-feel` |
 
 ---
 
-## Architecture & Development
+## Architecture & Documentation
+
+| Document | Scope |
+| --- | --- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Plugin topology, Sidecar and MCP App data flow, shared read-only engine, and runtime state layout |
+| [docs/WORKFLOW_STAGES.md](docs/WORKFLOW_STAGES.md) | Stage 1 Reframe & Sharpen, Stage 2 Parallel Specialists, Stage 3 Preflight Probes & Independent Jury |
+| [CHANGELOG.md](CHANGELOG.md) | Versioned release history in Keep a Changelog format |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow, coding standards, and pull request checklist |
+| [SECURITY.md](SECURITY.md) | Read-only monitor boundaries, secret hygiene, and vulnerability reporting |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards and participation expectations |
+
+### Repository Layout
 
 ```text
 foxswarm/
 ├── plugin.json                  # Antigravity plugin manifest
 ├── mcp_config.json              # Full-screen global MCP App server config
-├── assets/                      # Brand logo & 12 animated WebP/WebM pixel mascots
-├── skills/foxswarm/             # /foxswarm skill, Python orchestrator & studio profiles
-├── sidecars/foxswarm/           # Native Antigravity Aux Pane HTTP/SSE server
-├── mcp/                         # Full-screen MCP App server
-├── shared/                      # Shared read-only run & transcript engine
+├── skills/foxswarm/             # /foxswarm skill, Python orchestrator, probes & studio profiles
+├── sidecars/foxswarm/           # Native Aux Pane HTTP/sidecar_sdk server (RAM-cached UI + JSON API)
+├── mcp/                         # Full-screen MCP App server (ui://foxswarm/app.html over stdio)
+├── shared/                      # Shared read-only run snapshot, SQLite index & transcript engine
 ├── ui/                          # Zero-framework UI sources & single-file bundle builder
-├── tests/                       # Automated Node.js unit & invariant test suite
-└── marketing/                   # Launch visuals (GitHub & X/Twitter kit)
+├── assets/                      # Brand logo & 12 animated WebP/WebM pixel mascots
+├── tests/                       # Automated Node.js backend & UI invariant test suite
+├── docs/                        # Architecture & workflow stage specifications
+└── marketing/                   # Launch visuals for GitHub & social previews
 ```
 
 ### Build & Test Locally
 
 ```bash
-# Install MCP dependencies
+# Install MCP server dependencies
 npm install
 
-# Rebuild the bundled sidecar & MCP App UI (requires Bun or Node)
+# Rebuild the bundled single-file MCP App UI
 node ui/build_ui.mjs
+
+# Optional: launch the standalone local monitor on http://127.0.0.1:4389
+node sidecars/foxswarm/main.mjs --standalone --port 4389
 
 # Run Node.js backend & UI invariant tests
 node --test tests/backend_core.test.mjs
 
-# Run Python orchestrator, Jury & hygiene test suite (39 tests)
+# Run Python orchestrator, Jury & hygiene test suite
 python skills/foxswarm/scripts/test_foxswarm.py
 ```
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening a pull request.
 
 ---
 
 ## Credits & Acknowledgements
 
-- **Prompt Reframing & Sharpening (`/reframe`, `/sharpen`)**: Inspired by [Lauren Tan (`@poteto`)](https://github.com/poteto) and her open-source work on [poteto/noodle](https://github.com/poteto/noodle) and the `pstack` skills collection (`cursor/plugins`). FoxSwarm embeds the Reframe + Sharpen discipline directly into Stage 1 and automatically discovers compatible local skills installed in your Antigravity environment.
-- **Open-Source Ecosystem**: Works seamlessly alongside community skills and MCP servers (`playwright`, `context7`, `mobbin`, `60fps`, `remotion`, `blender`, `sonarqube`, and more) with zero required dependencies.
+- **Reframe & Sharpen Workflow (`/reframe`, `/sharpen`)**: Inspired by Lauren Tan ([@poteto](https://github.com/poteto)) and her open-source work on [poteto/noodle](https://github.com/poteto/noodle) and the `pstack` skills collection. FoxSwarm embeds the Reframe & Sharpen discipline directly into Stage 1 and automatically discovers compatible local skills installed in your Antigravity environment.
+- **Open-Source Ecosystem**: Designed to interoperate cleanly with community skills and MCP servers (`playwright`, `context7`, `mobbin`, `60fps`, `remotion`, `blender`, `sonarqube`, and more) while keeping core execution zero-dependency.
 
 ---
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).

@@ -1,0 +1,102 @@
+name: Bug Report
+description: Report a reproducible bug in FoxSwarm (orchestration skill, Sidecar Aux Pane, MCP App, or monitor UI).
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve FoxSwarm. Please complete the fields below with clear reproduction steps.
+        Do not report security vulnerabilities in public issues. Use [SECURITY.md](https://github.com/YanisYK/foxswarm/blob/main/SECURITY.md) or [GitHub Security Advisories](https://github.com/YanisYK/foxswarm/security/advisories/new) instead.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      description: Select the subsystem where the issue occurs.
+      options:
+        - Orchestration Skill (/foxswarm)
+        - Sidecar Aux Pane (sidecars/foxswarm)
+        - Global MCP App (mcp/foxswarm_app_server.mjs)
+        - Shared Backend Core (shared/)
+        - Monitor UI (Roster, Graph, Chats, Jury)
+        - Documentation or Packaging
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: FoxSwarm Version
+      description: Release tag or git commit SHA.
+      placeholder: "e.g. 1.0.0 or a1b2c3d"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime Environment
+      description: Node.js version and execution mode (Antigravity Sidecar, Global MCP App, or standalone HTTP server).
+      placeholder: "e.g. Node v24.x, Antigravity Sidecar Aux Pane"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior clearly and concisely.
+      placeholder: "When opening the Live Graph in Network view..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Provide minimal numbered steps to trigger the issue. Note if it reproduces under `--standalone --port 4389`.
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: Describe what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Console Output, or Screenshots
+      description: Paste relevant terminal output, DevTools console errors, or attach screenshots. Redact personal paths, tokens, and private workspace data.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I searched existing issues to confirm this bug has not already been reported.
+          required: true
+        - label: I redacted personal paths, credentials, and private workspace content from any logs or screenshots.
+          required: true

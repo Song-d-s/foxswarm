@@ -1077,6 +1077,9 @@
           return true;
         };
         svgEl.addEventListener('click', (e) => {
+          if (e.detail > 0) {
+            e.target?.closest?.('.g-node')?.blur?.();
+          }
           activateTarget(e.target);
         });
         svgEl.addEventListener('keydown', (e) => {
