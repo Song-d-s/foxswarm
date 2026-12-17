@@ -9,7 +9,7 @@ The architecture enforces a strict separation between the **write-side orchestra
 ## System Topology
 
 ```mermaid
-flowchart LR
+flowchart TD
   subgraph Host["Antigravity Host"]
     Chat["Main Conversation"]
     AuxPane["Right Aux Pane (Sidecar WebView)"]
