@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FoxSwarm</title>
+  <!-- HEAD_ASSETS -->
+</head>
+<body>
+  <!-- Frame 0 instant skeleton -->
+  <div id="skeleton" class="skeleton-shell" aria-busy="true" aria-live="polite">
+    <div class="skel-header-row">
+      <div class="skel" style="height:16px;width:54%"></div>
+      <div class="skel" style="height:14px;width:58px"></div>
+    </div>
+    <div class="skel-tabs">
+      <div class="skel" style="height:12px;width:74px"></div>
+      <div class="skel" style="height:12px;width:52px"></div>
+      <div class="skel" style="height:12px;width:48px"></div>
+      <div class="skel" style="height:12px;width:40px"></div>
+    </div>
+    <div class="skel" style="height:64px;width:100%;border-radius:14px"></div>
+    <div class="skel" style="height:220px;width:100%;border-radius:14px"></div>
+  </div>
+
+  <!-- Strict per-chat Swarm-style empty state -->
+  <section id="emptyShell" class="empty-shell hidden">
+    <div class="empty-card">
+      <img id="emptyFoxImg" class="empty-mascot" src="" alt="Sleeping fox">
+      <h2 class="empty-title">No FoxSwarm run in this conversation</h2>
+      <p class="empty-body">Open this pane from a conversation to see its FoxSwarm run. Runs started there appear here automatically; start one with <code>/foxswarm</code>.</p>
+      <p class="empty-hint"><span class="empty-watch-dot" aria-hidden="true"></span>Watching for a FoxSwarm run</p>
+    </div>
+  </section>
+
+  <!-- Main monochrome Apple / Swarm interface -->
+  <div id="appShell" class="hidden">
+    <header class="header">
+      <div class="header-row">
+        <h1 id="sessionTitle" class="session-title">Loading…</h1>
+
+        <div class="header-right">
+          <span id="liveStatus" class="live-pill">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="liveLabel">Idle</span>
+          </span>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="FoxSwarm views">
+        <button type="button" role="tab" id="tab-overview" class="tab" data-tab="overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">
+          Overview
+        </button>
+        <button type="button" role="tab" id="tab-members" class="tab" data-tab="members" aria-controls="panel-members" aria-selected="false" tabindex="-1">
+          Members <span id="membersTabCount" class="tab-count tnum"></span>
+        </button>
+        <button type="button" role="tab" id="tab-graph" class="tab" data-tab="graph" aria-controls="panel-graph" aria-selected="false" tabindex="-1">
+          Graph
+        </button>
+        <button type="button" role="tab" id="tab-jury" class="tab" data-tab="jury" aria-controls="panel-jury" aria-selected="false" tabindex="-1">
+          Jury <span id="juryTabCount" class="tab-count tnum"></span>
+        </button>
+        <span id="tabIndicator" class="tab-indicator" aria-hidden="true"></span>
+      </nav>
+    </header>
+
+    <!-- 1A: Single-surface Apple Dynamic Island below tabs (Option E mascot halo + Option A fox paws) -->
+    <div id="focusIslandShell" class="focus-collapse" aria-live="polite" aria-hidden="true" inert>
+      <div class="focus-collapse-inner">
+        <section id="focusIsland" class="focus-island" role="button" tabindex="-1" aria-expanded="false" title="Open active agent chat" aria-label="Open active agent chat">
+          <div class="focus-head">
+            <span class="focus-avatar-wrap">
+              <span class="focus-mascot-halo" aria-hidden="true">
+                <svg viewBox="0 0 36 36" fill="none" focusable="false">
+                  <circle cx="18" cy="18" r="16" stroke="currentColor" stroke-opacity="0.16" stroke-width="2"></circle>
+                  <path d="M18 2 A16 16 0 0 1 34 18" stroke="var(--ok)" stroke-width="2.2" stroke-linecap="round"></path>
+                </svg>
+              </span>
+              <span id="focusTile" class="focus-tile focus-xfade focus-xfade-media">
+                <span class="xf-layer is-current" aria-hidden="false"><img id="focusMascotImg" alt="Active mascot"></span>
+                <span class="xf-layer" aria-hidden="true"></span>
+              </span>
+              <span class="focus-live-dot" aria-hidden="true"></span>
+            </span>
+
+            <div class="focus-head-body">
+              <div class="focus-head-row">
+                <div id="focusTitle" class="focus-title focus-xfade">
+                  <span class="xf-layer is-current" aria-hidden="false">Orchestrator</span>
+                  <span class="xf-layer" aria-hidden="true"></span>
+                </div>
+                <span id="focusActiveBadge" class="focus-active-badge tnum"></span>
+              </div>
+              <div id="focusMeta" class="focus-meta focus-xfade">
+                <span class="xf-layer is-current" aria-hidden="false">Orchestrator</span>
+                <span class="xf-layer" aria-hidden="true"></span>
+              </div>
+            </div>
+
+            <span class="focus-paw-steps" aria-hidden="true">
+              <svg width="24" height="16" viewBox="0 -1 28 16" fill="currentColor" focusable="false">
+                <g class="paw-step paw-1">
+                  <circle cx="4.5" cy="9.8" r="2.1"/>
+                  <circle cx="2.5" cy="6.2" r="1"/>
+                  <circle cx="4.8" cy="5.2" r="1"/>
+                  <circle cx="7" cy="6.4" r="1"/>
+                </g>
+                <g class="paw-step paw-2">
+                  <circle cx="14" cy="7.2" r="2.1"/>
+                  <circle cx="12" cy="3.6" r="1"/>
+                  <circle cx="14.3" cy="2.6" r="1"/>
+                  <circle cx="16.5" cy="3.8" r="1"/>
+                </g>
+                <g class="paw-step paw-3">
+                  <circle cx="23.5" cy="9.8" r="2.1"/>
+                  <circle cx="21.5" cy="6.2" r="1"/>
+                  <circle cx="23.8" cy="5.2" r="1"/>
+                  <circle cx="26" cy="6.4" r="1"/>
+                </g>
+              </svg>
+            </span>
+          </div>
+
+          <div class="focus-tray">
+            <div class="focus-tray-inner">
+              <div id="focusDetail" class="focus-detail focus-xfade">
+                <span class="xf-layer is-current" aria-hidden="false">Analyzing…</span>
+                <span class="xf-layer" aria-hidden="true"></span>
+              </div>
+              <div class="focus-rail" aria-hidden="true">
+                <span class="focus-rail-bar"></span>
+              </div>
+              <div class="focus-foot">
+                <span id="focusClock" class="focus-clock tnum"></span>
+                <span class="focus-open-cue">Open chat &gt;</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <main id="mainPanels" class="main">
+      <!-- TAB 1: OVERVIEW (GOAL + TASKS + JURY SCORE + ORCHESTRATOR / ACTIVE / PLANNED / INACTIVE) -->
+      <section id="panel-overview" class="panel is-active" role="tabpanel" aria-labelledby="tab-overview">
+        <div id="goalCardShell" class="goal-collapse" aria-hidden="true" inert>
+          <div class="goal-collapse-inner">
+            <div class="goal-collapse-pad">
+              <article id="goalCard" class="card goal-card" aria-label="Session goal"></article>
+            </div>
+          </div>
+        </div>
+
+        <article id="heroCard" class="card hero-card hidden" role="button" tabindex="0" title="View full Jury verdict" aria-label="View full Jury verdict">
+          <div class="hero-row">
+            <div id="heroScoreBox" class="score-badge tnum" aria-label="Jury score pending">
+              <span id="heroScoreVal" class="score-badge-val">--</span>
+              <span class="score-badge-unit">/100</span>
+            </div>
+            <div class="hero-body">
+              <p id="heroHeadline" class="hero-headline">Idle</p>
+              <div id="heroMeta" class="hero-meta tnum"></div>
+            </div>
+          </div>
+        </article>
+
+        <div id="agentGroups" class="groups-stack"></div>
+      </section>
+
+      <!-- TAB 2: MEMBERS (SWARM FULL TEAM DIRECTORY WITH FILTERS & COMPACT WAVE ACCORDIONS) -->
+      <section id="panel-members" class="panel" role="tabpanel" aria-labelledby="tab-members">
+        <div id="membersRoot" class="groups-stack"></div>
+      </section>
+
+      <!-- TAB 3: GRAPH (4-COLUMN CONSTELLATION + MONOCHROME SWARM CONTROLS + MESSAGE CARD) -->
+      <section id="panel-graph" class="panel" role="tabpanel" aria-labelledby="tab-graph">
+        <div class="player">
+          <div class="player-row">
+            <div class="btn-group" role="group" aria-label="Playback">
+              <button type="button" id="gStart" class="icon-btn" title="Start" aria-label="Start">
+                <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M4 3.5v9"/><path class="fill" d="M12.5 3.8v8.4a.4.4 0 0 1-.62.33L6.3 8.33a.4.4 0 0 1 0-.66l5.58-4.2a.4.4 0 0 1 .62.33z"/></svg>
+              </button>
+              <button type="button" id="gPrev" class="icon-btn" title="Previous step" aria-label="Previous step">
+                <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+              </button>
+              <button type="button" id="gPlay" class="icon-btn play" title="Play / Pause" aria-label="Play / Pause"></button>
+              <button type="button" id="gNext" class="icon-btn" title="Next step" aria-label="Next step">
+                <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+              </button>
+            </div>
+            <input id="gSlider" class="slider" type="range" min="1" max="1" value="1" aria-label="Step timeline">
+            <button type="button" id="gLive" class="pill-btn on" aria-pressed="true" title="Follow live">
+              <span class="live-dot" aria-hidden="true"></span><span>Live</span>
+            </button>
+          </div>
+          <div class="player-row sub">
+            <span id="gStepMeta" class="replay-label tnum"></span>
+            <div class="graph-sub-controls">
+              <div id="gScopeControl" class="seg-control graph-scope-seg hidden" role="group" aria-label="Graph scope">
+                <button type="button" id="gScopeCurrent" class="seg-btn" data-graph-scope="current" aria-pressed="true">Current</button>
+                <button type="button" id="gScopeHistory" class="seg-btn" data-graph-scope="history" aria-pressed="false">History</button>
+              </div>
+              <button type="button" id="gHideInactive" class="graph-toggle-btn" aria-pressed="false" title="Show only active agents in live view">Hide inactive</button>
+              <div class="seg-control" role="group" aria-label="Graph view">
+                <button type="button" id="gViewSteps" class="seg-btn" data-graph-view="steps" aria-pressed="true">Steps</button>
+                <button type="button" id="gViewNetwork" class="seg-btn" data-graph-view="network" aria-pressed="false">Network</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="graph-stage">
+          <svg id="arenaGraphSvg" class="graph-svg" role="img" aria-label="FoxSwarm dynamic agent constellation"></svg>
+          <div id="graphEmptyNote" class="graph-empty-note hidden" role="status" aria-live="polite">
+            <img id="graphEmptyMascot" class="graph-empty-mascot" alt="Sleeping fox">
+            <p class="graph-empty-title">All agents are sleeping</p>
+            <p class="graph-empty-sub">Active agents will appear here live.</p>
+            <button type="button" id="gShowAll" class="graph-empty-reset">Show all</button>
+          </div>
+        </div>
+
+        <div id="graphLegend" class="graph-legend" aria-hidden="true">
+          <span class="legend-item">
+            <svg width="20" height="8" viewBox="0 0 22 8"><path d="M1 4h16" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M15 1.5l5 2.5-5 2.5z" fill="currentColor"/></svg>
+            Handoff
+          </span>
+          <span class="legend-item">
+            <svg width="20" height="8" viewBox="0 0 22 8"><path d="M1 4h16" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 2.5" fill="none"/><path d="M15 1.5l5 2.5-5 2.5z" fill="currentColor"/></svg>
+            Revision loop
+          </span>
+          <span class="legend-item"><span class="leg-dot is-active"></span>Active</span>
+          <span class="legend-item"><span class="leg-dot is-live"></span>Live</span>
+        </div>
+
+        <!-- Swarm-style live step message & explanation card -->
+        <article id="graphMessageCard" class="msg-card hidden" aria-live="polite"></article>
+      </section>
+
+      <!-- TAB 4: JURY OPTION A (OUTPUT QUALITY + 3 PILLAR BARS + CHRONOLOGICAL TIMELINE) -->
+      <section id="panel-jury" class="panel" role="tabpanel" aria-labelledby="tab-jury">
+        <article id="juryCurveCard" class="card curve-card"></article>
+        <div id="juryTimeline" class="timeline-list"></div>
+        <section id="juryHistorySection" class="jury-history-section hidden" aria-label="Previous jury runs"></section>
+      </section>
+    </main>
+  </div>
+
+  <!-- BODY_SCRIPTS -->
+</body>
+</html>

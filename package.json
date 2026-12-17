@@ -1,0 +1,11 @@
+{
+  "name": "foxswarm",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "FoxSwarm native Antigravity plugin (Skill + Sidecar Aux Pane + Global MCP App)",
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  }
+}

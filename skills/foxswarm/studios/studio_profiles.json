@@ -1,0 +1,1916 @@
+{
+  "schema_version": "5.5",
+  "generated_for": "FoxSwarm v1.0 universal",
+  "global_invariants": {
+    "zero_long_dashes_fr": true,
+    "silent_verification_only": true,
+    "scoped_exclusions": {}
+  },
+  "studios": {
+    "video_motion": {
+      "id": "video_motion",
+      "display_name": "Studio Video, Motion Design & Audio",
+      "memory_tag": "video_motion",
+      "local_ram_profile": "heavy",
+      "render_concurrency": 1,
+      "priority_weight": 1.0,
+      "benchmark_targets": [
+        "Apple Keynote Product Launch Film",
+        "Google Hardware & AI Launch Film",
+        "Linear & Stripe 60fps Product Motion Design"
+      ],
+      "detection_keywords": {
+        "high_weight": [
+          "video",
+          "motion design",
+          "remotion",
+          "hyperframes",
+          "motion canvas",
+          "manim",
+          "manimce",
+          "launch film",
+          "product video",
+          "promo video",
+          "video promo",
+          "video de lancement",
+          "teaser",
+          "showreel",
+          "explainer",
+          "keynote video",
+          "kinetic typography",
+          "typographie cinetique",
+          "storyboard",
+          "voix off",
+          "voiceover",
+          "elevenlabs",
+          "lufs",
+          "sound design",
+          "b-roll",
+          "veo",
+          "ffmpeg",
+          "sous-titres",
+          "captions",
+          "reel",
+          "tiktok",
+          "youtube short",
+          "mp4",
+          "60fps video"
+        ],
+        "standard": [
+          "animation",
+          "transition",
+          "montage",
+          "beat sync",
+          "rythme",
+          "camera rig",
+          "push-in",
+          "whip pan",
+          "trim paths",
+          "openmontage",
+          "shotcraft",
+          "color grading",
+          "etalonnage",
+          "audio mix",
+          "sfx",
+          "musique",
+          "jingle",
+          "intro",
+          "outro"
+        ]
+      },
+      "workspace_signals": {
+        "files_any": [
+          "remotion.config.ts",
+          "remotion.config.mjs",
+          "hyperframes.config.json",
+          "STORYBOARD.md",
+          "BEATMAP.md",
+          "manim.cfg",
+          "src/project.ts"
+        ],
+        "folders_any": [
+          "compositions",
+          "remotion-composer"
+        ],
+        "extensions_any": [
+          ".mp4",
+          ".mov",
+          ".srt"
+        ],
+        "package_json_deps_any": [
+          "remotion",
+          "@remotion/cli",
+          "@remotion/renderer",
+          "@motion-canvas/core",
+          "@motion-canvas/2d",
+          "hyperframes"
+        ],
+        "pyproject_deps_any": [
+          "manim"
+        ]
+      },
+      "mandatory_local_skills": [
+        "ffmpeg-skill",
+        "elevenlabs",
+        "google-flow-pomelli",
+        "animation-basics",
+        "review-animations",
+        "color-grading"
+      ],
+      "situational_local_skills": {
+        "saas_remotion": [
+          "remotion-best-practices",
+          "remotion-create",
+          "remotion-markup",
+          "remotion-render",
+          "saas-motion-design-60fps",
+          "video-shotcraft",
+          "studio-liquid-glass-shaders"
+        ],
+        "saas_hyperframes": [
+          "hyperframes",
+          "saas-motion-video",
+          "studio-liquid-glass-shaders",
+          "gsap-core",
+          "gsap-timeline"
+        ],
+        "code_seek_html": [
+          "motion-design",
+          "oneshot-hero-landing",
+          "studio-liquid-glass-shaders"
+        ],
+        "vector_diagrams": [
+          "motion-canvas",
+          "motion-canvas-agent"
+        ],
+        "math_explainer": [
+          "manimce-best-practices"
+        ],
+        "ai_video_prompting": [
+          "visual-video",
+          "creative-director",
+          "youtube-video-inspector"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "ffmpeg-skill",
+          "when": "always",
+          "tools": [
+            "probe",
+            "look",
+            "loudness",
+            "check",
+            "audio",
+            "export"
+          ]
+        },
+        {
+          "server": "library",
+          "aliases": [
+            "60fps",
+            "60fps_60fps"
+          ],
+          "when": "always",
+          "tools": [
+            "60fps_search_shots",
+            "60fps_get_motion_breakdown",
+            "60fps_get_motion_code"
+          ]
+        },
+        {
+          "server": "google-flow",
+          "when": "always",
+          "tools": [
+            "gflow_get_credits",
+            "gflow_generate_video",
+            "gflow_generate_image",
+            "gflow_generate_svg_layers",
+            "gflow_decompose_image_layers"
+          ]
+        },
+        {
+          "server": "remotion",
+          "when": "Remotion track",
+          "tools": [
+            "read_me",
+            "rule_remotion_animations",
+            "rule_remotion_timing",
+            "rule_remotion_transitions"
+          ]
+        },
+        {
+          "server": "mobbin",
+          "when": "SaaS/App UI showcase",
+          "tools": [
+            "search_screens",
+            "search_flows",
+            "get_design_code"
+          ]
+        },
+        {
+          "server": "figma",
+          "aliases": [
+            "Figma-Context-MCP",
+            "figma_figma"
+          ],
+          "when": "Figma source assets",
+          "tools": [
+            "get_figma_data",
+            "download_figma_images"
+          ]
+        },
+        {
+          "server": "playwright",
+          "when": "Real web app capture",
+          "tools": [
+            "browser_navigate",
+            "browser_resize",
+            "browser_take_screenshot"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Lock ONE master engine per project (Remotion, HyperFrames, Motion Canvas, ManimCE, or Blender). Never mix two master video engines on the same deliverable.",
+        "Prefer installed creative MCPs or local CLI tools before invoking external paid APIs unnecessarily.",
+        "Audio studio standard: clear well-paced voiceover matching the requested language, original instrumental music mixed cleanly under voice, tactile matte SFX mixed -12 dB under voice, and broadcast mastering at -14 LUFS.",
+        "Serialize heavy local video renders (render_concurrency = 1) to protect host memory and avoid frame drops."
+      ],
+      "pre_creation_grounding": [
+        "Lock ONE master engine (Remotion, HyperFrames, Motion Canvas, ManimCE, or Blender) and document shot budget, aspect ratio (16:9 1920x1080 or 9:16 1080x1920), fps (60fps default for SaaS/motion), and exact total duration.",
+        "Query 60fps motion references (60fps_search_shots -> 60fps_get_motion_breakdown -> 60fps_get_motion_code) for at least 2 real shipped motion references (Linear/Stripe/Apple) and record exact spring physics (mass, stiffness, damping, stagger).",
+        "If showcasing a product/UI: capture real product screens at 2x via playwright or hyperframes capture, OR ground UI structure/tokens via mobbin (search_screens / get_design_code) and official SVG brand logos. Never invent unverified product metrics.",
+        "If a reference video URL is provided: extract frames via youtube-video-inspector or ffmpeg look into a contact sheet and inspect with read_file to extract palette, typography, shot durations, and pacing grammar (borrow grammar only, never assets).",
+        "Author a deterministic BEATMAP.md / SPEC.md defining: Hook (0-2s), 1 idea per beat, 20% decisive transitions (0.35-0.55s) / 80% calm alive hold (100%->104% push-in + active internal animation), peak moment, and >= 1.5s final brand hold.",
+        "Confirm audio/voiceover language, music stem plan, and -14 LUFS mastering target before rendering final encodes."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "vm_probe_spec",
+          "check": "Run ffmpeg/ffprobe on final MP4: exact requested resolution (e.g. 1920x1080), CFR fps (60fps for SaaS/motion, >= 30fps minimum, zero VFR), codec H.264 yuv420p BT.709 TV range (crf <= 16 or >= 15 Mbps), +faststart, zero corrupted streams, duration within +/-0.2s of spec."
+        },
+        {
+          "id": "vm_visual_contact_sheet_and_anti_freeze",
+          "check": "Run ffmpeg look (--tiles 3x2 overview + 2 distinct timestamps per animated chart/gauge/cursor/zoom sequence + 360px phone readability strip) AND inspect EVERY PNG with read_file: zero blurry scaled text (2x oversampling verified), zero clipped descenders/titles, zero text overlap during swaps, verified frame-to-frame motion progression, zero dead/frozen beats outside intentional holds."
+        },
+        {
+          "id": "vm_audio_loudness_and_sync",
+          "check": "When audio is present: run ffmpeg ebur128 / loudness check proving integrated loudness -14.0 LUFS (+/-1.0 LU), True Peak <= -1.0 dBTP (zero clipping), SFX mixed at -12 dB under voiceover, and SFX peaks aligned within <= 2 frames (33ms at 60fps) of visual hit/transition peak."
+        },
+        {
+          "id": "vm_determinism_and_physics",
+          "check": "Static code/project audit: zero Math.random() / Date.now() / live requestAnimationFrame clocks during render, zero will-change: transform on zoomable containers (prevents Chromium 1x raster zoom blur), zero linear easing on UI/camera/typography moves (all transitions use calibrated springs with damping ratio >= 0.72 or asymmetric S-curves)."
+        },
+        {
+          "id": "vm_safe_zones_and_copy",
+          "check": "All captions and key titles inside 80% title-safe area (90% action-safe; on 9:16 vertical, clear of bottom/right mobile HUD zones), zero em-dashes/en-dashes in copy/subtitles/VO scripts, zero unrequested company names or sensitive data."
+        },
+        {
+          "id": "vm_hardware_render_hygiene",
+          "check": "Serialize heavy local renders (render_concurrency = 1) to protect host memory; run project dry-run/still smoke check (0 errors) before full encode."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "Apple Keynote Product Launch Film",
+          "Google Hardware & AI Launch Film",
+          "Linear & Stripe 60fps Product Motion Design"
+        ],
+        "97_to_100_world_class": "Indistinguishable from an Apple Keynote, Google launch, Linear, or Stripe studio film. Unmistakable visual hook within 1.5s; monumental typographic restraint (1 to 4 words per hero beat, crisp vector/2x oversampled text even at 1.5x zoom); spatial Z-layering and continuous motivated camera continuity (telephoto push-in, seamless element handoffs/morphs rather than random hard cuts); asymmetric spring physics (fast decisive launch, long silky settle, damping ratio >= 0.72, zero cartoon bounce); 80% calm readable holds brought alive by real internal vector/UI motion (Trim Paths, tabular counters, Bezier curved cursor with hover anticipation) and optical glass/shader depth; bespoke tactile matte sound design synced to the exact frame with dramatic silence before the >= 1.5s final brand hold; passes muted one-sentence story test AND -14 LUFS broadcast check.",
+        "90_to_96_strong": "Clean, readable, well-timed 60fps motion with proper spring easing, verified audio sync, and real product visuals, with only 1 minor studio-craft gap (e.g. slightly predictable cuts instead of seamless match-cuts, or minor pacing/sound choreography refinements).",
+        "80_to_89_solid": "Competent product video with clean exports and no technical errors, yet reads closer to a standard SaaS promo than an iconic Apple/Linear studio launch.",
+        "below_80_reject_or_prototype": "Generic AI promo template look: centered gradient text over static purple/indigo backdrop, linear or bouncy cartoon easings, blurry rasterized text during camera zoom, cramped full-screen screenshot dumps, chaotic camera wobble during reading, repetitive slide-in transitions every shot, robotic straight-line cursor, cheap metallic/stock chime SFX, unnormalized/clipping audio, or unverified renders."
+      },
+      "anti_patterns_instant_reject": [
+        "Linear easing on camera moves, UI cards, or kinetic typography, or rubbery cartoon bounce/elastic easing on professional UI.",
+        "Blurry scaled typography caused by will-change: transform / translate3d / CSS filters on zooming containers or 1x raster screenshots zoomed > 1.15x.",
+        "Unverified render: claiming video quality without inspecting actual extracted frames (ffmpeg look + read_file) and probe/loudness JSON metrics.",
+        "Fake static PNG baking of elements that should animate internally (gauges, counters, typing, charts) or dead/frozen stretches > 1.5s mid-film.",
+        "Audio failing -14 LUFS (+/-3.0 LU) or clipping (> -0.5 dBTP), or amateur metallic/cartoon SFX.",
+        "Mixing two master video engines on the same deliverable (e.g. half Remotion + half HyperFrames).",
+        "Generic AI purple/rainbow two-stop gradient background, decorative emoji icons inside SaaS UI, lorem ipsum / fabricated metrics, or em-dashes/en-dashes in copy/captions.",
+        "Non-deterministic render code (Math.random(), Date.now(), unpaused CSS transitions) or hard-cropping 16:9 to 9:16 instead of recomposing layout for vertical safe zones."
+      ]
+    },
+    "3d_webgl": {
+      "id": "3d_webgl",
+      "display_name": "Studio 3D, WebGL/WebGPU, Blender & CAD/3D Print",
+      "memory_tag": "3d_webgl",
+      "local_ram_profile": "heavy",
+      "render_concurrency": 1,
+      "priority_weight": 1.0,
+      "benchmark_targets": [
+        "Awwwards Site of the Day / Developer Award 3D WebGL & WebGPU",
+        "Pixar / Blender Studio AgX OpenColorIO PBR Lookdev",
+        "Precision Parametric Manufacturing CAD & FDM/Multi-Color 3D Print"
+      ],
+      "curated_vocabulary": [
+        "Lighting & IBL: HDRI irradiance, 3-point key/fill/rim, GI bounce, motivated area lights",
+        "Shadows & Occlusion: PCFShadowMap, soft Contact Shadows, GTAO/SSAO, shadow bias hygiene",
+        "PBR & Color Pipeline: AgX / ACESFilmic tone mapping, sRGB albedo, Non-Color roughness/normal/AO maps, trim sheets",
+        "Geometry & Perf: InstancedMesh / BatchedMesh, LOD/HLOD, Draco + KTX2/WebP <= 1024px, < 100 draw calls",
+        "Post-FX & Atmosphere: Selective bloom (luminance threshold), height/volumetric fog, Fresnel rim, crisp AA"
+      ],
+      "detection_keywords": {
+        "high_weight": [
+          "3d",
+          "webgl",
+          "webgpu",
+          "three.js",
+          "threejs",
+          "react three fiber",
+          "r3f",
+          "drei",
+          "tsl",
+          "glsl",
+          "shader",
+          "blender",
+          "nanode",
+          "nano banana render",
+          "glb",
+          "gltf",
+          "gltf-transform",
+          "draco",
+          "ktx2",
+          "hdri",
+          "pbr",
+          "agx",
+          "lookdev",
+          "turntable",
+          "gaussian splatting",
+          "poly haven",
+          "sketchfab",
+          "theatre.js",
+          "openscad",
+          "build123d",
+          "cadquery",
+          "cad",
+          "cao",
+          "stl",
+          "3mf",
+          "step",
+          "orcaslicer",
+          "impression 3d",
+          "3d print",
+          "slicing",
+          "tranchage",
+          "gridfinity",
+          "mesh",
+          "maillage"
+        ],
+        "standard": [
+          "scene 3d",
+          "camera 3d",
+          "eclairage",
+          "lighting",
+          "materiau",
+          "material",
+          "texture",
+          "normal map",
+          "roughness",
+          "metalness",
+          "postprocessing",
+          "bloom",
+          "ssao",
+          "dof",
+          "contact shadows",
+          "instancedmesh",
+          "orbitcontrols",
+          "scroll 3d",
+          "modelisation",
+          "boitier",
+          "enclosure",
+          "piece 3d",
+          "filament",
+          "gcode"
+        ]
+      },
+      "workspace_signals": {
+        "files_any": [
+          "exports.py",
+          "blender_scene.py",
+          "scene.blend"
+        ],
+        "folders_any": [
+          "models",
+          "assets/3d",
+          "cad"
+        ],
+        "extensions_any": [
+          ".blend",
+          ".glb",
+          ".gltf",
+          ".hdr",
+          ".exr",
+          ".glsl",
+          ".wgsl",
+          ".scad",
+          ".stl",
+          ".3mf",
+          ".step"
+        ],
+        "package_json_deps_any": [
+          "three",
+          "@react-three/fiber",
+          "@react-three/drei",
+          "@react-three/postprocessing",
+          "postprocessing",
+          "@theatre/core",
+          "@gltf-transform/cli"
+        ],
+        "pyproject_deps_any": [
+          "build123d",
+          "cadquery",
+          "trimesh"
+        ]
+      },
+      "mandatory_local_skills": [
+        "3d-asset-hunter",
+        "blender-mcp"
+      ],
+      "situational_local_skills": {
+        "web_3d_threejs_r3f": [
+          "threejs-react-three-fiber",
+          "threejs-lighting",
+          "threejs-materials",
+          "threejs-postprocessing",
+          "threejs-shaders",
+          "threejs-animation",
+          "threejs-performance",
+          "threejs-asset-pipeline",
+          "threejs-textures",
+          "r3f-mobile-optimizer",
+          "studio-liquid-glass-shaders",
+          "gsap-scrolltrigger",
+          "lenis-smooth-scroll",
+          "algorithmic-art"
+        ],
+        "blender_lookdev_render": [
+          "blender-mcp",
+          "nano-banana-blender-render",
+          "3d-asset-hunter",
+          "google-flow-pomelli"
+        ],
+        "cad_and_3d_printing": [
+          "cad",
+          "openscad",
+          "parametric-3d-printing",
+          "print3d",
+          "cli-anything-threemf"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "blender",
+          "when": "always",
+          "tools": [
+            "get_addon_status",
+            "get_scene_info",
+            "execute_blender_code",
+            "look",
+            "search_assets",
+            "import_asset",
+            "generate_3d",
+            "generate_gaussian_world"
+          ]
+        },
+        {
+          "server": "context7",
+          "when": "always",
+          "tools": [
+            "resolve-library-id",
+            "query-docs"
+          ]
+        },
+        {
+          "server": "playwright",
+          "when": "WebGL/WebGPU/R3F web scene",
+          "tools": [
+            "browser_navigate",
+            "browser_resize",
+            "browser_console_messages",
+            "browser_evaluate",
+            "browser_take_screenshot"
+          ]
+        },
+        {
+          "server": "chrome-devtools",
+          "when": "WebGL/WebGPU profiling & FPS/heap trace",
+          "tools": [
+            "performance_start_trace",
+            "performance_stop_trace",
+            "performance_analyze_insight",
+            "list_console_messages",
+            "take_screenshot",
+            "evaluate_script"
+          ]
+        },
+        {
+          "server": "google-flow",
+          "when": "AI PBR texture references or image renders",
+          "tools": [
+            "gflow_generate_image",
+            "gflow_decompose_image_layers",
+            "gflow_upscale_image"
+          ]
+        },
+        {
+          "server": "openscad",
+          "when": "OpenSCAD parametric CAD",
+          "tools": [
+            "check_openscad",
+            "validate",
+            "render",
+            "measure",
+            "export_model"
+          ]
+        },
+        {
+          "server": "orcaslicer",
+          "when": "3D print slicing & DfAM plate check",
+          "tools": [
+            "load_model",
+            "diagnose_plate",
+            "check_placement",
+            "check_profile_physics",
+            "slice_and_wait",
+            "get_slice_warnings",
+            "render_plate"
+          ]
+        },
+        {
+          "server": "cad_cad",
+          "when": "Pro CAD/ECAD/FEA solvers, STEP check & interactive 3D viewport",
+          "tools": [
+            "gemcad_setup",
+            "gemcad_check_step",
+            "cadquery_or_build123d_execute",
+            "calculix_gmsh_run_fea",
+            "gemcad_viewer_control",
+            "gemcad_viewer_capture"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Use exact live blender MCP tool names: execute_blender_code and look (NEVER non-existent execute_python or screenshot).",
+        "Adapt local render settings to host hardware (prefer Eevee / headless previews over heavy CPU path-tracing on integrated GPUs) and keep render_concurrency = 1.",
+        "NEVER auto-start a physical 3D print without explicit user confirmation AND a fresh empty-bed visual check."
+      ],
+      "pre_creation_grounding": [
+        "Select exact 3D sub-track: (A) Interactive WebGL/WebGPU (Three.js / R3F / Drei), (B) Blender Lookdev / Photoreal Render, or (C) Parametric Manufacturing CAD / 3D Printing (cad build123d / openscad / CadQuery -> orcaslicer).",
+        "Real Assets First (Zero Primitive Placeholders): query real CC0/Sketchfab PBR meshes & neutral studio HDRIs via blender MCP (search_assets on Poly Haven / Sketchfab) or 3d-asset-hunter before writing geometry code. Only construct geometry procedurally for CAD engineering, parametric forms, or stylized shader sculptures.",
+        "API Grounding via context7: verify current Three.js (HDRLoader not deprecated RGBELoader, THREE.Timer not Clock, PCFShadowMap not PCFSoftShadowMap, three/addons/ not examples/jsm/, RenderPipeline + three/webgpu / three/tsl) or Blender Python API signatures before writing code.",
+        "Lock real-world metric scale (1 unit = 1m for 3D/WebGL, 1 unit = 1mm +Z up for CAD), base pivot at min_y = 0.0 (ground contact), color transform (AgX OpenColorIO in Blender; ACESFilmicToneMapping + SRGBColorSpace in Three.js, Non-Color/NoColorSpace for data maps), and IBL HDRI + 3-point key/fill/rim light plan.",
+        "Lock performance & RAM budgets upfront: optimized web GLB <= 5 MB (initial download <= 4 MB), textures resized <= 1024px WebP/KTX2, < 100 draw calls via Instances/InstancedMesh, bounded dpr={[1, 2]} ([1, 1.5] mobile).",
+        "For Physical CAD/3D Print: verify exact datasheet dimensions (min 2 sources) and target printer limits (build volume, min wall >= 1.2 mm, overhang < 45 deg, fit clearance 0.2-0.3 mm)."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "3d_multi_angle_visual_qa",
+          "check": "Blender scenes: capture >= 3 distinct angles (hero 3/4, opposite/back, top/detail) via blender MCP look (or headless render PNGs) and inspect ALL images with read_file. WebGL/R3F scenes: capture live Desktop 1440x900 + Mobile 390x844 + 2 camera angles/scroll states via playwright browser_take_screenshot and inspect ALL with read_file. CAD/OpenSCAD: generate & inspect multi-angle snapshots (front/side/top/iso)."
+        },
+        {
+          "id": "3d_glb_pipeline_and_material_survival",
+          "check": "When exporting GLB from Blender: run headless CLI export (export_apply=False, export_draco_mesh_compression_enable=False), optimize via individual @gltf-transform/cli steps (resize --width 1024 --height 1024 -> webp --quality 90 or ktx2 -> draco, NEVER optimize), and verify via gltf-transform inspect that GLB is <= 5 MB (<= 10 MB for hero multi-asset worlds), zero missing textures, zero lost procedural nodes, and zero pink/black unlit meshes."
+        },
+        {
+          "id": "3d_webgl_runtime_perf_and_console",
+          "check": "For WebGL/WebGPU apps: playwright browser_console_messages = 0 uncaught errors AND 0 Three.js deprecation/shader warnings; browser_evaluate / chrome-devtools trace proves >= 55-60 FPS steady frame rate, renderer.info.render.calls <= 100, bounded dpr (<= 2 desktop, <= 1.5 mobile), PerformanceMonitor or AdaptiveDpr, zero setState inside useFrame, zero per-frame Vector3/Matrix4 GC allocations, and clean .dispose() on unmount."
+        },
+        {
+          "id": "3d_physical_grounding_and_pbr",
+          "check": "Verified visual contact (objects rest on floor with contact shadow/AO, zero floating/sinking/z-fighting/inverted normals), real-world proportions, physically plausible PBR albedo/roughness/metalness (Non-Color data textures, sRGB albedo), HDRI IBL + motivated key/rim lighting, and ACESFilmic/AgX tone mapping without blown-out highlights or muddy flat greys."
+        },
+        {
+          "id": "3d_cad_dfm_and_print_safety",
+          "check": "For CAD/3D Print only: watertight manifold check (cad model dfm exit 0 / watertight: true / openscad validate), interference check = 0 unintended overlaps on assemblies, fits target printer build volume, orcaslicer diagnose_plate + get_slice_warnings clean, and NEVER start a physical print without explicit user confirmation and empty-bed verification."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "Awwwards Site of the Day / Developer Award 3D WebGL & WebGPU",
+          "Pixar / Blender Studio AgX OpenColorIO PBR Lookdev",
+          "Industrial Parametric CAD & DfAM Print Standards"
+        ],
+        "97_to_100_world_class": "Awwwards SOTD / Pixar-Blender Studio lookdev / industrial CAD grade. Every hero object is a richly detailed, properly UV-mapped PBR mesh (real CC0/Sketchfab/sculpted/CAD topology with beveled edges, never raw primitives) grounded with believable micro-surface roughness variation, AgX or ACESFilmic tone mapping, balanced HDRI reflections + sculpted key/fill/rim light + contact shadows/AO. Web scenes load rapidly (<= 4 MB initial compressed payload), lock 60 FPS with <= 100 draw calls, feature butter-smooth damped camera choreography / scroll-linked staging (Lenis/Theatre/GSAP) with subtle post-processing (selective bloom, crisp anti-aliasing, zero banding), and pass 0-error multi-viewport Playwright + visual inspection. CAD parts pass watertight DFM + interference + slicer checks on the first print.",
+        "90_to_96_strong": "Solid PBR lighting, real imported meshes, clean TypeScript/R3F or Blender Python architecture, good frame rate, and multi-angle verification, with minor polish remaining in atmosphere, material micro-detail, or camera framing.",
+        "80_to_89_solid": "Clean working 3D scene or printable CAD model with valid assets and lighting, yet visually safe or slightly uniform compared to studio lookdev or Awwwards SOTD.",
+        "below_80_reject_or_prototype": "Classic Three.js tutorial / AI prototype look: floating BoxGeometry/SphereGeometry/TorusKnot placeholder objects, harsh single white directional light + flat AmbientLight with zero HDRI environment, pitch-black metallic surfaces (missing envMap), un-baked Blender procedural textures lost on GLB export, > 20 MB uncompressed 4K textures, deprecated Three.js APIs (RGBELoader, examples/jsm, Clock, sRGBEncoding), setState in useFrame, uncaught WebGL console errors, or zero visual inspection."
+      },
+      "anti_patterns_instant_reject": [
+        "Using raw primitives (BoxGeometry, CylinderGeometry, SphereGeometry, BoxMesh, CSGBox3D) to fake furniture, electronics, architecture, characters, or hero product objects instead of real CC0/Sketchfab/CAD meshes.",
+        "Shipping any Blender/WebGL/CAD 3D scene without inspecting >= 3 rendered angles or live Playwright screenshots via read_file.",
+        "Missing IBL environment lighting (scene.environment / Environment / HDRI) causing dead-black PBR metals or flat plastic shading, or missing OutputPass / tone mapping causing washed-out linear colors.",
+        "Running gltf-transform optimize (destroys mesh topology via simplify), applying Blender Array modifiers on GLB export, or shipping uncompressed > 15 MB web GLBs with 4K raw PNG textures.",
+        "Deprecated Three.js APIs causing warnings/breakage (examples/jsm/, RGBELoader, sRGBEncoding, PCFSoftShadowMap, THREE.Clock, useLegacyLights) or calling blender MCP with non-existent tool names (execute_python / screenshot instead of execute_blender_code / look).",
+        "Calling React setState inside useFrame, running unbounded window.devicePixelRatio (3x Retina frame drops), exceeding 150 draw calls without Instances/InstancedMesh, or leaving WebGL console errors/memory leaks.",
+        "Triggering heavy unthrottled local CPU Cycles path-tracing on constrained hosts when Eevee or lightweight preview rendering should be used.",
+        "Auto-starting a physical 3D print without prior empty-bed check and explicit user confirmation, or shipping non-watertight/unvalidated STL/3MF geometry."
+      ]
+    },
+    "games": {
+      "id": "games",
+      "display_name": "Studio Jeux Video (2D/3D, WebGL, Godot, Unity & Pixel Art)",
+      "memory_tag": "games",
+      "local_ram_profile": "heavy",
+      "render_concurrency": 1,
+      "priority_weight": 1.0,
+      "benchmark_targets": [
+        "Nintendo (input precision, tactile feedback, 30-second core loop clarity)",
+        "Supercell (instant readability, juicy 3-channel UI/combat feedback, mobile ergonomics)",
+        "Indie-GOTY (Celeste, Hades, Hollow Knight, Balatro: cohesive art direction, zero filler, tight feel)"
+      ],
+      "curated_vocabulary": [
+        "Game Feel: Coyote time (80-120ms), input buffering (100-150ms), hitstop (30-80ms), trauma^2 camera shake, squash-and-stretch",
+        "Combat & Readability: Anticipation/active/recovery frames, hitbox/hurtbox clarity, 3-channel feedback (visual + motion + SFX)",
+        "Camera & Space: Look-ahead framing, soft dead-zone, figure-ground value separation, fixed 60Hz physics step",
+        "Audio & Mix: Pooled SFX with +/-8% pitch variance, spatial attenuation/HRTF, -14 LUFS adaptive mix",
+        "HUD & Controls: Tabular numerals on live counters, keyboard + gamepad focus nav, >= 44px touch targets"
+      ],
+      "detection_keywords": {
+        "high_weight": [
+          "godot",
+          "gdscript",
+          "project.godot",
+          "tscn",
+          "tres",
+          "jeu video",
+          "game dev",
+          "gameplay",
+          "game feel",
+          "tilemap",
+          "platformer",
+          "roguelike",
+          "tycoon",
+          "rpg",
+          "metroidvania",
+          "pixel art",
+          "spritesheet",
+          "hitstop",
+          "coyote time",
+          "multiplayer enet",
+          "shader jeu",
+          "hud jeu",
+          "webgl game",
+          "phaser",
+          "pixijs",
+          "r3f game",
+          "three.js game",
+          "boss fight",
+          "inventory system",
+          "combat system"
+        ],
+        "standard": [
+          "jeu",
+          "game",
+          "niveau",
+          "level design",
+          "personnage",
+          "ennemi",
+          "physique 2d",
+          "physique 3d",
+          "manette",
+          "gamepad",
+          "joystick",
+          "collision",
+          "hitbox",
+          "hurtbox",
+          "particules",
+          "save system",
+          "animationtree",
+          "characterbody",
+          "multimesh",
+          "npc",
+          "quest"
+        ]
+      },
+      "workspace_signals": {
+        "files_any": [
+          "project.godot",
+          "export_presets.cfg"
+        ],
+        "folders_any": [
+          "addons/gut",
+          "scenes",
+          "autoload"
+        ],
+        "extensions_any": [
+          ".tscn",
+          ".gd",
+          ".gdshader",
+          ".tres"
+        ],
+        "package_json_deps_any": [
+          "phaser",
+          "pixi.js",
+          "@dimforge/rapier3d",
+          "@dimforge/rapier2d"
+        ],
+        "pyproject_deps_any": [
+          "pygame"
+        ]
+      },
+      "mandatory_local_skills": [
+        "game-feel",
+        "game-ui-ux",
+        "3d-asset-hunter",
+        "ui-symmetry-and-visual-qa"
+      ],
+      "situational_local_skills": {
+        "godot_engine": [
+          "godot-master",
+          "godot-gdscript",
+          "godot-nodes-scenes",
+          "godot-animation",
+          "godot-ui-control",
+          "godot-gdscript-headless-testing",
+          "mandatory-visual-qa",
+          "godot-3d-essentials",
+          "godot-shaders",
+          "godot-gdscript-patterns",
+          "godot-export",
+          "godot-multiplayer"
+        ],
+        "webgl_or_r3f_game": [
+          "threejs-react-three-fiber",
+          "threejs-animation",
+          "threejs-lighting",
+          "threejs-materials",
+          "threejs-postprocessing",
+          "threejs-shaders",
+          "r3f-mobile-optimizer",
+          "webapp-testing"
+        ],
+        "3d_assets_or_custom_art": [
+          "blender-mcp",
+          "google-flow-pomelli",
+          "elevenlabs",
+          "agency-agents"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "godot-mcp",
+          "when": "Godot project",
+          "tools": [
+            "run_project",
+            "stop_project",
+            "get_debug_output",
+            "get_project_info"
+          ]
+        },
+        {
+          "server": "godot-editor-mcp",
+          "when": "Godot editor inspection",
+          "tools": [
+            "get_current_scene",
+            "list_nodes",
+            "get_node_properties",
+            "get_project_info",
+            "execute_editor_script"
+          ]
+        },
+        {
+          "server": "context7",
+          "when": "always",
+          "tools": [
+            "resolve-library-id",
+            "query-docs"
+          ]
+        },
+        {
+          "server": "blender",
+          "when": "3D models or Blender QA",
+          "tools": [
+            "execute_blender_code",
+            "look",
+            "search_assets",
+            "import_asset"
+          ]
+        },
+        {
+          "server": "google-flow",
+          "when": "2D icons, sprites or UI art",
+          "tools": [
+            "gflow_generate_image",
+            "gflow_decompose_image_layers",
+            "gflow_generate_svg_layers"
+          ]
+        },
+        {
+          "server": "playwright",
+          "when": "WebGL or HTML5 game",
+          "tools": [
+            "browser_navigate",
+            "browser_console_messages",
+            "browser_take_screenshot"
+          ]
+        },
+        {
+          "server": "chrome-devtools",
+          "when": "WebGL game performance trace",
+          "tools": [
+            "performance_start_trace",
+            "performance_stop_trace",
+            "list_console_messages"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Match the user's game engine (WebGL/Canvas, Godot, Unity, Phaser, PixiJS, or custom); apply Godot-specific rules and skills ONLY when project.godot exists or Godot is requested.",
+        "Activate mandatory-visual-qa ONLY when project.godot exists in the active workspace.",
+        "Prefer crisp vector/transparent PNG assets or clean procedural shaders over flat primitive placeholders."
+      ],
+      "pre_creation_grounding": [
+        "Inspect workspace engine and architecture first (package.json, project.godot if present, scene hierarchy, InputMap, or codebase map) before designing.",
+        "Lock a Game Feel & Art Direction Spec: target genre benchmark (Nintendo/Supercell/indie-GOTY), core 30-second loop, color value separation (foreground vs interactive vs background), fixed 60 Hz physics budget, and concrete feel numbers (coyote time 80-120ms, input buffer 100-150ms, hitstop 30-80ms, trauma^2 shake).",
+        "For 3D scenes: ground all props/furniture/characters in real CC0 PBR meshes via 3d-asset-hunter (Poly Haven, Kenney, Quaternius, KayKit, Khronos) or blender MCP normalized to 1 unit = 1 meter with min_y = 0.0 and 3-angle inspection (Front, Profile, 3/4).",
+        "For 2D UI/icons/sprites: ensure >= 20px transparent safe margin on sprites/icons with shadows, or a strict integer-grid pixel art palette.",
+        "For audio: plan 3-channel tactile feedback (visual + motion + audio) using pooled SFX with subtle pitch variation and adaptive music mastered cleanly at -14 LUFS."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "game_godot_parse_boot",
+          "check": "Godot Engine Parse & Boot Gate (ONLY if project.godot exists): godot --headless --path <project> --import then godot --headless --path <project> --quit exits 0 with ZERO parse errors, ZERO script errors, and ZERO broken res:// UIDs."
+        },
+        {
+          "id": "game_gdscript_static",
+          "check": "GDScript Static Quality Gate (ONLY if .gd modified): gdformat --check and gdlint pass with 0 errors; strict static typing (: and ->, typed Arrays/Dictionaries, StringName keys)."
+        },
+        {
+          "id": "game_headless_tests",
+          "check": "Headless Automated Gameplay/UI Test Gate: run engine-appropriate headless automated tests (exiting 0) verifying core mechanics, save/load, and responsive HUD layout."
+        },
+        {
+          "id": "game_real_visual_qa",
+          "check": "Real Visual QA Gate: launch silently (playwright headless for WebGL/HTML5 games, or headless engine capture for native games), capture real viewport screenshots across target aspect ratios, and inspect every capture directly via read_file checking 0 clipped text, 0 cropped shadows, 0 floating/clipped 3D meshes, and mathematical HUD symmetry."
+        },
+        {
+          "id": "game_webgl_perf",
+          "check": "WebGL/R3F Runtime Gate (if web game): Playwright + chrome-devtools verify 0 console errors, 0 uncaught page errors, stable 60fps trace (< 16.7ms frame time), < 100 draw calls on mobile profile, DPR capped [1, 1.5], and zero React setState inside useFrame."
+        },
+        {
+          "id": "game_3d_asset_integrity",
+          "check": "3D Asset Integrity Gate (if .glb/.gltf added): verified 3-angle Blender render (Front, Profile, 3/4 via blender look), base grounded at min_y = 0.0, zero primitive BoxMesh/CSG substitutes for real props or furniture."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "Nintendo (sub-frame responsiveness & core loop clarity)",
+          "Supercell (3-channel tactile UI/combat juice & readability)",
+          "Indie-GOTY (Celeste, Hades, Hollow Knight, Balatro)"
+        ],
+        "97_to_100_world_class": "Plays and looks like a curated Nintendo, Supercell, or indie-GOTY vertical slice: instant sub-frame input responsiveness, calibrated juice (anticipation, hitstop, trauma^2 shake, squash-stretch, layered SFX with pitch variance), unmistakable figure-ground silhouette and lighting mood, clean HUD typography split (tabular data numerals vs display titles), full keyboard + gamepad/touch ergonomics, rock-solid 60fps performance, cleanly decoupled state/presentation architecture, and 100% live visual + headless test proof.",
+        "90_to_96_strong": "Clean architecture, solid playable loop, good visuals and real screenshots verified, minor polish opportunities in camera look-ahead, audio layering, particle timing, or ultrawide/mobile safe-area margins.",
+        "80_to_89_solid": "Compiles and plays without crashes, but feels stiff or flat: linear tweens, silent UI/impacts, weak visual hierarchy, generic lighting, incomplete gamepad focus, or thin feedback loop.",
+        "below_80_reject_or_prototype": "Generic prototype/tech-demo look, unverified code, primitive cubes standing in for props, clipped HUD text, hardcoded raw keys, runtime errors, or zero visual screenshot inspection."
+      },
+      "anti_patterns_instant_reject": [
+        "Using raw primitive meshes (BoxGeometry, BoxMesh, CylinderMesh, SphereMesh, CSGBox3D) to fake furniture, electronics, props, or characters in a production 3D scene instead of real CC0 .glb/.gltf meshes.",
+        "Flat primitive geometric icons, system emojis as game icons, or unpadded sprites/buttons with shadows clipped at texture edges (< 20px transparent margin).",
+        "Unverified game code: failing to run automated engine/gameplay tests (or Playwright for WebGL) and failing to visually inspect real rendered screenshots.",
+        "Stiff, lifeless game feel: linear movement/tweens with zero anticipation, zero hit/press feedback, silent interactions, or frame-rate-dependent physics updates.",
+        "Tightly coupled game architecture: presentation/UI mutating core state directly, expensive per-frame scene queries or asset loads in the hot update loop, or mutating shared asset resources without cloning.",
+        "Broken HUD ergonomics: clipped or overlapping labels, ornate display fonts used on fast-changing HP/ammo/timer numbers, broken gamepad focus navigation, or missing mobile safe areas / < 44px touch targets.",
+        "In WebGL/R3F games: triggering React setState inside useFrame, uncapped Retina DPR, > 150 uninstanced draw calls, or console/shader compile errors."
+      ]
+    },
+    "apps_web_ui": {
+      "id": "apps_web_ui",
+      "display_name": "Studio Apps, Mobile & Web UI (Apple HIG, Liquid Glass, Linear/Stripe/Awwwards)",
+      "memory_tag": "apps_web_ui",
+      "local_ram_profile": "medium",
+      "render_concurrency": 2,
+      "priority_weight": 1.0,
+      "benchmark_targets": [
+        "Apple iOS HIG & Liquid Glass (fluid direct manipulation, interruptible springs, optical refraction)",
+        "Linear & Raycast (razor-sharp contrast, zero-latency keyboard workflows, restrained density)",
+        "Stripe, Vercel & Awwwards Site of the Day (editorial hierarchy, tactile micro-interactions, 60fps composite motion)"
+      ],
+      "detection_keywords": {
+        "high_weight": [
+          "landing page",
+          "site web",
+          "application web",
+          "application mobile",
+          "web app",
+          "webapp",
+          "dashboard",
+          "saas ui",
+          "interface",
+          "ui/ux",
+          "design system",
+          "design.md",
+          "next.js",
+          "nextjs",
+          "react",
+          "tailwind",
+          "shadcn",
+          "expo",
+          "react native",
+          "ios app",
+          "android app",
+          "apple hig",
+          "liquid glass",
+          "mobbin",
+          "awwwards",
+          "linear style",
+          "stripe style",
+          "raycast style",
+          "figma",
+          "component library",
+          "chrome extension",
+          "pwa",
+          "redesign",
+          "front-end",
+          "frontend",
+          "pricing page",
+          "onboarding flow",
+          "mobile app"
+        ],
+        "standard": [
+          "page",
+          "ecran",
+          "screen",
+          "composant",
+          "component",
+          "formulaire",
+          "form",
+          "modal",
+          "drawer",
+          "sheet",
+          "navbar",
+          "sidebar",
+          "hero",
+          "bento",
+          "carte",
+          "card",
+          "bouton",
+          "button",
+          "tableau",
+          "table",
+          "chart",
+          "dark mode",
+          "responsive",
+          "accessible",
+          "accessibility",
+          "wcag",
+          "a11y",
+          "animation ui",
+          "micro-interaction",
+          "scroll",
+          "lenis",
+          "gsap",
+          "framer motion",
+          "reanimated",
+          "webos",
+          "lg tv",
+          "tvos"
+        ]
+      },
+      "workspace_signals": {
+        "files_any": [
+          "app.json",
+          "eas.json",
+          "DESIGN.md",
+          "tailwind.config.ts",
+          "tailwind.config.js",
+          "tailwind.config.mjs",
+          "components.json",
+          "manifest.json",
+          "next.config.ts",
+          "next.config.mjs",
+          "next.config.js"
+        ],
+        "folders_any": [
+          "src/components",
+          "components",
+          "app/(tabs)"
+        ],
+        "extensions_any": [
+          ".tsx",
+          ".jsx",
+          ".css",
+          ".svelte",
+          ".vue"
+        ],
+        "package_json_deps_any": [
+          "next",
+          "react",
+          "expo",
+          "react-native",
+          "tailwindcss",
+          "vite",
+          "astro",
+          "svelte",
+          "vue"
+        ],
+        "pyproject_deps_any": []
+      },
+      "mandatory_local_skills": [
+        "best-practices",
+        "search",
+        "awesome-design-md",
+        "hallmark",
+        "design-taste-frontend",
+        "impeccable",
+        "ui-ux-pro-max",
+        "apple-design",
+        "emil-design-eng",
+        "better-ui",
+        "animation-performance",
+        "break-ui",
+        "web-design-guidelines",
+        "webapp-testing"
+      ],
+      "situational_local_skills": {
+        "craft_and_a11y": [
+          "better-typography",
+          "better-accessibility",
+          "better-colors",
+          "better-layout"
+        ],
+        "web_react_nextjs": [
+          "react-best-practices",
+          "composition-patterns",
+          "react-view-transitions",
+          "ui-styling",
+          "21st-ui",
+          "magic-ui",
+          "ask-sonner",
+          "ui-ux-pro-designer",
+          "studio-liquid-glass-shaders",
+          "mobile-native",
+          "animate",
+          "review-animations",
+          "find-animation-opportunities",
+          "animation-vocabulary",
+          "gestures",
+          "choreograph",
+          "lenis-smooth-scroll",
+          "gsap-core",
+          "gsap-react",
+          "gsap-scrolltrigger",
+          "gsap-performance",
+          "pick-ui-library",
+          "design-system",
+          "redesign-screen",
+          "oneshot-hero-landing",
+          "prototype",
+          "frontend-design",
+          "deploy-to-vercel",
+          "agent-browser"
+        ],
+        "expo_react_native_mobile": [
+          "expo-overview",
+          "expo-native-ui",
+          "expo-ui",
+          "expo-router",
+          "expo-design-system",
+          "expo-data-fetching",
+          "expo-dev-client",
+          "expo-mascot",
+          "expo-project-structure",
+          "animate-expo",
+          "react-native-best-practices",
+          "react-native-skills",
+          "ios-icon-gen",
+          "eas-app-stores",
+          "eas-update",
+          "eas-workflows",
+          "eas-hosting",
+          "eas-observe",
+          "eas-simulator",
+          "write-swift"
+        ],
+        "tv_webos": [
+          "lg-webos-appletv",
+          "lumen-webos",
+          "cleanyourtv-webos",
+          "free-my-tv-webos",
+          "lg-tv-mcp-control",
+          "lg-webos-debloat-glasshouse"
+        ],
+        "chrome_extension": [
+          "chrome-extension",
+          "wxt-browser-extensions"
+        ],
+        "fullstack_backend": [
+          "supabase",
+          "supabase-postgres-best-practices"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "mobbin",
+          "when": "always",
+          "tools": [
+            "search_screens",
+            "search_flows",
+            "search_sections",
+            "get_design_code",
+            "compare_designs",
+            "audit_my_ui"
+          ]
+        },
+        {
+          "server": "library",
+          "aliases": [
+            "60fps",
+            "60fps_60fps"
+          ],
+          "when": "always",
+          "tools": [
+            "60fps_search_shots",
+            "60fps_get_motion_breakdown",
+            "60fps_get_motion_code"
+          ]
+        },
+        {
+          "server": "playwright",
+          "when": "always",
+          "tools": [
+            "browser_navigate",
+            "browser_resize",
+            "browser_console_messages",
+            "browser_evaluate",
+            "browser_take_screenshot"
+          ]
+        },
+        {
+          "server": "chrome-devtools",
+          "when": "always",
+          "tools": [
+            "lighthouse_audit",
+            "performance_start_trace",
+            "performance_stop_trace",
+            "list_console_messages",
+            "list_network_requests",
+            "take_screenshot"
+          ]
+        },
+        {
+          "server": "context7",
+          "when": "always",
+          "tools": [
+            "resolve-library-id",
+            "query-docs"
+          ]
+        },
+        {
+          "server": "21st-magic",
+          "when": "React/Tailwind component exploration",
+          "tools": [
+            "search",
+            "get_inspiration",
+            "get_component",
+            "search_logo",
+            "get_theme"
+          ]
+        },
+        {
+          "server": "magicui",
+          "when": "Magic UI React components",
+          "tools": [
+            "listRegistryItems",
+            "searchRegistryItems",
+            "getRegistryItem"
+          ]
+        },
+        {
+          "server": "expo-mcp",
+          "when": "Expo / React Native mobile app",
+          "tools": [
+            "search_documentation",
+            "read_documentation",
+            "simulator_start",
+            "automation_take_screenshot",
+            "automation_tap",
+            "build_run"
+          ]
+        },
+        {
+          "server": "figma",
+          "aliases": [
+            "Figma-Context-MCP",
+            "figma_figma"
+          ],
+          "when": "Figma source input",
+          "tools": [
+            "get_figma_data",
+            "download_figma_images"
+          ]
+        },
+        {
+          "server": "google-flow",
+          "when": "Custom hero visuals or icons",
+          "tools": [
+            "gflow_generate_image",
+            "gflow_generate_svg_layers",
+            "gflow_decompose_image_layers"
+          ]
+        },
+        {
+          "server": "supabase",
+          "when": "Fullstack database/auth",
+          "tools": [
+            "list_tables",
+            "execute_sql",
+            "get_advisors"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Prefer installed UI/motion reference MCPs (60fps, mobbin, context7) and semantic design tokens over guessing layouts or animation springs.",
+        "For live Chrome DevTools accessibility audits, leverage a11y-debugging alongside WCAG 2.2 AA contrast and keyboard checks when available.",
+        "For Expo mobile testing on real devices: use EAS Dev Build (npx expo start --dev-client / --tunnel) and expo-mcp when installed.",
+        "In Chrome MV3 extensions: NEVER use window.alert() or window.confirm() inside sidePanel."
+      ],
+      "pre_creation_grounding": [
+        "Real Shipped Precedents via mobbin MCP: call search_screens, search_flows, or search_sections for the target surface/category, then call get_design_code(ids=[...], target_stack=...) on 1 to 4 top references to ground layout hierarchy, spacing rhythm, measured hex tokens, and reusable component structure.",
+        "Brand Design System via awesome-design-md or existing DESIGN.md: load the matching brand DESIGN.md (or project root DESIGN.md) to lock :root semantic color tokens, type scale, radii, borders, and surface rules before coding.",
+        "Measured 60fps Motion via 60fps MCP: call 60fps_search_shots -> 60fps_get_motion_breakdown -> 60fps_get_motion_code(slug, framework) to extract real measured spring parameters (stiffness, damping, mass, duration, stagger) rather than guessing curves.",
+        "Mode & Anti-Slop Direction: classify surface mode (Persuade, Operate, Read, Experience) and apply hallmark Floor / design-taste-frontend / ui-ux-pro-max to commit to ONE cohesive visual world and a concrete above-the-fold signature.",
+        "Platform & Visual Assets: for Expo/iOS prioritize @expo/ui (native SwiftUI/Compose), expo-glass-effect, expo-symbols + Material Android fallback; for web Liquid Glass mount 1 SVG optical refraction filter with @supports fallback (max 1-4 focal surfaces); for hero/icon imagery use real product UI captures or clean transparent RGBA/SVG layers."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "ui_build_typecheck",
+          "check": "Build & Typecheck Gate: zero TypeScript (tsc --noEmit), bundler/Next.js/Vite/Expo build, or lint errors."
+        },
+        {
+          "id": "ui_multi_viewport_visual",
+          "check": "Multi-Viewport Real Browser Visual Gate (playwright / chrome-devtools): render live and capture + visually inspect via read_file at desktop 1440x900, laptop 1280x800 (hero headline + 1 sentence + primary CTA fully above the fold), and mobile 390x844 (plus 320px overflow stress check); assert document.documentElement.scrollWidth <= window.innerWidth (0 horizontal scroll) across every viewport."
+        },
+        {
+          "id": "ui_zero_runtime_errors",
+          "check": "Zero Runtime Errors Gate: playwright browser_console_messages and chrome-devtools list_console_messages + list_network_requests prove 0 console errors, 0 uncaught exceptions, 0 hydration mismatches, and 0 broken 404/500 images or fonts."
+        },
+        {
+          "id": "ui_anti_slop_lint",
+          "check": "Anti-Slop Automated Lint Gate: run hallmark scripts/sloplint.mjs --render (0 Floor FAIL) and/or design-taste-frontend scripts/inspect.mjs (or impeccable shot + mobbin audit_my_ui) on rendered pages."
+        },
+        {
+          "id": "ui_a11y_lighthouse",
+          "check": "Accessibility & Lighthouse/CWV Gate (chrome-devtools lighthouse_audit + accessibility snapshot + keyboard walk): Accessibility >= 95, Performance >= 90, Best Practices >= 95, CLS < 0.1, LCP < 2.5s; WCAG 2.2 AA contrast (>= 4.5:1 text, >= 3:1 UI borders/controls), instant :focus-visible on every interactive element, full keyboard Tab/Shift+Tab/Escape/Enter navigation, prefers-reduced-motion: reduce fallback, and >= 44x44px touch targets."
+        },
+        {
+          "id": "ui_60fps_and_worst_case",
+          "check": "60fps Composite Motion & Worst-Case Data Gate: 0 transition: all, 0 layout-property animations (width/height/top/left/margin), Chrome performance trace confirms smooth frame pacing (< 16.7ms); break-ui verification proves all 4 async states (loading, error, empty, populated) plus long names/emails (min-width: 0, overflow-wrap: anywhere, flex-shrink: 0), count=0/1/1000, tabular numerals, and 200% zoom without overlap or clipping."
+        },
+        {
+          "id": "ui_expo_mobile_native",
+          "check": "Expo Mobile Gate (if Expo/RN): verified via expo-mcp or real device, native safe areas (contentInsetAdjustmentBehavior='automatic'), Reanimated 4 UI-thread worklets only, zero forbidden legacy imports (SafeAreaView from react-native, expo-av, raw Platform.OS over process.env.EXPO_OS), and light/dark semantic Color parity."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "Apple iOS HIG & Liquid Glass",
+          "Linear & Raycast Desktop/Web Craft",
+          "Stripe, Vercel & Awwwards Site of the Day"
+        ],
+        "97_to_100_world_class": "Indistinguishable from a top shipped Apple, Linear, Raycast, Stripe, Vercel, or Awwwards SOTD product: grounded in real Mobbin/DESIGN.md/60fps references, unmistakable art direction with a memorable above-the-fold signature, concentric radii and optical alignment, razor-sharp typography (tabular-nums, balanced headings, disciplined scale), frequency-gated interruptible spring motion (zero delay on 100+/day actions, instant pointer-down feedback, 60fps composite-only), true optical Liquid Glass or native SwiftUI/Compose craft, WCAG 2.2 AA (>= 95 Lighthouse), and proven across 1440px/1280px/390px screenshots + worst-case data with 0 console errors.",
+        "90_to_96_strong": "Clean, cohesive, responsive, accessible, and verified visually with 0 errors, missing 1 to 2 craft multipliers (e.g. generic easing instead of measured springs, slight optical misalignment, weak signature hero, or missing empty/error/worst-case polish).",
+        "80_to_89_solid": "Works functionally and looks tidy at first glance, yet reads as a familiar Tailwind/shadcn template with safe defaults, unmeasured animations, shallow hierarchy, or untested mobile/a11y/edge-case states.",
+        "below_80_reject_or_prototype": "Generic AI output (purple/indigo gradient haze, nested cards, emoji icons, invented vanity metrics/testimonials, ALL-CAPS eyebrows everywhere, uninspected screenshots, horizontal overflow, broken contrast, or console/hydration errors)."
+      },
+      "anti_patterns_instant_reject": [
+        "Classic AI Slop tells: generic purple-to-blue/indigo gradients, card-inside-card nesting, system emojis used as UI icons, decorative pulsing status dots, ALL-CAPS tracked eyebrow labels above every heading, or invented fake metrics/testimonials/client logo walls.",
+        "Unverified UI claim: zero real Playwright / Chrome DevTools screenshots inspected via read_file at both desktop (1440px) and mobile (390px), or non-zero console/hydration/404 asset errors.",
+        "Performance & motion sins: transition: all, animating layout properties (width, height, top, left, margin), animating high-frequency 100+/day actions (command palette, tab switches), missing prefers-reduced-motion: reduce, or flat backdrop-filter: blur() applied blindly to 20+ list rows.",
+        "Accessibility & mobile-web failures: missing :focus-visible outlines, text contrast < 4.5:1, icon-only buttons without aria-label, user-scalable=no / maximum-scale=1, 100vh breaking mobile viewports instead of 100dvh/100svh, hover effects sticking on touch (not gated by @media (hover: hover)), input font < 16px causing iOS zoom, or horizontal overflow at 390px.",
+        "Broken worst-case resilience: long names/emails overflowing flex/grid rows (missing min-width: 0 / overflow-wrap: anywhere), squished avatars (missing flex-shrink: 0), unformatted jittering numbers (missing tabular-nums), missing loading/error/empty states, or dead buttons with empty handlers.",
+        "In Chrome MV3 extensions: using window.alert() or window.confirm() inside sidePanel (causes renderer crash/black screen).",
+        "In Expo/RN: hand-built fake iOS/Android chrome instead of @expo/ui / native controls, JS-thread Animated or setState per frame, img/div outside DOM components, or missing Android Material icon fallbacks for SF Symbols.",
+        "Any em-dash or en-dash in UI copy, titles, or deliverables."
+      ]
+    },
+    "ai_visuals_brand": {
+      "id": "ai_visuals_brand",
+      "display_name": "Studio Visuels IA, Identite de Marque & Decks",
+      "memory_tag": "ai_visuals_brand",
+      "local_ram_profile": "medium",
+      "render_concurrency": 2,
+      "priority_weight": 1.0,
+      "benchmark_targets": [
+        "Pentagram / Collins / Wolff Olins (identity & logo craft)",
+        "Apple Keynote / Deck.gallery / Stripe / Linear (pitch decks & editorial typography)",
+        "Cannes Lions / D&AD Craft (campaign art direction & studio photography)"
+      ],
+      "detection_keywords": {
+        "high_weight": [
+          "logo",
+          "logotype",
+          "monogram",
+          "monogramme",
+          "branding",
+          "identite visuelle",
+          "charte graphique",
+          "brand dna",
+          "pomelli",
+          "photoshoot",
+          "packshot",
+          "google flow",
+          "nano banana",
+          "nano3",
+          "svg",
+          "vectoriel",
+          "calques",
+          "detourage",
+          "app icon",
+          "favicon",
+          "affiche",
+          "poster",
+          "image ia",
+          "key visual",
+          "style roulette",
+          "extract style",
+          "pitch deck",
+          "slides",
+          "pptx",
+          "google slides",
+          "nanobanana-ppt",
+          "deck.gallery",
+          "oneshot",
+          "hero landing",
+          "video scrub",
+          "ad creative",
+          "ecommerce photo",
+          "miniature",
+          "canva"
+        ],
+        "standard": [
+          "brand",
+          "layers",
+          "rgba",
+          "transparent",
+          "icone",
+          "visuel",
+          "illustration",
+          "slide",
+          "presentation",
+          "keynote",
+          "canvas",
+          "campagne",
+          "thumbnail"
+        ]
+      },
+      "workspace_signals": {
+        "files_any": [
+          "slides_plan.json",
+          "brand-guidelines.md",
+          "BRAND.md",
+          "DESIGN.md",
+          "tokens.json",
+          "assets/hero_ref.jpg",
+          "assets/hero.mp4"
+        ],
+        "folders_any": [
+          ".skill-archive/logo-creator",
+          "slides",
+          "brand"
+        ],
+        "extensions_any": [
+          ".pptx",
+          ".svg"
+        ],
+        "package_json_deps_any": [
+          "pptxgenjs"
+        ],
+        "pyproject_deps_any": [
+          "python-pptx"
+        ]
+      },
+      "mandatory_local_skills": [
+        "google-flow-pomelli",
+        "creative-director",
+        "visual-image",
+        "logo-design",
+        "logo-creator",
+        "ui-symmetry-and-visual-qa",
+        "saas-pitch-deck-slides",
+        "nanobanana-ppt",
+        "canvas-design",
+        "oneshot-hero-landing"
+      ],
+      "situational_local_skills": {
+        "brand_and_decks": [
+          "nano-banana-prompts",
+          "design-system",
+          "theme-factory",
+          "brand-guidelines",
+          "diagram-design",
+          "archify",
+          "marketing-mindset",
+          "humaniseur-fr",
+          "pptx",
+          "pdf",
+          "ios-icon-gen",
+          "awesome-design-md"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "google-flow",
+          "when": "always",
+          "tools": [
+            "gflow_auth_status",
+            "gflow_get_credits",
+            "gflow_generate_image",
+            "gflow_generate_svg_layers",
+            "gflow_decompose_image_layers",
+            "gflow_upscale_image"
+          ]
+        },
+        {
+          "server": "pomelli",
+          "when": "Brand DNA & product photoshoot",
+          "tools": [
+            "pomelli_status",
+            "pomelli_extract_dna",
+            "pomelli_create_campaign",
+            "pomelli_wait_done",
+            "pomelli_download_assets"
+          ]
+        },
+        {
+          "server": "playwright",
+          "when": "HTML slides / oneshot hero visual verification",
+          "tools": [
+            "browser_navigate",
+            "browser_resize",
+            "browser_console_messages",
+            "browser_take_screenshot"
+          ]
+        },
+        {
+          "server": "mobbin",
+          "when": "Editorial / product visual references",
+          "tools": [
+            "search_screens",
+            "get_design_code"
+          ]
+        },
+        {
+          "server": "figma",
+          "aliases": [
+            "Figma-Context-MCP",
+            "figma_figma"
+          ],
+          "when": "Figma brand assets",
+          "tools": [
+            "get_figma_data",
+            "download_figma_images"
+          ]
+        },
+        {
+          "server": "ffmpeg-skill",
+          "when": "Animated decks / hero video scrub verification",
+          "tools": [
+            "probe",
+            "look"
+          ]
+        },
+        {
+          "server": "canva_canva",
+          "when": "Editable Canva decks, social posts & brand templates",
+          "tools": [
+            "create-design",
+            "edit-design",
+            "export-design",
+            "search-brand-templates",
+            "list-brand-kits"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Use installed creative MCPs (google-flow, pomelli, canva_canva) or built-in image generation cleanly according to the user's available setup.",
+        "Real company logos in decks/visuals: resolve authentic vector .svg or crisp high-DPI .png brand marks (SVGL / Simple Icons / official brand kits), never text-in-a-box fake logos."
+      ],
+      "pre_creation_grounding": [
+        "Verify installed visual generation tools and brand assets before generating imagery.",
+        "If a brand website URL is provided and pomelli is available, extract authentic palette, typography, and voice before designing.",
+        "For logos/marks: audit category cliches before ideation and design a single ownable geometric mark that survives 16px monochrome.",
+        "For AI images/photoshoots/posters: lock a 4-line Style DNA + Reject Checklist (palette shares, optics, materials, exclusions) before generation.",
+        "For pitch decks: lock design tokens, map polarity rhythm (~70% luminous / ~30% brand impact), and pre-fetch authentic vector brand logos.",
+        "For canvas-design art pieces: author a crisp visual philosophy manifesto first before drawing pixels.",
+        "For oneshot hero landings: lock 16:9 zero-text reference keyframe, curated typography, and non-generic palette before video generation."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "vis_self_inspection",
+          "check": "Visual self-inspection mandatory: render every generated SVG/PNG/slide/HTML to PNG and visually inspect via read_file (zero blind delivery)."
+        },
+        {
+          "id": "vis_logo_svg_audit",
+          "check": "Logo SVG audit (when producing logos): verify 0 live <text>, 0 embedded rasters, clean geometry, centered viewBox, and visual legibility checks at 16px, 32px, 512px, monochrome, and reversed."
+        },
+        {
+          "id": "vis_rgba_margin",
+          "check": "RGBA transparent margin gate: verify alpha=0 transparency and >= 20px (target 24px) clear margin on all 4 borders via Pillow getbbox() so zero shadows/strokes touch image edges."
+        },
+        {
+          "id": "vis_slide_deck_qa",
+          "check": "Slide deck QA gate (when producing decks): validate generated .pptx cleanly (exit 0), >= 40% whitespace, <= 45 words per standard slide, 0 back-to-back identical layouts, preserved logo aspect ratios."
+        },
+        {
+          "id": "vis_oneshot_hero",
+          "check": "Oneshot hero runtime gate (when building oneshot hero): serve locally and verify via playwright that <video id='hero-video'> loads HTTP 200 OK, sticky scroll works (overflow-x: clip, not overflow-hidden), progress-locked text tracks scroll smoothly, 0 console errors at 1440px and 390px."
+        },
+        {
+          "id": "vis_french_hygiene",
+          "check": "Typography & copy hygiene gate: 0 occurrences of em-dash (\\u2014) or en-dash (\\u2013) in all copy, titles, slides, and captions."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "Pentagram / Collins / Wolff Olins (identity & logo craft)",
+          "Apple Keynote / Deck.gallery / Stripe / Linear (decks & typography)",
+          "Cannes Lions / D&AD Craft (campaign art direction & photography)",
+          "Awwwards Editorial Showcase (oneshot hero landing)"
+        ],
+        "97_to_100_world_class": "Ownable single-idea visual system surviving 16px monochrome to billboard scale; zero AI gloss or category cliches; cohesive hex/type/lighting DNA verified across rendered PNGs with zero clipping, optical precision, and authentic vector marks.",
+        "90_to_96_strong": "High craft and brand cohesion with clean renders; minor optical spacing, tension, or editorial hierarchy refinement still possible.",
+        "80_to_89_solid": "Competent commercial output that meets requirements cleanly but leans on familiar category tropes or mild AI uniformity.",
+        "below_80_reject_or_prototype": "Generic AI look, uninspected blind outputs, Pillow primitives, gray-box slide grids, clipped shadows, wrong aspect ratios, or forbidden long dashes."
+      },
+      "anti_patterns_instant_reject": [
+        "Primary logos or icons drawn with Pillow.ImageDraw basic primitives or outdated low-craft generators.",
+        "Delivering SVG, slides, or generated images without rendering and inspecting actual PNG/screenshot proof via read_file.",
+        "Generic AI slop tells: plastic glossy skin/renders, default neon-purple dark SaaS cliches, tag-soup prompts ('stunning, masterpiece, 8k'), or 'checkerboard'/'white background' baked into transparent cutouts.",
+        "Fake text-in-a-box company logos instead of authentic SVGL/Simple Icons vector marks.",
+        "Cluttered HTML-webpage slides, 2x2 or 3x3 uniform gray box grids, repetitive [ BADGE ] pills above titles, or walls of text (> 60 words on standard slides).",
+        "Transparent PNG cutout/icon with clipped drop shadow or < 20px transparent edge margin (getbbox touches border).",
+        "Final SVG logo containing live <text>, embedded base64 rasters, or illegible micro-details at 16px.",
+        "Oneshot hero replacing <video id='hero-video'> with static <img>/<canvas>, using overflow-hidden breaking sticky, adding fake telemetry/scrubber HUDs, or decorative Lucide icons on editorial cards.",
+        "Any em-dash (\\u2014) or en-dash (\\u2013) in text, titles, slides, or scripts."
+      ]
+    },
+    "code_strategy": {
+      "id": "code_strategy",
+      "display_name": "Studio Ingenierie Logicielle, Architecture, Securite & Strategie",
+      "memory_tag": "code_strategy",
+      "local_ram_profile": "light",
+      "render_concurrency": 4,
+      "priority_weight": 1.0,
+      "benchmark_targets": [
+        "Google Staff/Principal Engineering (design docs, review rigor, simplicity)",
+        "Stripe Engineering (API contracts, idempotence, error semantics)",
+        "Trail of Bits / OWASP ASVS (trust-boundary security verification)",
+        "Martin Fowler / Clean Architecture (modularity & YAGNI discipline)"
+      ],
+      "detection_keywords": {
+        "high_weight": [
+          "backend",
+          "api",
+          "rest",
+          "graphql",
+          "architecture",
+          "refactor",
+          "refactoring",
+          "clean code",
+          "debug",
+          "bug",
+          "crash",
+          "stack trace",
+          "tdd",
+          "pytest",
+          "jest",
+          "vitest",
+          "specification",
+          "prd",
+          "cahier des charges",
+          "database",
+          "postgres",
+          "sql",
+          "supabase",
+          "migration",
+          "cli",
+          "python",
+          "typescript",
+          "mcp",
+          "pipeline",
+          "n8n",
+          "ci/cd",
+          "github actions",
+          "code review",
+          "securite",
+          "security",
+          "owasp",
+          "vulnerabilite",
+          "graphify",
+          "codegraph",
+          "context engineering",
+          "startup canvas",
+          "lean startup",
+          "idea validator",
+          "fiche interface",
+          "sonarqube"
+        ],
+        "standard": [
+          "test",
+          "tests",
+          "spec",
+          "script",
+          "node",
+          "server",
+          "automation",
+          "performance",
+          "optimisation",
+          "audit",
+          "strategie",
+          "strategy",
+          "startup",
+          "mvp",
+          "business model",
+          "roadmap",
+          "documentation",
+          "mop"
+        ]
+      },
+      "workspace_signals": {
+        "files_any": [
+          "pyproject.toml",
+          "requirements.txt",
+          "package.json",
+          "tsconfig.json",
+          "Cargo.toml",
+          "go.mod",
+          "pytest.ini",
+          "vitest.config.ts",
+          "jest.config.js",
+          "SPEC.md",
+          "CLAUDE.md",
+          "AGENTS.md",
+          "Dockerfile"
+        ],
+        "folders_any": [
+          "graphify-out",
+          "spec",
+          "supabase",
+          ".github/workflows",
+          "tests"
+        ],
+        "extensions_any": [
+          ".py",
+          ".ts",
+          ".go",
+          ".rs",
+          ".sql"
+        ],
+        "package_json_deps_any": [
+          "vitest",
+          "jest",
+          "express",
+          "fastify",
+          "hono",
+          "@modelcontextprotocol/sdk",
+          "@supabase/supabase-js"
+        ],
+        "pyproject_deps_any": [
+          "pytest",
+          "fastapi",
+          "pydantic",
+          "sqlalchemy"
+        ]
+      },
+      "mandatory_local_skills": [
+        "graphify",
+        "spec-driven-development",
+        "spec-to-code-compliance",
+        "test-driven-development",
+        "property-based-testing",
+        "systematic-debugging",
+        "security-audit",
+        "code-simplification",
+        "context-engineering",
+        "verification-before-completion"
+      ],
+      "situational_local_skills": {
+        "testing_and_review": [
+          "python-testing-patterns",
+          "writing-plans",
+          "executing-plans",
+          "requesting-code-review",
+          "receiving-code-review",
+          "improve",
+          "using-git-worktrees",
+          "finishing-a-development-branch",
+          "validate-skills"
+        ],
+        "strategy_and_docs": [
+          "idea-validator",
+          "startup-canvas",
+          "lean-startup",
+          "archify",
+          "diagram-design",
+          "fiche-interface",
+          "writing-user-docs"
+        ],
+        "platform_and_infra": [
+          "supabase",
+          "supabase-postgres-best-practices",
+          "mcp-builder",
+          "n8n-expert",
+          "hol-guard",
+          "github-actions",
+          "deploy-to-vercel",
+          "browser-use",
+          "computer-use"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "codegraph",
+          "when": "always",
+          "tools": [
+            "codegraph_explore"
+          ]
+        },
+        {
+          "server": "context7",
+          "when": "always",
+          "tools": [
+            "resolve-library-id",
+            "query-docs"
+          ]
+        },
+        {
+          "server": "supabase",
+          "when": "Supabase / Postgres backend",
+          "tools": [
+            "list_tables",
+            "execute_sql",
+            "get_advisors"
+          ]
+        },
+        {
+          "server": "playwright",
+          "when": "E2E web testing",
+          "tools": [
+            "browser_navigate",
+            "browser_console_messages",
+            "browser_take_screenshot"
+          ]
+        },
+        {
+          "server": "sonarqube",
+          "when": "SonarQube quality gate, duplication & CVE dependency audit",
+          "tools": [
+            "sonar-analyze",
+            "sonar-quality-gate",
+            "sonar-dependency-risks",
+            "sonar-duplication",
+            "sonar-list-issues"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Prefer direct local runtime binaries (node, python, uv, bun) over slow cold package runners, and emit shell commands compatible with the active operating system.",
+        "Secret & sandbox safety: never echo, log, or commit real credentials/tokens from .env or local configs; use dummy fixtures for all tests and security proofs."
+      ],
+      "pre_creation_grounding": [
+        "Query codebase topology first: if graphify-out/ exists, read GRAPH_REPORT.md / graph.json; invoke codegraph MCP (codegraph_explore) on target symbols/modules to map callers, dependencies, and blast radius.",
+        "Fetch exact current API docs via context7 MCP (resolve-library-id + query-docs) for every external framework/library touched so zero deprecated or hallucinated APIs enter implementation.",
+        "Capture live baseline evidence: run read-only git status --short, inspect project rules/specs (CLAUDE.md, SPEC.md, pyproject.toml, package.json), and execute the existing test/lint baseline command to record exact starting state.",
+        "Lock explicit assumptions, capability boundaries (Always / Ask First / Never), and measurable acceptance criteria (spec-driven-development) before Phase 2 competitors diverge.",
+        "For strategy/architecture/interface tasks: ground against falsifiable failure modes (idea-validator), validated system diagrams (archify / diagram-design), and complete API contracts (fiche-interface: pagination, idempotence, error codes, quotas, versioning)."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "code_full_test_pass",
+          "check": "Fresh full test suite pass: execute the ENTIRE project test suite (pytest, npm test, vitest, cargo test, etc.) AFTER final edits and observe exit code 0 with 0 failures and 0 silently skipped broken tests (verification-before-completion)."
+        },
+        {
+          "id": "code_tdd_proof",
+          "check": "TDD red-green proof: every new feature or bugfix ships with automated tests verified against real code behavior (not mock-only assertions) covering happy path, boundaries, and error paths."
+        },
+        {
+          "id": "code_static_clean",
+          "check": "Static syntax, lint & typecheck clean: pass language checks (python -m py_compile / ruff check / pyright / tsc --noEmit / eslint / gitleaks) with 0 errors across all touched files."
+        },
+        {
+          "id": "code_security_boundary",
+          "check": "Security & trust-boundary gate: 0 hardcoded secrets, parameterized queries (0 SQL/command injection), strict input & path validation (no traversal/symlink escape), explicit error handling (no silent except: pass swallowing real faults)."
+        },
+        {
+          "id": "code_diff_simplicity",
+          "check": "Diff & simplicity gate: minimal scoped git diff --stat, 0 dead code or debug leftovers, readable control flow (avoid > 3 nesting levels and god functions > 80 lines where clean decomposition improves clarity)."
+        },
+        {
+          "id": "code_spec_traceability",
+          "check": "Spec traceability gate: every must_have and acceptance criterion mapped to concrete file paths/lines and observed command output."
+        },
+        {
+          "id": "code_french_hygiene",
+          "check": "French writing hygiene gate: 0 em-dashes (\\u2014) or en-dashes (\\u2013) in French specs, docs, comments, or strategic deliverables."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "Google Staff/Principal Engineering (design docs, review rigor, simplicity)",
+          "Stripe Engineering (API contracts, idempotence, error semantics)",
+          "Trail of Bits / OWASP ASVS (trust-boundary security verification)",
+          "Martin Fowler / Clean Architecture (modularity & YAGNI discipline)"
+        ],
+        "97_to_100_world_class": "Root-cause-verified, spec-traceable, cleanly modular with zero YAGNI bloat; full test suite plus edge/invariant tests freshly verified at exit 0; zero security boundary flaws; a Principal Engineer approves with zero change requests.",
+        "90_to_96_strong": "Correct, well-tested, clean structure; minor simplification, edge-case test, or contract documentation polish remaining.",
+        "80_to_89_solid": "Happy path works cleanly, but error paths, edge-case coverage, or module cohesion show noticeable gaps.",
+        "below_80_reject_or_prototype": "Unverified completion claims ('should work'), broken/missing tests, symptom-level patches without root cause, hallucinated APIs, security boundary defects, or over-engineered churn."
+      },
+      "anti_patterns_instant_reject": [
+        "Claiming tests, builds, or linters pass without fresh full command execution and exit code 0 observed in the current run ('should pass', stale prior output).",
+        "Patching symptoms without reproducing and tracing the true root cause first (systematic-debugging Iron Law violation).",
+        "Shipping production code/bugfixes with 0 automated tests, or tests asserting only mock call counts instead of real behavior.",
+        "Hallucinated library methods, outdated APIs, or broken shell syntax instead of verifying against live docs or runtime.",
+        "Security boundary flaws: hardcoded secrets/keys, SQL/shell injection, unvalidated path traversal, or silent 'except Exception: pass' hiding critical failures.",
+        "Over-engineered speculative abstractions (YAGNI factories-for-factories), drive-by refactors breaking unrelated files, or unreadable god functions.",
+        "Any em-dash (\\u2014) or en-dash (\\u2013) in specs, reports, docs, or strategic plans."
+      ]
+    },
+    "general": {
+      "id": "general",
+      "display_name": "Studio Polyvalent Qualite Maximale",
+      "memory_tag": "general",
+      "local_ram_profile": "light",
+      "render_concurrency": 4,
+      "priority_weight": 0.5,
+      "benchmark_targets": [
+        "Top 1% Domain Industry Standard",
+        "Zero-Filler Verifiable Craftsmanship"
+      ],
+      "detection_keywords": {
+        "high_weight": [],
+        "standard": []
+      },
+      "workspace_signals": {
+        "files_any": [],
+        "folders_any": [],
+        "extensions_any": [],
+        "package_json_deps_any": [],
+        "pyproject_deps_any": []
+      },
+      "mandatory_local_skills": [
+        "verification-before-completion",
+        "context-engineering"
+      ],
+      "situational_local_skills": {
+        "writing_and_docs": [
+          "humaniseur-fr",
+          "writing-user-docs",
+          "docs",
+          "pdf",
+          "docx",
+          "xlsx"
+        ],
+        "strategy_and_research": [
+          "brainstorming",
+          "idea-validator",
+          "marketing-mindset"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "context7",
+          "when": "technical verification",
+          "tools": [
+            "resolve-library-id",
+            "query-docs"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Apply universal quality rules: maximum precision, zero em-dashes or en-dashes, concrete verification before completion, and installed-only tooling."
+      ],
+      "pre_creation_grounding": [
+        "Inspect installed local skills and read relevant SKILL.md files before designing.",
+        "Inspect workspace files/context directly and ground all facts, references, and measurable acceptance criteria before Phase 2 competitors diverge."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "gen_concrete_verification",
+          "check": "Verify every concrete deliverable, claim, calculation, or file output directly against user requirements with zero unverified assumptions."
+        },
+        {
+          "id": "gen_french_hygiene",
+          "check": "Zero occurrences of em-dash (\\u2014) or en-dash (\\u2013) in French text, headings, or deliverables."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "Top 1% Industry Leader Craft",
+          "Clarity, Precision & Complete Verification"
+        ],
+        "97_to_100_world_class": "Complete, deeply grounded, original, zero filler, immediately actionable and verified against every explicit and implicit user requirement.",
+        "90_to_96_strong": "High quality, accurate and thorough, with only minor polish or structure opportunities remaining.",
+        "80_to_89_solid": "Solid response meeting core requirements, yet lacking distinctive depth or edge-case rigor.",
+        "below_80_reject_or_prototype": "Generic AI boilerplate, unverified claims, missing requirements, or forbidden long dashes."
+      },
+      "anti_patterns_instant_reject": [
+        "Generic AI filler, vague hand-waving, or claiming completion without concrete verification.",
+        "Inventing unverified facts, statistics, file paths, or library APIs.",
+        "Any em-dash (\\u2014) or en-dash (\\u2013) in French deliverables."
+      ]
+    }
+  }
+}

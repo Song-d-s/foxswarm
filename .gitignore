@@ -1,0 +1,18 @@
+node_modules/
+.cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+package-lock.json
+
+# Keep heavy local production stems and scratch scripts out of Git history
+marketing/audio/
+marketing/captures/
+marketing/plan/
+marketing/scripts/
+marketing/GLOBAL_MOTION_AUDIT.md
+marketing/twitter/foxswarm-launch-1080p60.mp4

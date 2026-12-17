@@ -1,0 +1,2760 @@
+"""Automated verification suite for FoxSwarm v1.0 ("Adaptive Multi-Agent Swarm + Jury")."""
+
+import ast
+import asyncio
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import yaml
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+ARENA_ROOT = os.path.dirname(SCRIPTS_DIR)
+PLUGIN_ROOT = os.path.dirname(os.path.dirname(ARENA_ROOT))
+sys.path.insert(0, SCRIPTS_DIR)
+
+import foxswarm_core as arena_core  # noqa: E402
+
+
+class TestMaxQualityArenaV55(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.profiles = arena_core.load_studio_profiles()
+        (
+            cls.skills_index,
+            cls.enabled_mcps,
+            cls.ws_signals,
+            cls.ws_facts,
+            cls.enabled_mcp_names,
+        ) = arena_core.load_local_ecosystem_context(ARENA_ROOT)
+
+    def test_01_studio_profiles_schema_and_clean_refs(self):
+        self.assertEqual(self.profiles["schema_version"], "5.5")
+        errors = arena_core.validate_studio_profiles(self.profiles)
+        self.assertEqual(errors, [])
+        self.assertFalse(hasattr(arena_core, "PLUGIN_MCP_MAP"))
+
+        disabled_mcps = set()
+        if arena_core.GATEWAY_REGISTRY_PATH and os.path.isfile(arena_core.GATEWAY_REGISTRY_PATH):
+            with open(arena_core.GATEWAY_REGISTRY_PATH, encoding="utf-8") as f:
+                reg = json.load(f)
+            disabled_mcps = {k for k, v in reg.get("servers", {}).items() if not v.get("enabled", True)}
+
+        slug_re = re.compile(r"^[a-z0-9][a-z0-9._-]{1,64}$")
+        for sid, prof in self.profiles["studios"].items():
+            for sk in prof["mandatory_local_skills"]:
+                self.assertRegex(sk, slug_re, f"Invalid mandatory skill slug {sk} in {sid}")
+            for track, sks in prof["situational_local_skills"].items():
+                for sk in sks:
+                    self.assertRegex(sk, slug_re, f"Invalid situational skill slug {sk} in {sid}.{track}")
+            for m in prof["mandatory_mcp_servers"]:
+                self.assertNotIn(m["server"], disabled_mcps, f"Disabled MCP {m['server']} in {sid}")
+            blob = json.dumps(prof, ensure_ascii=False)
+            self.assertNotIn("StudioMobileDock", blob)
+            self.assertNotIn("Ultimate_AI_Workspace", blob)
+
+    def test_02_plugin_mcps_discovered_and_blended(self):
+        # Dynamic MCP discovery with ZERO hardcoded PLUGIN_MCP_MAP across config, plugins, and optional gateway
+        self.assertFalse(hasattr(arena_core, "PLUGIN_MCP_MAP"))
+        tmp = tempfile.mkdtemp(prefix="arena_mcp_disc_")
+        try:
+            cfg_root = os.path.join(tmp, "config")
+            plugins_dir = os.path.join(cfg_root, "plugins")
+            os.makedirs(plugins_dir, exist_ok=True)
+
+            # 1. Direct mcp_config.json
+            with open(os.path.join(cfg_root, "mcp_config.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "mcpServers": {
+                            "direct-ctx": {"command": "node"},
+                            "disabled-srv": {"command": "node", "disabled": True},
+                        }
+                    },
+                    f,
+                )
+
+            # 2. Plugins: mcp_config.json, plugin.json dict/list/relative-path, disabled plugin, traversal attempt
+            for pname, pjson, mcfg in (
+                ("cad", {"name": "cad"}, {"mcpServers": {"cad": {"command": "cad-bin"}}}),
+                ("canva", {"name": "canva", "mcpServers": {"canva": {"url": "https://example.local"}}}, None),
+                ("sonarqube", {"name": "sonarqube", "mcpServers": ["sonarqube"]}, None),
+                ("disabled-p", {"name": "disabled-p", "disabled": True, "mcpServers": {"ghost": {"command": "x"}}}, None),
+                ("escape-p", {"name": "escape-p", "mcpServers": "../../mcp_config.json"}, None),
+            ):
+                pdir = os.path.join(plugins_dir, pname)
+                os.makedirs(pdir, exist_ok=True)
+                with open(os.path.join(pdir, "plugin.json"), "w", encoding="utf-8") as f:
+                    json.dump(pjson, f)
+                if mcfg:
+                    with open(os.path.join(pdir, "mcp_config.json"), "w", encoding="utf-8") as f:
+                        json.dump(mcfg, f)
+
+            # Relative path inside plugin (like figma/.antigravity-plugin/mcp_config.json)
+            fig_dir = os.path.join(plugins_dir, "figma", ".antigravity-plugin")
+            os.makedirs(fig_dir, exist_ok=True)
+            with open(os.path.join(plugins_dir, "figma", "plugin.json"), "w", encoding="utf-8") as f:
+                json.dump({"name": "figma", "mcpServers": "./.antigravity-plugin/mcp_config.json"}, f)
+            with open(os.path.join(fig_dir, "mcp_config.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcpServers": {"figma": {"command": "figma-mcp"}}}, f)
+
+            # 3. Optional gateway registry
+            gw_path = os.path.join(tmp, "registry.json")
+            with open(gw_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "servers": {
+                            "context7": {"enabled": True, "keepWarm": True},
+                            "off-srv": {"enabled": False},
+                        }
+                    },
+                    f,
+                )
+
+            disc = arena_core.discover_installed_mcps(
+                config_root=cfg_root,
+                gateway_registry_path=gw_path,
+                plugins_dir=plugins_dir,
+            )
+            names = disc["names"]
+            for expected in ("direct-ctx", "cad_cad", "canva_canva", "sonarqube", "figma", "context7"):
+                self.assertIn(expected, names)
+            self.assertNotIn("disabled-srv", names)
+            self.assertNotIn("ghost", names)
+            self.assertNotIn("off-srv", names)
+
+            # Missing gateway registry must skip silently without error
+            disc_nogw = arena_core.discover_installed_mcps(
+                config_root=cfg_root,
+                gateway_registry_path=os.path.join(tmp, "nonexistent_registry.json"),
+                plugins_dir=plugins_dir,
+            )
+            self.assertIn("cad_cad", disc_nogw["names"])
+            self.assertNotIn("context7", disc_nogw["names"])
+
+            # Blending honors discovered MCPs and omits uninstalled ones
+            b_cad = arena_core.detect_and_blend_studios(
+                "Conception piece CAO 3D build123d STEP et analyse FEA",
+                tmp,
+                self.profiles,
+                enabled_mcp_names=names,
+                installed_skill_names=set(),
+            )
+            self.assertIn("cad_cad", [m["server"] for m in b_cad["mandatory_mcp_servers"]])
+
+            b_canva = arena_core.detect_and_blend_studios(
+                "Cree un carrousel Canva et charte graphique marque",
+                tmp,
+                self.profiles,
+                enabled_mcp_names=names,
+                installed_skill_names=set(),
+            )
+            self.assertIn("canva_canva", [m["server"] for m in b_canva["mandatory_mcp_servers"]])
+
+            b_sonar = arena_core.detect_and_blend_studios(
+                "Audit qualite securite SonarQube sur mon backend Python",
+                tmp,
+                self.profiles,
+                enabled_mcp_names=names,
+                installed_skill_names=set(),
+            )
+            self.assertIn("sonarqube", [m["server"] for m in b_sonar["mandatory_mcp_servers"]])
+
+            b_empty = arena_core.detect_and_blend_studios(
+                "Audit qualite securite SonarQube sur mon backend Python",
+                tmp,
+                self.profiles,
+                enabled_mcp_names=set(),
+                installed_skill_names=set(),
+            )
+            self.assertEqual(b_empty["mandatory_mcp_servers"], [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_03_bug1_situational_skills_not_dropped(self):
+        cases = [
+            (
+                "Cree une scene 3D Three.js React Three Fiber avec shaders, lighting et HDRI",
+                ["threejs-lighting", "threejs-materials", "threejs-postprocessing", "threejs-react-three-fiber"],
+            ),
+            (
+                "Cree une application mobile Expo iOS Liquid Glass avec Reanimated et EAS Dev Client",
+                ["expo-router", "expo-dev-client", "animate-expo", "expo-native-ui"],
+            ),
+            (
+                "Cree une video promo 60fps Remotion avec Liquid Glass pour mon app SaaS",
+                ["remotion-best-practices", "remotion-markup", "video-shotcraft", "studio-liquid-glass-shaders"],
+            ),
+        ]
+        all_expected = sorted({sk for _, sks in cases for sk in sks})
+        synthetic_index = "\n".join(f"- **{sk}** [global] : Installed skill for {sk}" for sk in all_expected)
+        synthetic_facts = {
+            "exists": True,
+            "entries": set(),
+            "rel_paths": set(),
+            "folders": set(),
+            "extensions": set(),
+            "package_json_deps": set(),
+            "pyproject_text": "",
+            "installed_skill_names": set(all_expected),
+        }
+        for task, expected_skills in cases:
+            blend = arena_core.detect_and_blend_studios(
+                task,
+                ARENA_ROOT,
+                self.profiles,
+                enabled_mcp_names=set(),
+                workspace_facts=synthetic_facts,
+            )
+            filtered = arena_core.filter_skills_index_for_studios(
+                synthetic_index, blend, task_text=task, max_entries=44
+            )
+            for sk in expected_skills:
+                self.assertIn(f"**{sk}**", filtered, f"Expected situational skill {sk} missing for task: {task}")
+
+    def test_04_preflight_probes_and_hard_caps(self):
+        tmp = tempfile.mkdtemp(prefix="arena_probe_test_")
+        try:
+            # 1. File with forbidden em-dash + valid json + broken json + broken py + secret + real png
+            dash_file = os.path.join(tmp, "copy.md")
+            with open(dash_file, "w", encoding="utf-8") as f:
+                f.write("Bonjour \u2014 test tiret long.\n")
+            bad_json = os.path.join(tmp, "broken.json")
+            with open(bad_json, "w", encoding="utf-8") as f:
+                f.write("{invalid json")
+            bad_py = os.path.join(tmp, "bad.py")
+            with open(bad_py, "w", encoding="utf-8") as f:
+                f.write("def broken(:\n    pass\n")
+            sec_file = os.path.join(tmp, "leak.ts")
+            dummy_figma = "figd" + "_" + "FAKE_TEST_TOKEN_1234567890abcd"
+            with open(sec_file, "w", encoding="utf-8") as f:
+                f.write(f"const k = '{dummy_figma}';\n")
+            png_file = os.path.join(tmp, "screen.png")
+            with open(png_file, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+            # Missing visual artifacts triggers visual_proof_cap_80
+            p_missing = arena_core.run_local_preflight_probes(
+                tmp,
+                files_touched=["copy.md", "broken.json", "bad.py", "leak.ts"],
+                rendered_artifacts=["missing_shot.png"],
+                active_studios=["apps_web_ui"],
+                apply_to_workspace=True,
+            )
+            self.assertTrue(p_missing["disk_long_dashes"]["found"])
+            self.assertEqual(p_missing["disk_long_dashes"]["total_count"], 1)
+            self.assertEqual(len(p_missing["static_checks"]["json_errors"]), 1)
+            self.assertEqual(len(p_missing["static_checks"]["py_syntax_errors"]), 1)
+            self.assertEqual(len(p_missing["static_checks"]["secret_hits"]), 1)
+            self.assertTrue(p_missing["visual_artifacts"]["required"])
+            self.assertEqual(p_missing["visual_artifacts"]["verified"], [])
+            self.assertEqual(p_missing["visual_artifacts"]["missing"], ["missing_shot.png"])
+
+            capped = arena_core.enforce_dual_caps(
+                [
+                    {
+                        "judge": "Juge",
+                        "score": 97,
+                        "concrete_proof_verified": True,
+                        "world_benchmark_passed": True,
+                        "anti_patterns_triggered": [],
+                        "blocking_issues": [],
+                    }
+                ],
+                strict_proof=True,
+                strict_benchmark=True,
+                deliverable_text="Clean summary",
+                disk_dash_hits=p_missing["disk_long_dashes"],
+                require_visual_proof=True,
+                verified_visual_artifacts=p_missing["visual_artifacts"]["verified"],
+                static_errors=p_missing["static_checks"],
+            )
+            self.assertEqual(capped[0]["score"], 75)
+            self.assertIn("visual_proof_cap_80", capped[0]["caps_applied"])
+            self.assertIn("anti_pattern_cap_75", capped[0]["caps_applied"])
+            self.assertIn("static_syntax_cap_75", capped[0]["caps_applied"])
+
+            # Clean file + verified PNG passes at 96/100
+            clean_py = os.path.join(tmp, "ok.py")
+            with open(clean_py, "w", encoding="utf-8") as f:
+                f.write("def add(a: int, b: int) -> int:\n    return a + b\n")
+            p_ok = arena_core.run_local_preflight_probes(
+                tmp,
+                files_touched=["ok.py"],
+                rendered_artifacts=["screen.png"],
+                active_studios=["apps_web_ui"],
+                apply_to_workspace=True,
+            )
+            self.assertFalse(p_ok["disk_long_dashes"]["found"])
+            self.assertEqual(len(p_ok["visual_artifacts"]["verified"]), 1)
+            uncapped = arena_core.enforce_dual_caps(
+                [
+                    {
+                        "judge": "Juge",
+                        "score": 96,
+                        "concrete_proof_verified": True,
+                        "world_benchmark_passed": True,
+                        "anti_patterns_triggered": [],
+                        "blocking_issues": [],
+                    }
+                ],
+                strict_proof=True,
+                strict_benchmark=True,
+                deliverable_text="Clean summary",
+                disk_dash_hits=p_ok["disk_long_dashes"],
+                require_visual_proof=True,
+                verified_visual_artifacts=p_ok["visual_artifacts"]["verified"],
+                static_errors=p_ok["static_checks"],
+            )
+            self.assertEqual(uncapped[0]["score"], 96)
+            self.assertEqual(uncapped[0]["caps_applied"], [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_05_context_compactor_and_trajectory_summary(self):
+        huge = [{"angle_name": f"A{i}", "summary": "s", "solution": "x" * 120000} for i in range(5)]
+        compact = arena_core.compact_candidates_for_synthesis(huge, max_chars_per_candidate=14000, max_total_chars=65000)
+        total_len = sum(len(c["solution"]) for c in compact)
+        self.assertLess(total_len, 70000)
+        self.assertTrue(all("_compacted_from_chars" in c for c in compact))
+
+        steps = [
+            {"type": "USER_INPUT", "text": "Je veux une app \u2014 style Linear"},
+            {"type": "GENERIC", "status": "ERROR", "tool": "run_command", "output": "TypeError: x is undefined"},
+        ]
+        summary = arena_core.summarize_trajectory_steps(steps, max_chars=2400)
+        self.assertIn("[USER]", summary)
+        self.assertIn("[TOOL_ERR:run_command]", summary)
+        self.assertNotIn("\u2014", summary)
+
+    def test_06_git_snapshot_and_rollback(self):
+        repo = tempfile.mkdtemp(prefix="arena_git_repo_")
+        tmp_idx_dir = tempfile.mkdtemp(prefix="arena_idx_")
+        try:
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            f1 = os.path.join(repo, "app.txt")
+            with open(f1, "w", encoding="utf-8") as f:
+                f.write("baseline\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            idx = os.path.join(tmp_idx_dir, "index")
+            tree_sha, files = arena_core.snapshot_git_tree(repo, idx)
+            self.assertIsNotNone(tree_sha)
+
+            # Mutate tracked file + add nested untracked file
+            with open(f1, "w", encoding="utf-8") as f:
+                f.write("broken_experiment\n")
+            nested = os.path.join(repo, "sub", "junk.txt")
+            os.makedirs(os.path.dirname(nested), exist_ok=True)
+            with open(nested, "w", encoding="utf-8") as f:
+                f.write("junk\n")
+
+            stat = arena_core.get_git_diff_stat(repo, idx, tree_sha)
+            self.assertIn("app.txt", stat)
+
+            ok = arena_core.restore_git_tree(repo, idx, tree_sha, files)
+            self.assertTrue(ok)
+            with open(f1, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "baseline\n")
+            self.assertFalse(os.path.exists(nested))
+            self.assertFalse(os.path.exists(os.path.dirname(nested)))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+            shutil.rmtree(tmp_idx_dir, ignore_errors=True)
+
+    def test_07_workflow_wiring_and_no_dead_symbols(self):
+        mqa_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        with open(mqa_path, encoding="utf-8") as f:
+            src = f.read()
+        # Wrap top-level await in async def to validate Python AST cleanly
+        wrapped = "async def _wf():\n" + "\n".join("    " + ln for ln in src.splitlines())
+        ast.parse(wrapped, filename=mqa_path)
+
+        for required_sym in (
+            "benchmark_rubric_brief",
+            "studio_rules_brief",
+            "verification_checks",
+            "enabled_mcps",
+            "trajectory",
+            "run_local_preflight_probes",
+            "write_all_track_files",
+            "format_track_index_for_prompt",
+            "write_champion_deliverable_file",
+            "truncate_clean_boundary",
+            "keyframes_first=is_video_studio",
+            "pre_run_git_tree",
+            "tech_judge_handle",
+            "stage_3_completed_rounds",
+            "rendered_artifacts",
+            "Vision-First Mandate",
+            "verify_visual_ab_variants",
+            "ab_visual_decision",
+            "write_run_brief_file",
+            "build_run_brief_document",
+            "filter_contracts_for_scope",
+            "append_live_event",
+            "update_latest_run_pointer",
+            "foxswarm-1.0-adaptive",
+        ):
+            self.assertIn(required_sym, src, f"Missing expected v5.7 wiring: {required_sym}")
+        self.assertNotIn("check_marketplace", src)
+        self.assertNotIn("improver_burst", src)
+
+    def test_11_live_events_and_marathon_removed(self):
+        # Legacy 'marathon' must map cleanly to 'studio'
+        blend = {"is_hybrid": False}
+        p_mar = arena_core.resolve_speed_profile("refonte totale overnight marathon", blend, "auto")
+        self.assertEqual(p_mar["profile"], "studio")
+        p_mar_explicit = arena_core.resolve_speed_profile("tache", blend, "marathon")
+        self.assertEqual(p_mar_explicit["profile"], "studio")
+
+        tmp_runs = tempfile.mkdtemp(prefix="arena_live_test_")
+        try:
+            ev_path = arena_core.append_live_event(
+                "run_test_01",
+                "agent_started",
+                {"role": "Directeur \u2014 Test", "detail_fr": "Affute le brief"},
+                runs_dir=tmp_runs,
+            )
+            self.assertTrue(os.path.isfile(ev_path))
+            with open(ev_path, encoding="utf-8") as f:
+                line = json.loads(f.readline())
+            self.assertEqual(line["type"], "agent_started")
+            self.assertNotIn("\u2014", line["data"]["role"])
+
+            ptr_path = arena_core.update_latest_run_pointer(
+                "run_test_01", "running", raw_task="Test \u2014 live", runs_dir=tmp_runs
+            )
+            self.assertTrue(os.path.isfile(ptr_path))
+            with open(ptr_path, encoding="utf-8") as f:
+                ptr = json.load(f)
+            self.assertEqual(ptr["run_id"], "run_test_01")
+            self.assertNotIn("\u2014", ptr["raw_task"])
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_10_visual_ab_verification_helper(self):
+        tmp = tempfile.mkdtemp(prefix="arena_ab_test_")
+        try:
+            a_png = os.path.join(tmp, "variant_a.png")
+            b_png = os.path.join(tmp, "variant_b.png")
+            with open(a_png, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x01" * 24)
+            with open(b_png, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x02" * 24)
+
+            res_ok = arena_core.verify_visual_ab_variants(
+                [
+                    {"label": "A", "concept": "Minimaliste", "artifact_path": a_png},
+                    {"label": "B", "concept": "Editorial", "artifact_path": b_png},
+                ],
+                tmp,
+            )
+            self.assertTrue(res_ok["ready_for_ab"])
+            self.assertEqual(len(res_ok["verified"]), 2)
+            self.assertEqual(res_ok["missing"], [])
+
+            res_one = arena_core.verify_visual_ab_variants(
+                [
+                    {"label": "A", "concept": "Minimaliste", "artifact_path": a_png},
+                    {"label": "B", "concept": "Manquant", "artifact_path": "ghost.png"},
+                ],
+                tmp,
+            )
+            self.assertFalse(res_one["ready_for_ab"])
+            self.assertEqual(len(res_one["verified"]), 1)
+            self.assertEqual(res_one["missing"], ["ghost.png"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_08_unified_plugin_manifest_and_metadata_hygiene(self):
+        manifest_path = os.path.join(PLUGIN_ROOT, "plugin.json")
+        self.assertTrue(os.path.isfile(manifest_path), f"Missing plugin.json at {manifest_path}")
+        with open(manifest_path, encoding="utf-8") as f:
+            pj = json.load(f)
+        self.assertEqual(pj.get("name"), "foxswarm")
+        self.assertEqual(pj.get("displayName"), "FoxSwarm")
+        with open(os.path.join(PLUGIN_ROOT, "mcp_config.json"), encoding="utf-8") as f:
+            mc = json.load(f)
+        self.assertIn("foxswarm", mc.get("mcpServers", {}), "MCP server key must be named foxswarm")
+        self.assertNotIn("arena_studio", mc.get("mcpServers", {}), "Legacy arena_studio MCP key must be removed")
+        self.assertNotIn("disabled", pj, "Production plugin.json must not ship disabled: true")
+        desc = str(pj.get("description") or "")
+        self.assertTrue(40 <= len(desc) <= 260, f"Unexpected plugin.json description length: {len(desc)}")
+        self.assertNotIn("Apple and Swarm-inspired", desc)
+        self.assertNotIn("visual proofs", desc.lower())
+        prompts = pj.get("suggestedPrompts") or []
+        self.assertEqual(len(prompts), 3)
+        for p in prompts:
+            self.assertNotIn("visual proofs", p.lower())
+            self.assertFalse(arena_core.detect_long_dashes(p)["found"])
+        self.assertTrue(os.path.isfile(os.path.join(PLUGIN_ROOT, "README.md")))
+        self.assertTrue(os.path.isfile(os.path.join(PLUGIN_ROOT, "LICENSE")))
+
+    def test_09_skill_md_compliance_and_zero_long_dashes(self):
+        skill_md_path = os.path.join(ARENA_ROOT, "SKILL.md")
+        with open(skill_md_path, encoding="utf-8") as f:
+            raw = f.read()
+        self.assertTrue(raw.startswith("---"))
+        parts = raw.split("---", 2)
+        meta = yaml.safe_load(parts[1])
+        self.assertEqual(meta["name"], "foxswarm")
+        self.assertTrue(1 <= len(meta["description"]) <= 512)
+        self.assertLess(len(raw.splitlines()), 95)
+        self.assertNotIn("RAM-safe", raw)
+
+        # Every relative markdown link must resolve on disk
+        for link_target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", parts[2]):
+            if link_target.startswith(("http://", "https://", "file://", "sidecar://", "customization://")):
+                continue
+            target_path = os.path.join(ARENA_ROOT, link_target.replace("/", os.sep))
+            self.assertTrue(os.path.exists(target_path), f"Broken markdown link in SKILL.md: {link_target}")
+
+        # Zero forbidden em-dash / en-dash across core plugin/skill docs
+        for full_path in (
+            skill_md_path,
+            os.path.join(ARENA_ROOT, "studios", "studio_profiles.json"),
+            os.path.join(PLUGIN_ROOT, "plugin.json"),
+            os.path.join(PLUGIN_ROOT, "README.md"),
+        ):
+            with open(full_path, encoding="utf-8") as f:
+                txt = f.read()
+            self.assertFalse(
+                arena_core.detect_long_dashes(txt)["found"],
+                f"Forbidden long dash found in {full_path}",
+            )
+
+    def test_12_v58_smart_caps_wall_budget_and_greenfield_ab(self):
+        # Minor polish deducts -1 pt each (max -3) without triggering an unfair hard 75/80 cap
+        res = arena_core.enforce_dual_caps(
+            [
+                {
+                    "judge": "Juge Mondial",
+                    "score": 96,
+                    "concrete_proof_verified": True,
+                    "world_benchmark_passed": True,
+                    "anti_patterns_triggered": [],
+                    "minor_polish_issues": ["Titre tronque en 320px", "Alignement 1px"],
+                    "blocking_issues": [],
+                    "verdict_fr": "Tres solide, deux retouches mineures.",
+                }
+            ],
+            strict_proof=True,
+            strict_benchmark=True,
+            deliverable_text="Clean",
+        )
+        self.assertEqual(res[0]["score"], 94)
+        self.assertEqual(res[0]["score_before_cap"], 96)
+        self.assertEqual(res[0]["caps_applied"], [])
+        self.assertIn("Tres solide", res[0]["verdict_fr"])
+
+        # Visual A/B auto is disabled on existing app refactors and enabled on greenfield visual creation
+        self.assertFalse(arena_core.is_greenfield_visual_task("Refonte backend SQLite et fix bug ViralAppRadar"))
+        self.assertTrue(arena_core.is_greenfield_visual_task("Cree une nouvelle landing page Apple pour mon produit"))
+
+        # Express Round 3 triggers ONLY when Round 2 is close (>= 90, <= 2 blockers) with budget left
+        self.assertTrue(
+            arena_core.should_run_express_round_3(
+                {"min_score": 91, "blocking_total": 1},
+                target_score=93,
+                profile_name="studio",
+                wall_elapsed_s=600,
+                max_wall_minutes=25,
+            )
+        )
+        self.assertFalse(
+            arena_core.should_run_express_round_3(
+                {"min_score": 70, "blocking_total": 8},
+                target_score=93,
+                profile_name="studio",
+                wall_elapsed_s=600,
+                max_wall_minutes=25,
+            )
+        )
+        self.assertFalse(
+            arena_core.should_run_express_round_3(
+                {"min_score": 91, "blocking_total": 1},
+                target_score=93,
+                profile_name="studio",
+                wall_elapsed_s=1450,
+                max_wall_minutes=25,
+            )
+        )
+
+    def test_13_v59_animation_fluidity_probe_and_cap_75(self):
+        from PIL import Image
+
+        tmp = tempfile.mkdtemp(prefix="arena_anim_probe_")
+        try:
+            # 1. Choppy 4-frame WebP (~3.8 fps) MUST be flagged and capped to 75/100
+            choppy_path = os.path.join(tmp, "choppy.webp")
+            f4 = [Image.new("RGBA", (32, 32), (255, i * 60, 0, 255)) for i in range(4)]
+            f4[0].save(choppy_path, format="WEBP", save_all=True, append_images=f4[1:], duration=260, loop=0)
+
+            p_bad = arena_core.run_local_preflight_probes(
+                tmp,
+                files_touched=["choppy.webp"],
+                active_studios=["ai_visuals_brand"],
+                apply_to_workspace=True,
+                raw_task="Je veux une vraie animation fluide de mascotte vivante en 2D",
+            )
+            aq_bad = p_bad["animation_quality"]
+            self.assertTrue(aq_bad["required_fluid"])
+            self.assertEqual(len(aq_bad["low_fps_hits"]), 1)
+
+            capped = arena_core.enforce_dual_caps(
+                [
+                    {
+                        "judge": "Juge Mondial",
+                        "score": 95,
+                        "concrete_proof_verified": True,
+                        "world_benchmark_passed": True,
+                        "anti_patterns_triggered": [],
+                        "blocking_issues": [],
+                    }
+                ],
+                strict_proof=True,
+                strict_benchmark=True,
+                animation_quality=aq_bad,
+            )
+            self.assertEqual(capped[0]["score"], 75)
+            self.assertIn("animation_fluidity_cap_75", capped[0]["caps_applied"])
+
+            # 2. Fluid 24-frame WebP (24 fps) MUST pass cleanly without cap
+            fluid_path = os.path.join(tmp, "fluid.webp")
+            f24 = [Image.new("RGBA", (32, 32), (0, (i * 10) % 255, 200, 255)) for i in range(24)]
+            f24[0].save(fluid_path, format="WEBP", save_all=True, append_images=f24[1:], duration=42, loop=0)
+
+            p_ok = arena_core.run_local_preflight_probes(
+                tmp,
+                files_touched=["fluid.webp"],
+                active_studios=["ai_visuals_brand"],
+                apply_to_workspace=True,
+                raw_task="Je veux une vraie animation fluide de mascotte vivante en 2D",
+            )
+            self.assertEqual(p_ok["animation_quality"]["low_fps_hits"], [])
+            uncapped = arena_core.enforce_dual_caps(
+                [
+                    {
+                        "judge": "Juge Mondial",
+                        "score": 96,
+                        "concrete_proof_verified": True,
+                        "world_benchmark_passed": True,
+                        "anti_patterns_triggered": [],
+                        "blocking_issues": [],
+                    }
+                ],
+                strict_proof=True,
+                strict_benchmark=True,
+                animation_quality=p_ok["animation_quality"],
+            )
+            self.assertEqual(uncapped[0]["score"], 96)
+            self.assertEqual(uncapped[0]["caps_applied"], [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_14_foxswarm_v1_adaptive_unbounded_subscores_and_nongit_backup(self):
+        # 1. Zero rigid tiers & unbounded explicit agent scaling (20 and 50 agents)
+        blend = {"is_hybrid": False, "active_studios": ["apps_web_ui"]}
+        p20 = arena_core.plan_adaptive_swarm("Build full game with 20 agents", blend)
+        self.assertEqual(p20["profile"], "adaptive")
+        self.assertEqual(p20["competitors"], 20)
+        self.assertGreaterEqual(p20["max_rounds"], 2)
+
+        p50 = arena_core.plan_adaptive_swarm("Massive multi-module refactor", blend, explicit_agents=50)
+        self.assertEqual(p50["competitors"], 50)
+
+        # Unconstrained parallel wave size (zero RAM cap at 12: 20 and 50 launch all at once)
+        self.assertEqual(arena_core.compute_optimal_wave_size(20, False, 3.0), 20)
+        self.assertEqual(arena_core.compute_optimal_wave_size(50, True, 2.5, studio_ram_profile="heavy"), 50)
+
+        # Balanced intermediate synthesis groups of 8-10 when > 10 agents
+        self.assertEqual([len(g) for g in arena_core.partition_synthesis_groups(list(range(8)))], [8])
+        self.assertEqual([len(g) for g in arena_core.partition_synthesis_groups(list(range(20)))], [10, 10])
+        self.assertEqual([len(g) for g in arena_core.partition_synthesis_groups(list(range(25)))], [9, 8, 8])
+        self.assertEqual([len(g) for g in arena_core.partition_synthesis_groups(list(range(50)))], [10, 10, 10, 10, 10])
+
+        # 2. Fast profile now allows Round 2 automatic fix if Round 1 fails
+        p_fast = arena_core.resolve_speed_profile("fix button", blend, "fast")
+        self.assertEqual(p_fast["max_rounds"], 2)
+
+        # 3. Real 3 Jury sub-scores preserved and normalized alongside English verdict_summary
+        res = arena_core.enforce_dual_caps(
+            [
+                {
+                    "judge": "R1 · Full Jury Judge",
+                    "score": 95,
+                    "score_engineering": 97,
+                    "score_design": 94,
+                    "score_polish": 93,
+                    "concrete_proof_verified": True,
+                    "world_benchmark_passed": True,
+                    "anti_patterns_triggered": [],
+                    "blocking_issues": [],
+                    "strengths": ["Crisp layout", "All tests green"],
+                    "verdict_summary": "Ready to ship with studio-grade polish.",
+                }
+            ],
+            strict_proof=True,
+            strict_benchmark=True,
+        )
+        self.assertEqual(res[0]["score_engineering"], 97)
+        self.assertEqual(res[0]["score_design"], 94)
+        self.assertEqual(res[0]["score_polish"], 93)
+        self.assertEqual(res[0]["verdict_summary"], "Ready to ship with studio-grade polish.")
+
+        # 4. Non-Git file backup & rollback restores exact original content
+        tmp = tempfile.mkdtemp(prefix="foxswarm_bak_")
+        try:
+            target = os.path.join(tmp, "widget.txt")
+            bak_dir = os.path.join(tmp, "bak")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("GOOD_V1")
+            saved = arena_core.snapshot_workspace_files(tmp, ["widget.txt"], bak_dir)
+            self.assertEqual(len(saved), 1)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("BROKEN_V2")
+            self.assertTrue(arena_core.restore_workspace_files(saved))
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "GOOD_V1")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # 5. Zero hardcoded personal path strings in foxswarm_core.py & foxswarm_workflow.py
+        hardcoded_user_path_re = re.compile(
+            r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)"
+        )
+        for fn in ("foxswarm_core.py", "foxswarm_workflow.py"):
+            with open(os.path.join(SCRIPTS_DIR, fn), encoding="utf-8") as f:
+                src = f.read()
+            self.assertIsNone(hardcoded_user_path_re.search(src), f"Hardcoded user path left in {fn}")
+
+    def test_15_p0_jury_fairness_english_caps_and_adaptive_r3(self):
+        # 1. Minor polish calibration: -1 pt each, max -3
+        base_verdict = {
+            "judge": "R1 · World Benchmark Judge",
+            "score": 96,
+            "concrete_proof_verified": True,
+            "world_benchmark_passed": True,
+            "anti_patterns_triggered": [],
+            "blocking_issues": [],
+            "verdict": "APPROVE: crisp production build.",
+        }
+        v0 = arena_core.enforce_dual_caps([{**base_verdict, "minor_polish_issues": []}])[0]
+        self.assertEqual(v0["score"], 96)
+        self.assertNotIn("score_before_cap", v0)
+
+        v2 = arena_core.enforce_dual_caps([{**base_verdict, "minor_polish_issues": ["Tiny tweak 1", "Tiny tweak 2"]}])[0]
+        self.assertEqual(v2["score"], 94)
+        self.assertEqual(v2["score_before_cap"], 96)
+        self.assertEqual(v2["caps_applied"], [])
+
+        v5 = arena_core.enforce_dual_caps(
+            [{**base_verdict, "minor_polish_issues": [f"Tweak {i}" for i in range(5)]}]
+        )[0]
+        self.assertEqual(v5["score"], 93)
+        self.assertEqual(v5["score_before_cap"], 96)
+        self.assertEqual(v5["caps_applied"], [])
+
+        # 2. All deterministic cap/probe messages are plain English with zero French leaks or long dashes
+        capped = arena_core.enforce_dual_caps(
+            [
+                {
+                    "judge": "R1 · Full Jury Judge",
+                    "score": 95,
+                    "concrete_proof_verified": False,
+                    "world_benchmark_passed": False,
+                    "anti_patterns_triggered": [],
+                    "blocking_issues": [],
+                }
+            ],
+            strict_proof=True,
+            strict_benchmark=True,
+            deliverable_text="Bad dash \u2014 in text",
+            disk_dash_hits={"found": True, "total_count": 2, "files": [{"path": "ui/app.js"}]},
+            require_visual_proof=True,
+            verified_visual_artifacts=[],
+            static_errors={
+                "secret_hits": ["leak.ts (figma_token)"],
+                "json_errors": ["broken.json: Expecting value"],
+                "py_syntax_errors": [],
+            },
+            animation_quality={"low_fps_hits": ["choppy.webp (4 frames, 3.8 fps < minimum 20 frames / 15 fps)"]},
+        )[0]
+        all_msgs = " | ".join(capped["blocking_issues"] + capped["anti_patterns_triggered"])
+        low_msgs = all_msgs.lower()
+        for fr_tok in (
+            "plafond",
+            "tiret long",
+            "disqualifiant",
+            "saccadee",
+            "erreur de syntaxe",
+            "cle ou secret",
+            " ips",
+        ):
+            self.assertNotIn(fr_tok, low_msgs, f"French string leaked into cap output: {fr_tok}")
+        for en_tok in (
+            "auto-cap 80/100 applied",
+            "forbidden long dash detected automatically in deliverable",
+            "forbidden long dash detected on disk",
+            "potential secret or api key detected on disk",
+            "syntax error detected by local probe",
+            "disqualifying anti-pattern",
+            "choppy animation detected by local probe",
+        ):
+            self.assertIn(en_tok, low_msgs, f"Missing expected English cap phrase: {en_tok}")
+        self.assertFalse(arena_core.detect_long_dashes(all_msgs)["found"])
+
+        # Backward-safe bilingual dedupe: deliverable dash not duplicated, disk dash stays distinct
+        deduped = arena_core.enforce_dual_caps(
+            [
+                {
+                    "judge": "Judge",
+                    "score": 95,
+                    "concrete_proof_verified": True,
+                    "world_benchmark_passed": True,
+                    "anti_patterns_triggered": ["Em-dash in deliverable"],
+                    "blocking_issues": [],
+                }
+            ],
+            deliverable_text="Text \u2014 dash",
+            disk_dash_hits={"found": True, "total_count": 1, "files": [{"path": "a.js"}]},
+        )[0]
+        self.assertEqual(len(deduped["anti_patterns_triggered"]), 2)
+        self.assertTrue(any("on disk" in x.lower() for x in deduped["anti_patterns_triggered"]))
+
+        # 3. Express Round 3 works for both 'adaptive' and 'studio', rejects 'fast' and already-clean runs
+        self.assertTrue(
+            arena_core.should_run_express_round_3(
+                {"min_score": 91, "blocking_total": 1},
+                target_score=93,
+                profile_name="adaptive",
+                wall_elapsed_s=420,
+                max_wall_minutes=25,
+            )
+        )
+        self.assertTrue(
+            arena_core.should_run_express_round_3(
+                {"min_score": 94, "blocking_total": 1},
+                target_score=93,
+                profile_name="adaptive",
+                wall_elapsed_s=420,
+                max_wall_minutes=25,
+            )
+        )
+        self.assertFalse(
+            arena_core.should_run_express_round_3(
+                {"min_score": 94, "blocking_total": 0},
+                target_score=93,
+                profile_name="adaptive",
+                wall_elapsed_s=420,
+                max_wall_minutes=25,
+            )
+        )
+        self.assertFalse(
+            arena_core.should_run_express_round_3(
+                {"min_score": 91, "blocking_total": 1},
+                target_score=93,
+                profile_name="fast",
+                wall_elapsed_s=100,
+                max_wall_minutes=25,
+            )
+        )
+
+    def test_16_p0_prompts_type_routing_and_live_followups(self):
+        # 1. Slim studio_rules_brief preserves all gates & shrinks boilerplate with zero personal paths
+        blend = arena_core.detect_and_blend_studios(
+            "Build Next.js web app UI with Python backend and automated tests",
+            ARENA_ROOT,
+            self.profiles,
+            enabled_mcp_names=self.enabled_mcp_names,
+        )
+        brief = arena_core.format_studio_rules_brief(blend)
+        self.assertEqual(len(brief["hard_quality_gates"]), len(blend["hard_quality_gates"]))
+        self.assertTrue(brief["silent_verification_only"])
+        brief_json = json.dumps(brief, ensure_ascii=False)
+        self.assertLess(len(brief_json), 7200)
+        self.assertFalse(arena_core.detect_long_dashes(brief_json)["found"])
+        personal_user = "".join(["f", "y", "a", "n", "i"])
+        self.assertNotIn(personal_user, brief_json.lower())
+        rules_txt = arena_core.render_studio_rules_text(brief)
+        self.assertLess(len(rules_txt), len(brief_json))
+        for g in blend["hard_quality_gates"]:
+            self.assertIn(g["id"], rules_txt)
+
+        # 2. Safe worker type_name allowlist & capability overrides
+        self.assertEqual(arena_core.resolve_worker_type_name("stage_2_semi"), "research")
+        for full_stage in (
+            "stage_1_director",
+            "stage_1_grounding",
+            "stage_2_compete",
+            "stage_2_synth",
+            "stage_2_visual_ab",
+            "stage_3_r1_judge",
+            "stage_3_r1_improve",
+        ):
+            self.assertEqual(arena_core.resolve_worker_type_name(full_stage), "self")
+        self.assertEqual(
+            arena_core.resolve_worker_type_name("stage_2_semi", requested_type="research", requires_write=True),
+            "self",
+        )
+        self.assertEqual(
+            arena_core.resolve_worker_type_name("stage_2_semi", requested_type="research", requires_network_or_mcp=True),
+            "self",
+        )
+        self.assertEqual(arena_core.resolve_worker_type_name("stage_2_semi", requested_type="browser"), "self")
+        self.assertTrue(arena_core.is_unsupported_agent_type_error(TypeError("unexpected keyword argument 'type_name'")))
+        self.assertTrue(arena_core.is_unsupported_agent_type_error(ValueError("unknown agent type: research")))
+        self.assertFalse(arena_core.is_unsupported_agent_type_error(RuntimeError("schema failed")))
+
+        # 3. extract_new_followups pure helper & portable parent transcript reader
+        class _StepObj:
+            def __init__(self, stype, text):
+                self.type = stype
+                self.text = text
+
+        seen = {"build dashboard"}
+        mixed_steps = [
+            {"type": "USER_INPUT", "text": "/foxswarm Build dashboard"},
+            {"type": "USER_INPUT", "text": "/max-quality-arena Build dashboard"},
+            {"type": "USER_INPUT", "text": "Build dashboard"},
+            {"type": "PLANNER_RESPONSE", "text": "Working on it"},
+            {"type": "USER_INPUT", "content": "<USER_REQUEST>Keep small runs identical \u2014 zero clutter</USER_REQUEST><ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"},
+            _StepObj("USER_INPUT", "Keep small runs identical - zero clutter"),
+            _StepObj("USER_INPUT", "Verify 420px dark contrast too"),
+        ]
+        found = arena_core.extract_new_followups(mixed_steps, seen)
+        self.assertEqual(len(found), 2)
+        self.assertEqual(found[0], "Keep small runs identical - zero clutter")
+        self.assertEqual(found[1], "Verify 420px dark contrast too")
+        self.assertEqual(seen, {"build dashboard"})  # pure: does not mutate input set
+
+        # Bounded tail read from isolated temp brain transcript + traversal rejection
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_brain_")
+        try:
+            cid = "11112222-3333-4444-5555-666677778888"
+            log_dir = os.path.join(tmp_brain, cid, ".system_generated", "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>/foxswarm initial</USER_REQUEST>"}) + "\n")
+                f.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>Add live keyboard focus</USER_REQUEST>"}) + "\n")
+            disk_steps = arena_core.read_parent_transcript_user_steps(cid, brain_dir=tmp_brain)
+            self.assertEqual(len(disk_steps), 2)
+            self.assertEqual(arena_core.extract_new_followups(disk_steps, set()), ["Add live keyboard focus"])
+            self.assertEqual(arena_core.read_parent_transcript_user_steps("../escape", brain_dir=tmp_brain), [])
+        finally:
+            shutil.rmtree(tmp_brain, ignore_errors=True)
+
+    def test_17_p0_engine_ast_and_hygiene(self):
+        core_path = os.path.join(SCRIPTS_DIR, "foxswarm_core.py")
+        mqa_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        with open(core_path, encoding="utf-8") as f:
+            core_src = f.read()
+        with open(mqa_path, encoding="utf-8") as f:
+            mqa_src = f.read()
+
+        ast.parse(core_src, filename=core_path)
+        wrapped = "async def _wf():\n" + "\n".join("    " + ln for ln in mqa_src.splitlines())
+        tree = ast.parse(wrapped, filename=mqa_path)
+
+        # Verify P0 prompt contracts & fairness wiring
+        for tok in (
+            "owned_scope",
+            "do_not_touch",
+            "deliverable_contract",
+            "Isolation:",
+            "DON'T",
+            "INSTEAD",
+            "BECAUSE",
+            "-1 pt each, max -3",
+            "invisible internal code comments",
+            "extract_new_followups",
+            "followup_injected",
+            "poll_live_followups",
+            "resolve_worker_type_name",
+        ):
+            self.assertIn(tok, mqa_src, f"Missing expected P0 token in foxswarm_workflow.py: {tok}")
+        self.assertNotIn("-3 pts each", mqa_src)
+
+        # Static AST invariant: ONLY stage_2_semi passes type_name resolving to 'research'
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "safe_run_agent":
+                stage_arg = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else ""
+                for kw in node.keywords:
+                    if kw.arg == "type_name":
+                        self.assertEqual(stage_arg, "stage_2_semi", f"Only stage_2_semi may set type_name, found on {stage_arg}")
+
+        # Static AST invariant: Stage 0 disk transcript baseline runs outside the use_trajectory guard
+        wf_body = tree.body[0].body
+        disk_baseline_top_level = False
+        for stmt in wf_body:
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "disk_init_steps":
+                        disk_baseline_top_level = True
+        self.assertTrue(
+            disk_baseline_top_level,
+            "Stage 0 disk_init_steps baseline must run outside the use_trajectory guard",
+        )
+
+        # Zero preflight secret_hits across engine & test sources
+        self_probes = arena_core.run_local_preflight_probes(
+            SCRIPTS_DIR,
+            files_touched=[core_path, mqa_path, os.path.join(SCRIPTS_DIR, "test_foxswarm.py")],
+            rendered_artifacts=[],
+            active_studios=["code_strategy"],
+            apply_to_workspace=False,
+        )
+        self.assertEqual(
+            self_probes["static_checks"]["secret_hits"],
+            [],
+            f"Unexpected secret_hits in engine/test files: {self_probes['static_checks']['secret_hits']}",
+        )
+
+        # Zero literal long dashes or hardcoded personal tokens across engine files
+        personal_user = "".join(["f", "y", "a", "n", "i"])
+        for label, src in (("foxswarm_core.py", core_src), ("foxswarm_workflow.py", mqa_src)):
+            self.assertFalse(arena_core.detect_long_dashes(src)["found"], f"Literal long dash in {label}")
+            self.assertNotIn(personal_user, src.lower(), f"Hardcoded personal path token in {label}")
+
+    def test_18_transient_transport_retry_and_wave_stagger(self):
+        # Transient network/transport failures trigger automatic retry
+        self.assertTrue(
+            arena_core.is_transient_transport_error(
+                RuntimeError('generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.')
+            )
+        )
+        self.assertTrue(arena_core.is_transient_transport_error(RuntimeError("HTTP 429 Too Many Requests")))
+        self.assertTrue(arena_core.is_transient_transport_error(TimeoutError("Request timed out")))
+        self.assertFalse(arena_core.is_transient_transport_error(ValueError("JSON schema validation failed")))
+        self.assertFalse(arena_core.is_transient_transport_error(None))
+
+        # Waves <= 8 use 0.0s stagger; waves > 8 stagger smoothly up to 6.0s
+        self.assertEqual((arena_core.compute_wave_stagger_delay(0), arena_core.compute_wave_stagger_delay(1), arena_core.compute_wave_stagger_delay(7, total_in_wave=8)), (0.0, 0.0, 0.0))
+        self.assertEqual((arena_core.compute_wave_stagger_delay(0, total_in_wave=20), arena_core.compute_wave_stagger_delay(-2, total_in_wave=20)), (0.0, 0.0))
+        self.assertTrue(0.0 < arena_core.compute_wave_stagger_delay(1, total_in_wave=20) < arena_core.compute_wave_stagger_delay(8, total_in_wave=20) <= arena_core.compute_wave_stagger_delay(50, total_in_wave=60) <= 6.0)
+
+        with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as f:
+            mqa_src = f.read()
+        self.assertIn("is_transient_transport_error", mqa_src)
+        self.assertIn("compute_wave_stagger_delay", mqa_src)
+        self.assertIn("transient_retries=2", mqa_src)
+
+    def test_19_p1_parallel_builders_and_share_fallback(self):
+        blend_code = {"active_studios": ["code_strategy"]}
+        blend_creative = {"active_studios": ["ai_visuals_brand"]}
+
+        # Read-only always stays compete even for large squad
+        r_ro = arena_core.resolve_execution_mode("Build 12 modules", blend_code, False, 12, git_enabled=True)
+        self.assertEqual(r_ro["mode"], "compete")
+        self.assertEqual(r_ro["effective_workspace"], "inherit")
+
+        # Small squad without multi-module cue stays compete
+        r_small = arena_core.resolve_execution_mode("Fix login button style", blend_code, True, 5, git_enabled=True)
+        self.assertEqual(r_small["mode"], "compete")
+        self.assertEqual(r_small["effective_workspace"], "inherit")
+
+        # >= 8 specialists with apply_to_workspace=True triggers parallel_builders (+ share on Git, inherit on non-Git)
+        r_git = arena_core.resolve_execution_mode("Refactor engine", blend_code, True, 8, git_enabled=True)
+        self.assertEqual(r_git["mode"], "parallel_builders")
+        self.assertEqual(r_git["effective_workspace"], "share")
+
+        r_nongit = arena_core.resolve_execution_mode("Refactor engine", blend_code, True, 8, git_enabled=False)
+        self.assertEqual(r_nongit["mode"], "parallel_builders")
+        self.assertEqual(r_nongit["effective_workspace"], "inherit")
+
+        # Director mode triggers parallel_builders for < 8 when apply_to_workspace=True
+        r_dir = arena_core.resolve_execution_mode(
+            "Build auth and billing", blend_code, True, 4, git_enabled=True, director_mode="parallel_builders"
+        )
+        self.assertEqual(r_dir["mode"], "parallel_builders")
+        self.assertEqual(r_dir["effective_workspace"], "share")
+
+        # Multi-module signal vs creative veto & explicit overrides
+        r_mm = arena_core.resolve_execution_mode(
+            "Implement 4 disjoint modules across backend and frontend", blend_code, True, 4, git_enabled=True
+        )
+        self.assertEqual(r_mm["mode"], "parallel_builders")
+        r_cr = arena_core.resolve_execution_mode(
+            "Create 4 logo concepts across separate pillars", blend_creative, True, 4, git_enabled=True
+        )
+        self.assertEqual(r_cr["mode"], "compete")
+        r_exp_c = arena_core.resolve_execution_mode(
+            "Build 12 modules", blend_code, True, 12, git_enabled=True, requested_mode="compete"
+        )
+        self.assertEqual(r_exp_c["mode"], "compete")
+        r_exp_p = arena_core.resolve_execution_mode(
+            "Small fix", blend_code, False, 3, git_enabled=True, requested_mode="parallel_builders"
+        )
+        self.assertEqual(r_exp_p["mode"], "parallel_builders")
+        self.assertEqual(r_exp_p["effective_workspace"], "share")
+
+        # Workspace share error detector
+        self.assertTrue(arena_core.is_workspace_share_error(RuntimeError("failed to create shared workspace: not a git repository")))
+        self.assertTrue(arena_core.is_workspace_share_error(TypeError("unexpected keyword argument 'workspace'")))
+        self.assertFalse(arena_core.is_workspace_share_error(ValueError("JSON schema validation failed")))
+
+        # Wiring check in foxswarm_workflow.py
+        with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as f:
+            mqa_src = f.read()
+        for tok in (
+            "resolve_execution_mode",
+            "execution_mode",
+            "shared_contracts",
+            "is_workspace_share_error",
+            "Group Integrator",
+            "Lead Integrator",
+        ):
+            self.assertIn(tok, mqa_src, f"Missing Pillar 1 wiring token: {tok}")
+
+    def test_20_p1_universal_discovery_and_installed_only_filter(self):
+        tmp = tempfile.mkdtemp(prefix="arena_p1_skills_")
+        try:
+            g_dir = os.path.join(tmp, "global_skills")
+            p_dir = os.path.join(tmp, "plugins")
+            w_dir = os.path.join(tmp, "workspace")
+
+            def _write_skill(base, folder, body):
+                sdir = os.path.join(base, folder)
+                os.makedirs(sdir, exist_ok=True)
+                with open(os.path.join(sdir, "SKILL.md"), "w", encoding="utf-8") as f:
+                    f.write(body)
+
+            _write_skill(g_dir, "p1-prec-skill", "---\nname: p1-prec-skill\ndescription: Global version\n---\n")
+            _write_skill(g_dir, "p1-folded", "---\nname: p1-folded\ndescription: >\n  Line A\n  Line B\n---\n")
+            _write_skill(
+                os.path.join(p_dir, "p_demo", "skills"),
+                "p1-prec-skill",
+                "---\nname: p1-prec-skill\ndescription: Plugin version\n---\n",
+            )
+            _write_skill(
+                os.path.join(p_dir, "p_demo", "skills"),
+                "p1-quoted",
+                '---\nname: p1-quoted\ndescription: "Quoted: val"\n---\n',
+            )
+            # Disabled plugin skills must be skipped
+            os.makedirs(os.path.join(p_dir, "p_off"), exist_ok=True)
+            with open(os.path.join(p_dir, "p_off", "plugin.json"), "w", encoding="utf-8") as f:
+                json.dump({"name": "p_off", "disabled": True}, f)
+            _write_skill(
+                os.path.join(p_dir, "p_off", "skills"),
+                "p1-disabled",
+                "---\nname: p1-disabled\ndescription: Should skip\n---\n",
+            )
+
+            # Without project-local: Plugin beats Global
+            os.makedirs(w_dir, exist_ok=True)
+            disc_gp = arena_core.discover_installed_skills(
+                work_dir=w_dir, plugins_dir=p_dir, global_skills_dir=g_dir
+            )
+            self.assertEqual(disc_gp["p1-prec-skill"]["description"], "Plugin version")
+            self.assertEqual(disc_gp["p1-prec-skill"]["scope"], "plugin")
+            self.assertEqual(disc_gp["p1-folded"]["description"], "Line A Line B")
+            self.assertEqual(disc_gp["p1-quoted"]["description"], "Quoted: val")
+            self.assertNotIn("p1-disabled", disc_gp)
+
+            # With project-local (.agent/skills & .gemini/skills): Project beats Plugin & Global
+            _write_skill(
+                os.path.join(w_dir, ".agent", "skills"),
+                "p1-prec-skill",
+                "---\nname: p1-prec-skill\ndescription: Project version\n---\n",
+            )
+            _write_skill(
+                os.path.join(w_dir, ".gemini", "skills"),
+                "p1-gem-local",
+                "---\nname: p1-gem-local\ndescription: Local Gemini skill\n---\n",
+            )
+            disc_all = arena_core.discover_installed_skills(
+                work_dir=w_dir, plugins_dir=p_dir, global_skills_dir=g_dir
+            )
+            self.assertEqual(disc_all["p1-prec-skill"]["description"], "Project version")
+            self.assertEqual(disc_all["p1-prec-skill"]["scope"], "project")
+            self.assertIn("p1-gem-local", disc_all)
+
+            # load_local_ecosystem_context works with missing skills_index.md & missing registry.json
+            idx_txt, mcps_disp, _sigs, facts, mcp_names = arena_core.load_local_ecosystem_context(
+                w_dir,
+                skills_index_path=os.path.join(tmp, "missing_index.md"),
+                registry_path=os.path.join(tmp, "missing_registry.json"),
+                config_root=os.path.join(tmp, "missing_cfg"),
+                plugins_dir=p_dir,
+                global_skills_dir=g_dir,
+            )
+            self.assertIn("p1-prec-skill", idx_txt)
+            self.assertIn("p1-prec-skill", facts["installed_skill_names"])
+            self.assertIsInstance(mcps_disp, list)
+            self.assertIsInstance(mcp_names, set)
+
+            # Strict installed-only filtering in detect_and_blend_studios + Godot situational exclusion
+            blend_code = arena_core.detect_and_blend_studios(
+                "Build Python backend API with tests",
+                w_dir,
+                self.profiles,
+                enabled_mcp_names={"context7"},
+                installed_skill_names={"test-driven-development"},
+            )
+            self.assertEqual(blend_code["mandatory_local_skills"], ["test-driven-development"])
+            self.assertEqual(blend_code["installed_mandatory_skills"], ["test-driven-development"])
+            self.assertEqual([m["server"] for m in blend_code["mandatory_mcp_servers"]], ["context7"])
+
+            blend_html_game = arena_core.detect_and_blend_studios(
+                "Build a 2D HTML5 Canvas platformer game with juicy game feel",
+                w_dir,
+                self.profiles,
+                enabled_mcp_names={"godot-mcp", "playwright"},
+                installed_skill_names={"game-feel", "godot-master", "godot-gdscript"},
+            )
+            self.assertIn("game-feel", blend_html_game["mandatory_local_skills"])
+            self.assertFalse(any("godot" in s for s in blend_html_game["mandatory_local_skills"]))
+            all_sit = [s for lst in blend_html_game["situational_local_skills"].values() for s in lst]
+            self.assertFalse(any("godot" in s for s in all_sit))
+            self.assertNotIn("godot-mcp", [m["server"] for m in blend_html_game["mandatory_mcp_servers"]])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_21_p1_neon_large_repo_and_gated_grounding(self):
+        tmp = tempfile.mkdtemp(prefix="arena_p1_repo_")
+        try:
+            for folder in ("src", "api", "tests"):
+                os.makedirs(os.path.join(tmp, folder), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "node_modules", "ignored_pkg"), exist_ok=True)
+            with open(os.path.join(tmp, "pyproject.toml"), "w", encoding="utf-8") as f:
+                f.write("[project]\nname='demo'\n")
+            with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as f:
+                f.write('{"name":"demo"}')
+            with open(os.path.join(tmp, "node_modules", "ignored_pkg", "skip.js"), "w", encoding="utf-8") as f:
+                f.write("export default 1;\n")
+            for i in range(15):
+                with open(os.path.join(tmp, "src", f"mod_{i}.py"), "w", encoding="utf-8") as f:
+                    f.write("x = 1\n")
+            for i in range(15):
+                with open(os.path.join(tmp, "api", f"route_{i}.ts"), "w", encoding="utf-8") as f:
+                    f.write("export const x = 1;\n")
+
+            smap = arena_core.build_fast_repo_structure_map(tmp)
+            self.assertIn("REPO STRUCTURE MAP", smap)
+            self.assertIn("Python (15)", smap)
+            self.assertIn("TypeScript (15)", smap)
+            self.assertIn("src/", smap)
+            self.assertIn("pyproject.toml", smap)
+            self.assertNotIn("node_modules", smap)
+            self.assertFalse(arena_core.detect_long_dashes(smap)["found"])
+
+            # Zero accelerators -> Python structural map fallback
+            acc_none = arena_core.detect_large_repo_and_accelerators(tmp, installed_skills=set(), installed_mcps=set())
+            self.assertTrue(acc_none["is_large_repo"])
+            self.assertEqual(acc_none["mode"], "python_map")
+            self.assertEqual(acc_none["directive"], "")
+            self.assertIn("REPO STRUCTURE MAP", acc_none["context_block"])
+
+            # With Graphify + CodeGraph installed -> targeted accelerator directive
+            acc_both = arena_core.detect_large_repo_and_accelerators(
+                tmp, installed_skills={"graphify"}, installed_mcps={"codegraph"}
+            )
+            self.assertTrue(acc_both["is_large_repo"])
+            self.assertEqual(acc_both["mode"], "accelerator")
+            self.assertIn("CodeGraph", acc_both["directive"])
+            self.assertIn("Graphify", acc_both["directive"])
+
+            # Small repo (< 25 files) -> small_repo, empty context_block
+            small = tempfile.mkdtemp(prefix="arena_p1_small_")
+            try:
+                with open(os.path.join(small, "app.py"), "w", encoding="utf-8") as f:
+                    f.write("print(1)\n")
+                acc_small = arena_core.detect_large_repo_and_accelerators(small, set(), set())
+                self.assertFalse(acc_small["is_large_repo"])
+                self.assertEqual(acc_small["mode"], "small_repo")
+                self.assertEqual(acc_small["context_block"], "")
+            finally:
+                shutil.rmtree(small, ignore_errors=True)
+
+            # Strictly gated grounding checklist
+            sample_checklist = [
+                "Inspect project files and define clear acceptance criteria.",
+                "Fetch current API docs via context7 MCP.",
+                "Query mobbin MCP for real shipped screens.",
+                "Query 60fps MCP for spring curves.",
+                "Explore components via 21st-ui.",
+                "Check graphify knowledge graph.",
+                "Run codegraph_explore on callers.",
+                "Generate voiceover with elevenlabs.",
+                "Inspect scene via blender MCP.",
+                "Inspect project.godot via godot-mcp.",
+                "Export deck via canva_canva.",
+                "Validate STEP via cad_cad.",
+                "Capture screenshots with playwright.",
+                "Check -14 LUFS loudness with ffmpeg.",
+            ]
+            empty_res = arena_core.filter_grounding_checklist_for_ecosystem(
+                sample_checklist, installed_skills=set(), installed_mcps=set(), available_binaries=set()
+            )
+            self.assertEqual(empty_res, ["Inspect project files and define clear acceptance criteria."])
+
+            partial_res = arena_core.filter_grounding_checklist_for_ecosystem(
+                sample_checklist,
+                installed_skills={"graphify"},
+                installed_mcps={"context7", "mobbin"},
+                available_binaries=set(),
+            )
+            joined = "\n".join(partial_res).lower()
+            self.assertIn("context7", joined)
+            self.assertIn("mobbin", joined)
+            self.assertIn("graphify", joined)
+            for absent in ("60fps", "21st-ui", "codegraph", "elevenlabs", "blender", "godot", "canva", "cad_cad", "playwright", "ffmpeg"):
+                self.assertNotIn(absent, joined)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_22_p1_silent_web_and_ffmpeg_probes(self):
+        tmp = tempfile.mkdtemp(prefix="arena_p1_probes_")
+        try:
+            # 1. Web probe: non-HTML skips cleanly; absent playwright skips cleanly
+            txt_p = os.path.join(tmp, "readme.txt")
+            with open(txt_p, "w", encoding="utf-8") as f:
+                f.write("hello\n")
+            wp_none = arena_core.probe_web_deliverable_headless(tmp, files_touched=["readme.txt"])
+            self.assertEqual(wp_none["status"], "skipped")
+            self.assertEqual(wp_none["reason"], "no_web_deliverable")
+
+            ok_html = os.path.join(tmp, "ok.html")
+            with open(ok_html, "w", encoding="utf-8") as f:
+                f.write(
+                    "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    "<style>body{margin:0;padding:16px;font-family:sans-serif;}</style></head>"
+                    "<body><h1>Clean Page</h1><p>Fits 420px and 1280px cleanly.</p></body></html>"
+                )
+            bad_html = os.path.join(tmp, "bad.html")
+            with open(bad_html, "w", encoding="utf-8") as f:
+                f.write(
+                    "<!doctype html><html><head><meta charset='utf-8'></head>"
+                    "<body><div style='width:2400px;height:40px'>Overflow</div>"
+                    "<script>console.error('BOOM_CONSOLE'); throw new Error('BOOM_PAGE');</script></body></html>"
+                )
+
+            wp_absent = arena_core.probe_web_deliverable_headless(
+                tmp, files_touched=["ok.html"], _playwright_available=False
+            )
+            self.assertEqual(wp_absent["status"], "skipped")
+            self.assertEqual(wp_absent["reason"], "tool_not_installed")
+
+            if importlib.util.find_spec("playwright") is not None:
+                wp_ok = arena_core.probe_web_deliverable_headless(tmp, files_touched=["ok.html"])
+                if wp_ok["status"] != "skipped":
+                    self.assertEqual(wp_ok["status"], "ok", f"Clean HTML failed probe: {wp_ok}")
+                    self.assertEqual(wp_ok["console_errors"], [])
+                    self.assertEqual(wp_ok["page_errors"], [])
+                    self.assertEqual(wp_ok["horizontal_overflow"], [])
+
+                wp_bad = arena_core.probe_web_deliverable_headless(tmp, files_touched=["bad.html"])
+                if wp_bad["status"] != "skipped":
+                    self.assertEqual(wp_bad["status"], "issues_found")
+                    self.assertTrue(wp_bad["console_errors"], f"Expected console error: {wp_bad}")
+                    self.assertTrue(wp_bad["page_errors"], f"Expected page error: {wp_bad}")
+                    self.assertTrue(wp_bad["horizontal_overflow"], f"Expected overflow: {wp_bad}")
+                    self.assertTrue(wp_bad["severe_overflow_hits"], f"Expected severe overflow: {wp_bad}")
+
+                    capped_web = arena_core.enforce_dual_caps(
+                        [
+                            {
+                                "judge": "Judge",
+                                "score": 96,
+                                "concrete_proof_verified": True,
+                                "world_benchmark_passed": True,
+                                "anti_patterns_triggered": [],
+                                "blocking_issues": [],
+                            }
+                        ],
+                        web_probe=wp_bad,
+                    )[0]
+                    self.assertEqual(capped_web["score"], 75)
+                    self.assertIn("web_runtime_cap_75", capped_web["caps_applied"])
+                    self.assertIn("web_overflow_cap_80", capped_web["caps_applied"])
+
+            # 2. FFmpeg/FFprobe media probe: non-media skips; missing tool skips; real synthetic MP4 verified silently
+            mp_none = arena_core.probe_video_audio_ffmpeg(tmp, files_touched=["readme.txt"])
+            self.assertEqual(mp_none["status"], "skipped")
+            self.assertEqual(mp_none["reason"], "no_media_deliverable")
+
+            fake_mp4 = os.path.join(tmp, "dummy.mp4")
+            with open(fake_mp4, "wb") as f:
+                f.write(b"\x00" * 16)
+            mp_absent = arena_core.probe_video_audio_ffmpeg(
+                tmp, files_touched=["dummy.mp4"], _ffprobe_path="", _ffmpeg_path=""
+            )
+            self.assertEqual(mp_absent["status"], "skipped")
+            self.assertEqual(mp_absent["reason"], "tool_not_installed")
+
+            ffmpeg_exe = shutil.which("ffmpeg")
+            ffprobe_exe = shutil.which("ffprobe")
+            if ffmpeg_exe and ffprobe_exe:
+                ok_mp4 = os.path.join(tmp, "ok_14lufs.mp4")
+                loud_mp4 = os.path.join(tmp, "quiet_32lufs.mp4")
+                for out_mp4, amp in ((ok_mp4, "0.28"), (loud_mp4, "0.04")):
+                    subprocess.run(
+                        [
+                            ffmpeg_exe,
+                            "-y",
+                            "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=1",
+                            "-f", "lavfi", "-i", f"aevalsrc={amp}*sin(2*PI*1000*t):d=1:s=48000",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                            "-shortest", out_mp4,
+                        ],
+                        check=True,
+                        capture_output=True,
+                        timeout=20,
+                        creationflags=arena_core.NO_WINDOW_FLAGS,
+                    )
+                mp_ok = arena_core.probe_video_audio_ffmpeg(tmp, files_touched=["ok_14lufs.mp4"])
+                self.assertEqual(mp_ok["status"], "ok", f"Expected clean -14 LUFS MP4: {mp_ok}")
+                self.assertEqual(mp_ok["files"][0]["width"], 320)
+                self.assertEqual(mp_ok["files"][0]["height"], 180)
+                self.assertTrue(mp_ok["files"][0]["has_audio"])
+                self.assertIsNotNone(mp_ok["files"][0]["integrated_lufs"])
+
+                mp_bad = arena_core.probe_video_audio_ffmpeg(tmp, files_touched=["quiet_32lufs.mp4"])
+                self.assertEqual(mp_bad["status"], "issues_found")
+                self.assertTrue(mp_bad["loudness_warnings"])
+                capped_media = arena_core.enforce_dual_caps(
+                    [
+                        {
+                            "judge": "Judge",
+                            "score": 96,
+                            "concrete_proof_verified": True,
+                            "world_benchmark_passed": True,
+                            "anti_patterns_triggered": [],
+                            "blocking_issues": [],
+                        }
+                    ],
+                    media_probe=mp_bad,
+                )[0]
+                self.assertEqual(capped_media["score"], 80)
+                self.assertIn("media_loudness_cap_80", capped_media["caps_applied"])
+
+            # Verify run_local_preflight_probes exposes web_probe and media_probe keys
+            pf = arena_core.run_local_preflight_probes(tmp, files_touched=["readme.txt"], active_studios=["code_strategy"])
+            self.assertIn("web_probe", pf)
+            self.assertIn("media_probe", pf)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_23_p1_cleanliness_hygiene_and_universal_profiles(self):
+        banned_tokens = (
+            "google_ai_ultra_before_paid_api",
+            "lazy_mcp_gateway_only",
+            "plugin_mcp_map",
+        )
+        concrete_user_path_re = re.compile(
+            r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\Caches\\)"
+        )
+        targets = (
+            os.path.join(ARENA_ROOT, "studios", "studio_profiles.json"),
+            os.path.join(SCRIPTS_DIR, "foxswarm_core.py"),
+            os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"),
+        )
+        for path in targets:
+            with open(path, encoding="utf-8") as f:
+                txt = f.read()
+            low = txt.lower()
+            for tok in banned_tokens:
+                self.assertNotIn(tok, low, f"Forbidden personal/legacy token '{tok}' left in {os.path.basename(path)}")
+            self.assertIsNone(
+                concrete_user_path_re.search(txt),
+                f"Concrete personal user path left in {os.path.basename(path)}",
+            )
+            self.assertFalse(
+                arena_core.detect_long_dashes(txt)["found"],
+                f"Forbidden long dash left in {os.path.basename(path)}",
+            )
+
+        # Games studio must be engine-neutral (Godot skills live in situational, not mandatory)
+        games_mand = self.profiles["studios"]["games"]["mandatory_local_skills"]
+        self.assertFalse(any("godot" in s for s in games_mand), f"Godot still forced in games mandatory: {games_mand}")
+        self.assertIn("godot_engine", self.profiles["studios"]["games"]["situational_local_skills"])
+
+    def test_24_swarm_plain_text_briefs_and_trailing_arena_tag(self):
+        # 1. Trailing ARENA_TAG keeps Line 1 as clean plain-text Role header (zero # / ## / ** noise)
+        prompt = arena_core.attach_arena_tag("Role: Specialist · Graph Topology\n\nBuild clean layout.", "run_abc", "stage_2_compete_3")
+        lines = prompt.splitlines()
+        self.assertEqual(lines[0], "Role: Specialist · Graph Topology")
+        self.assertEqual(lines[-1], "[ARENA_TAG run=run_abc agent=stage_2_compete_3]")
+
+        # 2. Plain-text formatters eliminate raw JSON soup, raw ## / ** noise, and long dashes
+        crit_md = arena_core.format_judge_critique_markdown(
+            [
+                {
+                    "judge": "R1 · Engineering & Proof Judge",
+                    "score": 88,
+                    "sub_scores": {"engineering": 90, "design": 88, "polish": 86},
+                    "caps_applied": [],
+                    "blocking_issues": ["Fix failing test \u2014 urgent"],
+                    "minor_polish_issues": ["Trim padding by 2px"],
+                    "strengths_to_preserve": ["Fast startup"],
+                    "anti_patterns": [],
+                    "surgical_fix_instructions": "Edit file.py line 12.",
+                }
+            ]
+        )
+        self.assertIn("Priority Jury Fixes", crit_md)
+        self.assertIn("Blocking issues (MUST FIX):", crit_md)
+        self.assertNotIn("## ", crit_md)
+        self.assertNotIn("**", crit_md)
+        self.assertNotIn('{"judge":', crit_md)
+        self.assertFalse(arena_core.detect_long_dashes(crit_md)["found"])
+
+        pf_md = arena_core.format_preflight_markdown(
+            {
+                "files_checked_count": 4,
+                "disk_long_dashes": {"found": False, "total_count": 0, "files": []},
+                "visual_artifacts": {"required": True, "verified": ["qa.png"], "missing": []},
+                "static_checks": {"json_errors": [], "py_syntax_errors": [], "secret_hits": [], "ruff_issues": []},
+                "web_probe": {"status": "skipped"},
+                "media_probe": {"status": "skipped"},
+            }
+        )
+        self.assertIn("Local Preflight Probes", pf_md)
+        self.assertIn("qa.png", pf_md)
+        self.assertNotIn("## ", pf_md)
+        self.assertNotIn("**", pf_md)
+        self.assertNotIn("skipped", pf_md)
+        self.assertNotIn('{"files_checked_count":', pf_md)
+
+        champ_md = arena_core.format_champion_markdown(
+            {
+                "summary": "Clean champion",
+                "merged_from": ["Track 1", "Track 2"],
+                "files_touched": ["app.js"],
+                "rendered_artifacts": ["shot.png"],
+                "self_checks_run": ["npm test: 31/31 pass"],
+                "deliverable": "Complete implementation.",
+            }
+        )
+        self.assertIn("Current Champion Snapshot", champ_md)
+        self.assertNotIn("## ", champ_md)
+        self.assertNotIn("**", champ_md)
+        self.assertNotIn('{"summary":', champ_md)
+
+        # 3. Verify foxswarm_workflow.py has ZERO json.dumps calls inside sub-agent prompts (only final print)
+        with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as f:
+            mqa_src = f.read()
+        dumps_hits = re.findall(r"json\.dumps\(", mqa_src)
+        self.assertEqual(len(dumps_hits), 1, f"Expected only final result print json.dumps, found {len(dumps_hits)}")
+        self.assertNotIn("RAM-safe", mqa_src)
+        self.assertNotIn("5.7-studio-proof-live", mqa_src)
+
+    def test_25_curated_offline_aaa_vocabulary_scoped_to_games_and_3d(self):
+        # Non-game / non-3D studios emit 0 tokens of curated_vocabulary
+        web_blend = arena_core.detect_and_blend_studios(
+            "Build a responsive SaaS billing dashboard in React",
+            work_dir=ARENA_ROOT,
+            profiles_data=self.profiles,
+            explicit_studios="apps_web_ui",
+        )
+        self.assertEqual(web_blend["curated_vocabulary"], [])
+        self.assertEqual(arena_core.format_curated_vocabulary_markdown(web_blend), "")
+
+        # Games and 3D studios include concise offline AAA craft vocabulary
+        game_blend = arena_core.detect_and_blend_studios(
+            "Build a responsive 2D roguelike combat arena with coyote time and hitstop",
+            work_dir=ARENA_ROOT,
+            profiles_data=self.profiles,
+            explicit_studios="games",
+        )
+        self.assertTrue(len(game_blend["curated_vocabulary"]) >= 4)
+        vocab_md = arena_core.format_curated_vocabulary_markdown(game_blend)
+        self.assertIn("Domain Craft Vocabulary", vocab_md)
+        self.assertNotIn("## ", vocab_md)
+        self.assertIn("Coyote time", vocab_md)
+
+        d3_blend = arena_core.detect_and_blend_studios(
+            "Build a Three.js PBR product turntable with AgX tone mapping",
+            work_dir=ARENA_ROOT,
+            profiles_data=self.profiles,
+            explicit_studios="3d_webgl",
+        )
+        self.assertTrue(len(d3_blend["curated_vocabulary"]) >= 4)
+        self.assertIn("AgX", arena_core.format_curated_vocabulary_markdown(d3_blend))
+
+    def _resolve_expected_sidecar_uri(self):
+        with open(os.path.join(PLUGIN_ROOT, "plugin.json"), encoding="utf-8") as f:
+            plugin_meta = json.load(f)
+        sidecars_root = os.path.join(PLUGIN_ROOT, "sidecars")
+        self.assertTrue(os.path.isdir(sidecars_root), f"Missing sidecars directory at {sidecars_root}")
+        sidecar_dirs = sorted(
+            d for d in os.listdir(sidecars_root) if os.path.isfile(os.path.join(sidecars_root, d, "sidecar.json"))
+        )
+        self.assertEqual(len(sidecar_dirs), 1, f"Expected 1 sidecar manifest, found {sidecar_dirs}")
+        sidecar_folder = sidecar_dirs[0]
+        with open(os.path.join(sidecars_root, sidecar_folder, "sidecar.json"), encoding="utf-8") as f:
+            sc_meta = json.load(f)
+        self.assertTrue(sc_meta.get("has_web_ui"), "Sidecar manifest must declare has_web_ui: true")
+        aux_views = [
+            v
+            for v in (sc_meta.get("ui_config", {}).get("views") or [])
+            if v.get("entrypoint") == "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+        ]
+        self.assertTrue(aux_views, "Sidecar manifest must declare SIDECAR_UI_ENTRYPOINT_AUX_PANE view")
+        view_path = str(aux_views[0].get("path") or "/")
+        if not view_path.startswith("/"):
+            view_path = "/" + view_path
+        plugin_ns = "arena-studio-ui" if sidecar_folder == "arena_board" else str(plugin_meta.get("name") or "foxswarm")
+        return f"sidecar://{plugin_ns}/{sidecar_folder}{view_path}"
+
+    def test_26_skill_md_t0_launch_pill_contract(self):
+        skill_md_path = os.path.join(ARENA_ROOT, "SKILL.md")
+        with open(skill_md_path, "rb") as f:
+            raw_bytes = f.read()
+        self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), "SKILL.md must be UTF-8 without BOM")
+        raw = raw_bytes.decode("utf-8")
+
+        lines = raw.splitlines()
+        self.assertLess(len(lines), 95, f"SKILL.md must stay strictly under 95 lines (found {len(lines)})")
+        self.assertFalse(arena_core.detect_long_dashes(raw)["found"], "Forbidden em-dash or en-dash in SKILL.md")
+        self.assertNotIn("\u2014", raw)
+        self.assertNotIn("\u2013", raw)
+        self.assertIsNone(
+            re.search(r"[\u00e0\u00e2\u00e4\u00e7\u00e8\u00e9\u00ea\u00eb\u00ee\u00ef\u00f4\u00f6\u00f9\u00fb\u00fc\u00c0\u00c7\u00c8\u00c9\u00ca\u00d9]", raw),
+            "SKILL.md must be 100% English (found accented French character)",
+        )
+        low = raw.lower()
+        for fr_tok in ("ouvrir foxswarm", "lancement", "toujours", "jamais", "obligatoire"):
+            self.assertNotIn(fr_tok, low, f"Non-English token '{fr_tok}' found in SKILL.md")
+
+        personal_tokens = (
+            bytes((102, 121, 97, 110, 105)).decode("ascii"),
+            bytes((121, 97, 110, 105, 115)).decode("ascii"),
+        )
+        for tok in personal_tokens:
+            self.assertNotIn(tok, low, "Hardcoded personal token found in SKILL.md")
+        concrete_user_path_re = re.compile(
+            r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)"
+        )
+        self.assertIsNone(concrete_user_path_re.search(raw), "Hardcoded personal user path found in SKILL.md")
+
+        expected_uri = self._resolve_expected_sidecar_uri()
+        expected_pill = f"[Open FoxSwarm]({expected_uri})"
+        sidecar_uris = re.findall(r"sidecar://[^\s)\"`'>]+", raw)
+        self.assertGreaterEqual(len(sidecar_uris), 2, "SKILL.md must surface sidecar:// pill at top and in Standard Launch")
+        uri_re = re.compile(r"^sidecar://[a-z0-9._-]+/[a-z0-9._-]+/[^\s)\"`'>]*$")
+        for uri in sidecar_uris:
+            self.assertRegex(uri, uri_re, f"Malformed sidecar:// URI in SKILL.md: {uri}")
+            self.assertEqual(uri, expected_uri, f"Mismatched sidecar:// URI in SKILL.md: got {uri}, expected {expected_uri}")
+
+        same_turn_re = re.compile(r"\bsame\b.{0,40}\bturn\b", re.DOTALL)
+        no_defer_re = re.compile(r"\bnever\b.{0,80}\b(defer|wait)\b", re.DOTALL)
+        top_section = "\n".join(lines[:25])
+        top_low = top_section.lower()
+        self.assertIn(expected_pill, top_section, "Top callout must include [Open FoxSwarm](sidecar://...) pill")
+        self.assertIn("run_workflow", top_low)
+        self.assertIn("t=0s", top_low)
+        self.assertRegex(top_low, same_turn_re)
+        self.assertIn("must", top_low)
+        self.assertRegex(top_low, no_defer_re)
+
+        launch_idx = raw.find("## Standard Launch")
+        self.assertGreater(launch_idx, 0, "Missing '## Standard Launch' section in SKILL.md")
+        launch_section = raw[launch_idx:]
+        launch_low = launch_section.lower()
+        self.assertIn(expected_pill, launch_section, "Standard Launch must include [Open FoxSwarm](sidecar://...) pill")
+        self.assertIn("t=0s", launch_low)
+        self.assertRegex(launch_low, same_turn_re)
+        self.assertRegex(launch_low, no_defer_re)
+        self.assertIn("run_workflow(", launch_section)
+
+    def test_27_mcp_app_bundle_budget_and_media_compliance(self):
+        bundle_path = os.path.join(PLUGIN_ROOT, "ui", "foxswarm.html")
+        self.assertTrue(os.path.isfile(bundle_path), f"Missing compiled MCP App bundle at {bundle_path}")
+
+        with open(bundle_path, "rb") as f:
+            raw_bytes = f.read()
+        self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), "ui/foxswarm.html must be UTF-8 without BOM")
+
+        mib = 1024 * 1024
+        byte_size = len(raw_bytes)
+        self.assertGreater(byte_size, 10_000, "ui/foxswarm.html appears empty or truncated")
+        self.assertLess(
+            byte_size,
+            10 * mib,
+            f"ui/foxswarm.html exceeds Antigravity 10 MiB SEP-1865 limit: {byte_size:,} B ({byte_size / mib:.2f} MiB)",
+        )
+        self.assertLess(
+            byte_size,
+            4 * mib,
+            f"ui/foxswarm.html exceeds strict 4 MiB build budget: {byte_size:,} B ({byte_size / mib:.2f} MiB)",
+        )
+
+        html_text = raw_bytes.decode("utf-8")
+        webm_uris = re.findall(r"data:video/webm[^\s\"'<>]*", html_text, flags=re.IGNORECASE)
+        self.assertEqual(len(webm_uris), 0, f"Expected 0 inlined data:video/webm URIs, found {len(webm_uris)}")
+        self.assertRegex(
+            html_text,
+            r"window\.ARENA_MASCOT_VIDEOS\s*=\s*\{\s*\}\s*;",
+            "ui/foxswarm.html must emit empty window.ARENA_MASCOT_VIDEOS={};",
+        )
+
+        m_start = re.search(r"window\.ARENA_MASCOTS\s*=\s*", html_text)
+        self.assertIsNotNone(m_start, "Missing window.ARENA_MASCOTS map in ui/foxswarm.html")
+        mascot_map, _ = json.JSONDecoder().raw_decode(html_text, m_start.end())
+        awake_keys = (
+            "directeur", "studios", "ancrage", "codeur", "designer", "visuel_ab",
+            "fusionneur", "juge_tech", "juge_mondial", "juge_design", "avocat_diable", "repos",
+        )
+        expected_keys = set(awake_keys) | {f"{k}_sleep" for k in awake_keys if k != "repos"}
+        self.assertEqual(set(mascot_map.keys()), expected_keys, f"Expected 23 WebP mascot keys, got {len(mascot_map)}")
+        for key, uri in mascot_map.items():
+            self.assertTrue(
+                isinstance(uri, str) and uri.startswith("data:image/webp;base64,") and len(uri) > 64,
+                f"Invalid embedded WebP sprite for key '{key}'",
+            )
+
+        mascots_dir = os.path.join(PLUGIN_ROOT, "assets", "mascots")
+        for key in (k for k in awake_keys if k != "repos"):
+            self.assertTrue(
+                os.path.isfile(os.path.join(mascots_dir, f"px_{key}.webm")),
+                f"Missing Sidecar HTTP video asset px_{key}.webm",
+            )
+
+        self.assertFalse(arena_core.detect_long_dashes(html_text)["found"], "Forbidden long dash in ui/foxswarm.html")
+        concrete_user_path_re = re.compile(
+            r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)"
+        )
+        self.assertIsNone(concrete_user_path_re.search(html_text), "Hardcoded personal user path in ui/foxswarm.html")
+
+    def test_28_clean_plain_text_contractor_memos_and_brief_dossier(self):
+        # 1. Zero raw ## headings or ** bold markers in foxswarm_workflow.py prompt templates
+        with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as f:
+            wf_src = f.read()
+        self.assertNotIn("## ", wf_src, "Raw Markdown ## headings must not appear in foxswarm_workflow.py prompts")
+        self.assertNotIn("### ", wf_src, "Raw Markdown ### headings must not appear in foxswarm_workflow.py prompts")
+        self.assertIsNone(
+            re.search(r"\*\*[A-Za-z0-9][^*\n]+\*\*", wf_src),
+            "Raw Markdown **bold** wrappers must not appear in foxswarm_workflow.py prompts",
+        )
+
+        # 2. format_markdown_bullets preserves full 420+ char contracts without mid-word '...' chopping
+        long_contract = (
+            "In ui/graph.js wire #gHideInactive and #gShowAll cleanly so Live mode filters Steps and Network "
+            "strictly to running agents while historical playback via Play, Start, Prev, Next, or the timeline "
+            "scrubber automatically suspends hideInactive and seamlessly restores it when returning to Live "
+            "without ever dropping step indices or leaving an orphan detail card below the stage."
+        )
+        self.assertGreater(len(long_contract), 340)
+        bullets = arena_core.format_markdown_bullets([f"## {long_contract} **guaranteed**"])
+        self.assertNotIn("##", bullets)
+        self.assertNotIn("**", bullets)
+        self.assertNotIn("...", bullets)
+        self.assertIn("orphan detail card below the stage.", bullets)
+
+        # Optional explicit max_item_chars cuts cleanly on word boundary
+        bounded = arena_core.format_markdown_bullets([long_contract], max_item_chars=120)
+        self.assertTrue(bounded.endswith("..."))
+        self.assertLessEqual(len(bounded), 124)
+
+        # 3. filter_contracts_for_scope preserves <= 6 and scopes cleanly when > 6
+        many_contracts = [f"Contract {i}: touches ui/graph.js" if i in (1, 5) else f"Contract {i}: touches backend_core.mjs" for i in range(9)]
+        scoped = arena_core.filter_contracts_for_scope(many_contracts, owned_scope="ui/graph.js, ui/styles.css", angle_name="Graph")
+        self.assertEqual(len(scoped), 2)
+        self.assertTrue(all("ui/graph.js" in c for c in scoped))
+        self.assertEqual(len(arena_core.filter_contracts_for_scope(many_contracts[:5], owned_scope="ui/graph.js")), 5)
+
+        # 4. write_run_brief_file & build_run_brief_document produce a spotless plain-text brief.md
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_brief_")
+        try:
+            doc = arena_core.build_run_brief_document(
+                raw_task="Build clean UI",
+                director_pack={
+                    "sharpened_task": "## Ship crisp **Swarm** UI",
+                    "must_haves": ["**Zero** overflow at 370px"],
+                    "verification_checks": ["Run tests"],
+                    "look_dev_and_anti_slop": "Monochrome **Apple** craft \u2014 zero slop",
+                    "skills_playbook": "1. Verify everything.",
+                },
+                studio_rules_text="- Silent QA: headless only",
+                shared_contracts=["DOM Contract: #gHideInactive"],
+            )
+            brief_path = arena_core.write_run_brief_file("run_brief_01", doc, runs_dir=tmp_runs)
+            self.assertTrue(os.path.isfile(brief_path))
+            with open(brief_path, encoding="utf-8") as f:
+                saved = f.read()
+            self.assertNotIn("## ", saved)
+            self.assertNotIn("**", saved)
+            self.assertFalse(arena_core.detect_long_dashes(saved)["found"])
+            self.assertIn("FoxSwarm Project Dossier", saved)
+            self.assertIn("DOM Contract: #gHideInactive", saved)
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_29_fast_start_helpers_and_goal_sanitization(self):
+        self.assertEqual(arena_core.sanitize_goal_field("  ## **Upgrade** UI \u2014 Fast\nStart "), "Upgrade UI - Fast Start")
+        self.assertEqual(arena_core.sanitize_goal_field(None), "")
+
+        raw_tracks = [
+            {"name": " **Core** \u2014 Py ", "strategy": "Fast-start \u2013 pure", "owned_scope": ["a.py", "b.py"], "do_not_touch": "ui/", "deliverable_contract": "Exit 0"},
+            {"name": "No Strategy", "strategy": "  "},
+            {"name": "", "strategy": "No Name"},
+            "bad",
+            {"name": "UI Track", "strategy": "SVG spinner"},
+        ]
+        norm = arena_core.normalize_preplanned_tracks(raw_tracks)
+        self.assertEqual(len(norm), 2)
+        self.assertEqual(set(norm[0].keys()), {"name", "strategy", "owned_scope", "do_not_touch", "deliverable_contract"})
+        self.assertEqual(norm[0]["name"], "Core - Py")
+        self.assertEqual(norm[0]["owned_scope"], "a.py, b.py")
+        self.assertFalse(arena_core.detect_long_dashes(json.dumps(norm))["found"])
+
+        twelve = [{"name": f"M{i}", "strategy": f"Build {i}"} for i in range(12)]
+        self.assertEqual(len(arena_core.normalize_preplanned_tracks(json.dumps(twelve))), 12)
+        self.assertEqual(arena_core.normalize_preplanned_tracks(None), [])
+
+        blend = arena_core.detect_and_blend_studios("Python orchestration", ARENA_ROOT, self.profiles, explicit_studios="code_strategy")
+        pack = arena_core.build_fast_start_director_pack(
+            "Ship upgrades \u2014 now", "Fast-Start \u2014 Engine", "Zero wait \u2013 parallel", twelve,
+            "## Ship **Fast-Start**", ["Zero long dashes \u2014 ok"], ["Run unittest"], "Monochrome \u2014 craft",
+            ["Contract: goal_updated"], blend, "auto",
+        )
+        for k in ("goal_title", "goal_subtitle", "sharpened_task", "expert_terms_and_analogies", "look_dev_and_anti_slop", "skills_playbook", "selected_skills", "selected_mcp_servers", "must_haves", "verification_checks", "execution_mode", "shared_contracts", "angles"):
+            self.assertIn(k, pack)
+        self.assertEqual((pack["goal_title"], pack["goal_subtitle"], len(pack["angles"]), pack["execution_mode"]), ("Fast-Start - Engine", "Zero wait - parallel", 12, "parallel_builders"))
+        self.assertFalse(arena_core.detect_long_dashes(json.dumps(pack))["found"])
+
+        concept = arena_core.build_fast_start_director_pack("2 concepts", tracks=[{"name": "A", "strategy": "S1"}, {"name": "B", "strategy": "S2"}], studio_blend=blend)
+        self.assertEqual((concept["execution_mode"], concept["goal_title"]), ("compete", ""))
+
+        self.assertFalse(arena_core.resolve_grounding_enabled(True, None, "auto", fast_start_enabled=True))
+        self.assertTrue(arena_core.resolve_grounding_enabled(False, True, "auto", fast_start_enabled=True))
+        self.assertTrue(arena_core.resolve_grounding_enabled(False, None, False, fast_start_enabled=True))
+        self.assertFalse(arena_core.resolve_grounding_enabled(True, True, True, fast_start_enabled=True))
+        self.assertTrue(arena_core.resolve_grounding_enabled(True, None, "auto", fast_start_enabled=False))
+
+        self.assertEqual(arena_core.resolve_goal_update_payload("", "", {"goal_title": "A \u2014 B", "goal_subtitle": "Sub"})[2], {"goal_title": "A - B", "goal_subtitle": "Sub"})
+        self.assertIsNone(arena_core.resolve_goal_update_payload("Caller", "Sub", {"goal_title": "Dir", "goal_subtitle": "DirSub"})[2])
+        self.assertEqual(arena_core.resolve_goal_update_payload("Caller", "", {"goal_title": "Dir", "goal_subtitle": "DirSub"})[2], {"goal_title": "Caller", "goal_subtitle": "DirSub"})
+
+    def _run_workflow_harness(self, wf_args, stub_overrides=None):
+        wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        with open(wf_path, encoding="utf-8") as f:
+            code = compile(f.read(), wf_path, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        ov = stub_overrides if isinstance(stub_overrides, dict) else {}
+        calls, buf = [], io.StringIO()
+        state_ctr = {"judge_round": 0}
+
+        class _StubAgent:
+            def __init__(self, prompt, schema, role):
+                self.prompt, self.schema, self.role = prompt, schema, role
+                self.conversation_id = f"conv-{len(calls) + 1:04d}"
+                if role == "Engineering & Proof Judge":
+                    m = re.search(r"\[ARENA_TAG\s+run=([^\s\]]+)\s+agent=([^\]]+)\]", self.prompt or "")
+                    rid, key = (m.group(1), m.group(2)) if m else ("", "stage_3_tech_judge")
+                    calls.append({
+                        "key": key,
+                        "role": role,
+                        "prompt": self.prompt,
+                        "prompt_bytes": len((self.prompt or "").encode("utf-8")),
+                        "brief_ready": os.path.isfile(os.path.join(wf_args["runs_dir"], rid, "brief.md")) if rid else False,
+                        "props": sorted((self.schema or {}).get("properties", {}).keys()),
+                    })
+
+            def _reply(self):
+                m = re.search(r"\[ARENA_TAG\s+run=([^\s\]]+)\s+agent=([^\]]+)\]", self.prompt or "")
+                rid, key = (m.group(1), m.group(2)) if m else ("", "")
+                brief_ready = os.path.isfile(os.path.join(wf_args["runs_dir"], rid, "brief.md")) if rid else False
+                calls.append({
+                    "key": key,
+                    "role": self.role,
+                    "prompt": self.prompt,
+                    "prompt_bytes": len((self.prompt or "").encode("utf-8")),
+                    "brief_ready": brief_ready,
+                    "props": sorted((self.schema or {}).get("properties", {}).keys()),
+                })
+                if key.startswith("stage_1_director"):
+                    return {"goal_title": "Director Goal \u2014 Clean", "goal_subtitle": "Scoped in Stage 1", "sharpened_task": "Ship clean", "expert_terms_and_analogies": ["T1"], "look_dev_and_anti_slop": "Crisp", "skills_playbook": "1. Verify.", "selected_skills": [], "selected_mcp_servers": [], "must_haves": ["Pass"], "verification_checks": ["Test"], "execution_mode": "compete", "shared_contracts": [], "angles": [{"name": "A", "strategy": "S1"}, {"name": "B", "strategy": "S2"}]}
+                if key.startswith("stage_1_grounding"):
+                    return {"studio_id": "code_strategy", "grounding_verified": True, "verified_references": ["Ref 1"], "extracted_specs": ["Spec 1"], "banned_cliches": []}
+                if key.startswith(("stage_2_compete", "stage_2_semi")):
+                    sol = ov.get("solution", "Patch")
+                    return {"angle_name": self.role, "summary": f"Completed {self.role} cleanly.", "key_decisions": ["D1 clean interface", "D2 zero truncation"], "solution": sol, "strengths": ["Clean"]}
+                if key.startswith(("stage_2_synth", "stage_3_r")) and ("improve" in key or key.startswith("stage_2_synth")):
+                    deliv = ov.get("deliverable", "Final")
+                    return {"summary": "Champion v1", "merged_from": ["A"], "deliverable": deliv, "files_touched": [], "rendered_artifacts": [], "ab_variants": [], "self_checks_run": ["ok"]}
+                scores_seq = ov.get("judge_scores")
+                if scores_seq:
+                    rm = re.search(r"stage_3_r(\d+)_judge", key)
+                    r_idx = (int(rm.group(1)) - 1) if rm else state_ctr["judge_round"]
+                    sc = scores_seq[min(r_idx, len(scores_seq) - 1)]
+                else:
+                    sc = 96
+                is_pass = sc >= 90
+                return {
+                    "judge": self.role,
+                    "score": sc,
+                    "score_engineering": sc,
+                    "score_design": sc,
+                    "score_polish": sc,
+                    "concrete_proof_verified": True,
+                    "world_benchmark_passed": is_pass,
+                    "anti_patterns_triggered": [],
+                    "minor_polish_issues": [] if is_pass else ["Refine spacing"],
+                    "blocking_issues": [] if is_pass else ["Resolve round 1 gap"],
+                    "strengths": ["Solid"],
+                    "surgical_fix_instructions": "" if is_pass else "Apply targeted fix on line 10.",
+                    "durable_lessons": [],
+                    "verdict_summary": "Approved." if is_pass else "Needs one round of polish.",
+                    "verdict": "APPROVE" if is_pass else "REVISE",
+                }
+
+            def __await__(self):
+                async def _go():
+                    hang_always = set(ov.get("hang_always_roles") or ())
+                    hang_once = set(ov.get("hang_once_roles") or ())
+                    if self.role in hang_always:
+                        await asyncio.sleep(30)
+                    elif self.role in hang_once and "Recovery Mode:" not in (self.prompt or ""):
+                        await asyncio.sleep(30)
+                    return self._reply()
+                return _go().__await__()
+
+            async def __call__(self, prompt, schema):
+                self.prompt, self.schema = prompt, schema
+                return self._reply()
+
+        merged = {"foxswarm_core_path": os.path.join(SCRIPTS_DIR, "foxswarm_core.py"), **wf_args}
+        ns = {
+            "__file__": wf_path,
+            "args": merged,
+            "agent": lambda prompt, schema=None, role="Agent", **_kw: _StubAgent(prompt, schema, role),
+            "parallel": lambda items, fn: asyncio.gather(*(fn(x) for x in items)),
+            "phase": lambda _l: None,
+            "log": lambda _m: None,
+            "trajectory": lambda **_kw: asyncio.sleep(0, result=[]),
+            "print": lambda *a, **_kw: buf.write(" ".join(str(x) for x in a) + "\n"),
+        }
+        asyncio.run(eval(code, ns, ns))
+        res = json.loads(buf.getvalue().strip())
+        rdir = os.path.join(wf_args["runs_dir"], res["run_id"])
+        with open(os.path.join(rdir, "live_events.jsonl"), encoding="utf-8") as f:
+            events = [json.loads(ln) for ln in f if ln.strip()]
+        with open(os.path.join(rdir, "arena_state.json"), encoding="utf-8") as f:
+            state = json.load(f)
+        with open(os.path.join(wf_args["runs_dir"], "latest_run.json"), encoding="utf-8") as f:
+            latest = json.load(f)
+        with open(os.path.join(rdir, "brief.md"), encoding="utf-8") as f:
+            brief_txt = f.read()
+        return {"result": res, "calls": calls, "events": events, "state": state, "latest": latest, "brief_txt": brief_txt, "run_dir": rdir}
+
+    def test_30_fast_start_and_legacy_stage1_workflow_execution(self):
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_wf_e2e_")
+        try:
+            base = {"task": "Upgrade FoxSwarm", "studios": "code_strategy", "apply_to_workspace": False, "git_safety": False, "save_memory": False, "use_trajectory": False, "judges_count": 1, "runs_dir": tmp_runs}
+            sf = self._sharpened_fast_fields()
+            tracks_3 = [{"name": n, "strategy": s, "owned_scope": o, "deliverable_contract": c} for n, s, o, c in (("Core", "Helpers", "foxswarm_core.py", "Export helpers."), ("Workflow", "Bypass Stage 1", "foxswarm_workflow.py", "Bypass when sharpened."), ("Tests", "Verify paths", "test_foxswarm.py", "Cover paths."))]
+
+            # A. Fast-Start 3 tracks + goal_title/subtitle + skip_grounding='auto'
+            ra = self._run_workflow_harness({**base, **sf, "goal_title": "Ship Fast-Start \u2014 Engine", "goal_subtitle": "Instant goal \u2013 zero wait", "tracks": tracks_3, "shared_contracts": ["Contract: goal_updated"], "skip_grounding": "auto"})
+            keys_a = [c["key"] for c in ra["calls"]]
+            self.assertFalse(any(k.startswith("stage_1_") for k in keys_a))
+            s2_calls_a = [c for c in ra["calls"] if c["key"].startswith("stage_2_compete")]
+            self.assertEqual(len(s2_calls_a), 3)
+            self.assertTrue(all(c["brief_ready"] for c in s2_calls_a), "brief.md must exist before Stage 2 workers launch")
+            start_a = next(e["data"] for e in ra["events"] if e["type"] == "run_started")
+            plan_a = next(e["data"] for e in ra["events"] if e["type"] == "plan_ready")
+            self.assertEqual((start_a["goal_title"], start_a["goal_subtitle"], start_a["fast_start"], start_a["competitors_requested"]), ("Ship Fast-Start - Engine", "Instant goal - zero wait", True, 3))
+            self.assertEqual((ra["latest"]["goal_title"], ra["latest"]["goal_subtitle"]), ("Ship Fast-Start - Engine", "Instant goal - zero wait"))
+            self.assertNotIn("goal_updated", [e["type"] for e in ra["events"]])
+            self.assertEqual(len(plan_a["angles"]), 3)
+            self.assertEqual([e["data"]["stage_id"] for e in ra["events"] if e["type"] == "phase_started"][0], "stage_2_compete")
+            self.assertIn("Contract: goal_updated", ra["brief_txt"])
+
+            # B. Fast-Start 12 tracks + agents=2 never truncates & preserves Group Synthesis (>10 agents)
+            rb = self._run_workflow_harness({**base, **sf, "agents": 2, "tracks": [{"name": f"T{i}", "strategy": f"Build {i}", "owned_scope": f"m{i}.py", "deliverable_contract": f"Ship m{i}."} for i in range(12)]})
+            keys_b = [c["key"] for c in rb["calls"]]
+            self.assertFalse(any(k.startswith("stage_1_") for k in keys_b))
+            self.assertEqual(sum(1 for k in keys_b if k.startswith("stage_2_compete")), 12)
+            self.assertTrue(any(k.startswith("stage_2_semi") for k in keys_b))
+            self.assertEqual(rb["result"]["competitors_requested"], 12)
+
+            # C. Fast-Start skip_grounding=False bypasses Director but runs Grounding
+            rc = self._run_workflow_harness({**base, **sf, "tracks": tracks_3[:2], "skip_grounding": False})
+            keys_c = [c["key"] for c in rc["calls"]]
+            self.assertFalse(any(k.startswith("stage_1_director") for k in keys_c))
+            self.assertTrue(any(k.startswith("stage_1_grounding") for k in keys_c))
+            self.assertIn("Ref 1", rc["state"]["grounding_dossier"]["verified_references"])
+
+            # D. Legacy Stage 1 (omitted tracks & goal args) invokes Director and emits goal_updated
+            rd = self._run_workflow_harness({**base, "enable_grounding": False})
+            dir_d = [c for c in rd["calls"] if c["key"].startswith("stage_1_director")]
+            self.assertEqual(len(dir_d), 1)
+            self.assertTrue({"goal_title", "goal_subtitle"}.issubset(set(dir_d[0]["props"])))
+            start_d = next(e["data"] for e in rd["events"] if e["type"] == "run_started")
+            self.assertNotIn("goal_title", start_d)
+            goal_evs = [e["data"] for e in rd["events"] if e["type"] == "goal_updated"]
+            self.assertEqual(goal_evs, [{"goal_title": "Director Goal - Clean", "goal_subtitle": "Scoped in Stage 1"}])
+            self.assertEqual(rd["state"]["director_pack"]["goal_title"], "Director Goal - Clean")
+
+            # E. < 2 valid tracks falls back to Legacy Stage 1
+            re_run = self._run_workflow_harness({**base, "enable_grounding": False, "tracks": [{"name": "Solo", "strategy": "Valid"}, {"name": "Bad", "strategy": ""}]})
+            self.assertTrue(any(c["key"].startswith("stage_1_director") for c in re_run["calls"]))
+            self.assertFalse(re_run["result"]["fast_start"])
+
+            with open(os.path.join(ARENA_ROOT, "SKILL.md"), encoding="utf-8") as f:
+                skill_txt = f.read()
+            for tok in ("goal_title", "goal_subtitle", "tracks", "skip_grounding", "Contractor Memo", "brief.md"):
+                self.assertIn(tok, skill_txt)
+            self.assertNotIn("Swarm-Grade Markdown Briefs", skill_txt)
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_31_track_files_clean_truncation_and_keyframes_filter(self):
+        # 1. truncate_clean_boundary: sentence >= 60%, word fallback < 60%, newline, decimals/filenames
+        sent_text = "First complete sentence here. Second sentence adds extra details that exceed limit."
+        self.assertEqual(arena_core.truncate_clean_boundary(sent_text, 42), "First complete sentence here.")
+        word_text = "Short. This second clause keeps growing steadily with multiple ordinary words inside it."
+        w_cut = arena_core.truncate_clean_boundary(word_text, 45)
+        self.assertLessEqual(len(w_cut), 45)
+        self.assertTrue(w_cut.endswith("..."))
+        self.assertFalse(w_cut.endswith("wor..."))
+        self.assertIn("multiple", word_text)
+        nl_text = "Line one has enough characters here\nLine two pushes past the requested bound."
+        self.assertEqual(arena_core.truncate_clean_boundary(nl_text, 48), "Line one has enough characters here...")
+        tech_text = "Inspect file foxswarm_core.py version 2.4.1 e.g. helper modules before release tomorrow."
+        t_cut = arena_core.truncate_clean_boundary(tech_text, 62)
+        self.assertIn("foxswarm_core.py", t_cut)
+        self.assertIn("2.4.1", t_cut)
+        self.assertLessEqual(len(t_cut), 62)
+        self.assertEqual(arena_core.truncate_clean_boundary(None, 20), "")
+        self.assertEqual(arena_core.truncate_clean_boundary("abc", 0), "")
+
+        # summarize_trajectory_steps keeps clean whole recent lines without slicing mid-word
+        traj_steps = [
+            {"type": "USER_INPUT", "text": "Alpha " + ("word " * 90)},
+            {"type": "PLANNER_RESPONSE", "text": "Beta " + ("token " * 55)},
+            {"type": "GENERIC", "status": "ERROR", "tool": "run_command", "output": "Gamma " + ("detail " * 50)},
+        ]
+        traj_sum = arena_core.summarize_trajectory_steps(traj_steps, max_chars=460)
+        self.assertLessEqual(len(traj_sum), 460)
+        self.assertTrue(traj_sum.startswith("["))
+
+        # 2. Lossless UTF-8 no-BOM track persistence, single-# code comment preservation, traversal guard
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_tracks_")
+        try:
+            huge_body = (
+                "## Module Overview \u2014 **Bold**\n---\n"
+                "```python\n# keep single-hash comment\nx = 2 ** 8\n```\n"
+                "--- a/app.py\n+++ b/app.py\n"
+                + ("Line payload sentence for verification.\n" * 600)
+                + "TAIL_MARKER_UNTRUNCATED_999"
+            )
+            cands = [
+                {
+                    "angle_name": "## Track **Alpha** \u2014 Core",
+                    "summary": "## Built **clean** writer \u2014 zero loss.",
+                    "key_decisions": ["**Atomic** UTF-8 no-BOM writes", "Preserves # comments"],
+                    "strengths": ["Fast \u2014 portable"],
+                    "solution": huge_body,
+                }
+            ]
+            entries = arena_core.write_all_track_files("run_t31", cands, prefix="track", runs_dir=tmp_runs)
+            self.assertEqual(len(entries), 1)
+            t_path = entries[0]["file_path"]
+            self.assertTrue(t_path.endswith(os.path.join("tracks", "track_1.md")))
+            with open(t_path, "rb") as f:
+                raw_b = f.read()
+            self.assertFalse(raw_b.startswith(b"\xef\xbb\xbf"), "track_1.md must have no BOM")
+            txt = raw_b.decode("utf-8")
+            self.assertIn("TAIL_MARKER_UNTRUNCATED_999", txt)
+            self.assertIn("# keep single-hash comment", txt)
+            self.assertIn("--- a/app.py", txt)
+            self.assertNotIn("## Module Overview", txt)
+            self.assertFalse(arena_core.detect_long_dashes(txt)["found"])
+
+            # Group pass naming: group_p1_g1.md
+            g_entries = arena_core.write_all_track_files("run_t31", cands, prefix="group_p1_g", runs_dir=tmp_runs)
+            self.assertTrue(g_entries[0]["file_path"].endswith(os.path.join("tracks", "group_p1_g1.md")))
+
+            # Traversal slug stays safely inside tracks/
+            safe_path = arena_core.write_track_output_file("run_t31", "../../escape_attempt", cands[0], runs_dir=tmp_runs)
+            tracks_root = os.path.realpath(os.path.join(tmp_runs, "run_t31", "tracks"))
+            self.assertEqual(os.path.commonpath([tracks_root, os.path.realpath(safe_path)]), tracks_root)
+
+            # Prompt index: 3 to 5 lines, zero raw #/** /--- / compacted markers
+            idx_txt = arena_core.format_track_index_for_prompt(entries, heading_prefix="Module Patch")
+            idx_lines = [ln for ln in idx_txt.strip().splitlines() if ln.strip()]
+            self.assertGreaterEqual(len(idx_lines), 3)
+            self.assertLessEqual(len(idx_lines), 5)
+            self.assertIn(f"Full output (read via read_file): {t_path}", idx_txt)
+            self.assertNotIn("chars compacted", idx_txt)
+            self.assertNotIn("##", idx_txt)
+            self.assertNotIn("**", idx_txt)
+            self.assertNotIn("---", idx_txt)
+            self.assertFalse(arena_core.detect_long_dashes(idx_txt)["found"])
+
+            # 3. Champion file overflow (> 1600 chars) + format_champion_markdown
+            short_champ = {"summary": "Short", "deliverable": "Fits inline cleanly."}
+            self.assertIsNone(arena_core.write_champion_deliverable_file("run_t31", short_champ, label="champion_r1", runs_dir=tmp_runs))
+            long_deliv = ("Verified deliverable sentence for auditing.\n" * 60) + "CHAMP_TAIL_SENTINEL_777"
+            long_champ = {"summary": "Full champion", "merged_from": ["T1"], "files_touched": ["a.py"], "deliverable": long_deliv}
+            c_path = arena_core.write_champion_deliverable_file("run_t31", long_champ, label="champion_r1", runs_dir=tmp_runs)
+            self.assertIsNotNone(c_path)
+            self.assertTrue(c_path.endswith(os.path.join("tracks", "champion_r1.md")))
+            with open(c_path, "rb") as f:
+                c_raw = f.read()
+            self.assertFalse(c_raw.startswith(b"\xef\xbb\xbf"))
+            self.assertIn("CHAMP_TAIL_SENTINEL_777", c_raw.decode("utf-8"))
+            c_md = arena_core.format_champion_markdown(long_champ, max_deliverable_chars=1600, deliverable_file_path=c_path)
+            self.assertIn(f"Full deliverable (read via read_file): {c_path}", c_md)
+            self.assertNotIn("chars compacted", c_md)
+            self.assertLess(len(c_md.encode("utf-8")), 2400)
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+        # 4. Keyframes-first contradiction filter on video_motion studio rules
+        vid_blend = arena_core.detect_and_blend_studios(
+            "Create a 60fps product launch video", ARENA_ROOT, self.profiles, explicit_studios="video_motion"
+        )
+        full_rules = arena_core.format_studio_rules_brief(vid_blend, keyframes_first=False)
+        kf_rules = arena_core.format_studio_rules_brief(vid_blend, keyframes_first=True)
+        full_gates = "\n".join(full_rules["hard_quality_gates"])
+        kf_gates = "\n".join(kf_rules["hard_quality_gates"])
+        self.assertIn("vm_probe_spec", full_gates)
+        self.assertIn("vm_audio_loudness_and_sync", full_gates)
+        self.assertNotIn("vm_probe_spec", kf_gates)
+        self.assertNotIn("vm_audio_loudness_and_sync", kf_gates)
+        self.assertNotIn("ffmpeg/ffprobe on final mp4", kf_gates.lower())
+        self.assertIn("vm_visual_contact_sheet_and_anti_freeze", kf_gates)
+        kf_anti = "\n".join(kf_rules["anti_patterns_instant_reject"])
+        self.assertNotIn("probe/loudness JSON metrics", kf_anti)
+        self.assertIn("ffmpeg look + read_file", kf_anti)
+
+    def test_32_lean_downstream_prompts_e2e_and_skill_auto_mode(self):
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_lean_e2e_")
+        try:
+            long_sol = ("Specialist technical detail with exact file path and tests.\n" * 160) + "UNIQUE_TRACK_TAIL_888"
+            long_deliv = ("Complete verified implementation notes and diff summary.\n" * 60) + "UNIQUE_CHAMP_TAIL_999"
+            sf = self._sharpened_fast_fields()
+            tracks_12 = [{"name": f"Module {i}", "strategy": f"Implement module {i}", "owned_scope": f"mod_{i}.py", "deliverable_contract": f"Ship mod_{i}."} for i in range(1, 13)]
+
+            # A. 12 tracks -> Group Synthesis + Lead Synth + Dual Judges + Surgical Improver (Round 1 -> Round 2)
+            r_multi = self._run_workflow_harness(
+                {
+                    **sf,
+                    "task": "Refactor FoxSwarm downstream orchestration across 12 modules",
+                    "goal_title": "Slim Downstream Prompts",
+                    "goal_subtitle": "Lossless disk tracks and 3-5 KB prompts",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 2,
+                    "max_rounds": 2,
+                    "runs_dir": tmp_runs,
+                    "tracks": tracks_12,
+                    "shared_contracts": [f"Contract {i}: enforce clean interface boundary #{i}." for i in range(1, 5)],
+                },
+                stub_overrides={"solution": long_sol, "deliverable": long_deliv, "judge_scores": [82, 96]},
+            )
+            tracks_dir = os.path.join(r_multi["run_dir"], "tracks")
+            for idx in range(1, 13):
+                tp = os.path.join(tracks_dir, f"track_{idx}.md")
+                self.assertTrue(os.path.isfile(tp), f"Missing track file {tp}")
+                with open(tp, encoding="utf-8") as f:
+                    self.assertIn("UNIQUE_TRACK_TAIL_888", f.read())
+            gp1 = os.path.join(tracks_dir, "group_p1_g1.md")
+            self.assertTrue(os.path.isfile(gp1), f"Missing group file {gp1}")
+            with open(gp1, encoding="utf-8") as f:
+                self.assertIn("UNIQUE_TRACK_TAIL_888", f.read())
+            cr1 = os.path.join(tracks_dir, "champion_r1.md")
+            cbr1 = os.path.join(tracks_dir, "champion_best_r1.md")
+            self.assertTrue(os.path.isfile(cr1))
+            self.assertTrue(os.path.isfile(cbr1))
+            with open(cr1, encoding="utf-8") as f:
+                self.assertIn("UNIQUE_CHAMP_TAIL_999", f.read())
+
+            downstream_prefixes = ("stage_2_semi", "stage_2_synth", "stage_3_tech_judge", "stage_3_r1_judge", "stage_3_r1_improve")
+            ds_calls = [c for c in r_multi["calls"] if c["key"].startswith(downstream_prefixes)]
+            self.assertTrue(any(c["key"].startswith("stage_2_semi") for c in ds_calls))
+            self.assertTrue(any(c["key"].startswith("stage_2_synth") for c in ds_calls))
+            self.assertTrue(any(c["key"] == "stage_3_tech_judge" for c in ds_calls))
+            self.assertTrue(any(c["key"].startswith("stage_3_r1_judge") for c in ds_calls))
+            self.assertTrue(any(c["key"].startswith("stage_3_r1_improve") for c in ds_calls))
+            for c in ds_calls:
+                self.assertLessEqual(c["prompt_bytes"], 8192, f"{c['key']} ({c['role']}) exceeded 8 KB: {c['prompt_bytes']} B")
+                self.assertIn("brief.md", c["prompt"], f"{c['key']} missing brief.md pointer")
+                self.assertNotIn("chars compacted", c["prompt"], f"{c['key']} had compacted truncation marker")
+                self.assertNotIn("## ", c["prompt"])
+                self.assertNotIn("### ", c["prompt"])
+                self.assertIsNone(re.search(r"\*\*[A-Za-z0-9][^*\n]+\*\*", c["prompt"]))
+                self.assertFalse(arena_core.detect_long_dashes(c["prompt"])["found"])
+
+            semi_c = next(c for c in ds_calls if c["key"].startswith("stage_2_semi"))
+            synth_c = next(c for c in ds_calls if c["key"].startswith("stage_2_synth"))
+            bench_c = next(c for c in ds_calls if c["key"].startswith("stage_3_r1_judge") and "Benchmark" in c["role"])
+            imp_c = next(c for c in ds_calls if c["key"].startswith("stage_3_r1_improve"))
+            self.assertIn("Full output (read via read_file):", semi_c["prompt"])
+            self.assertIn("group_p1_g1.md", synth_c["prompt"])
+            self.assertIn("Full deliverable (read via read_file):", bench_c["prompt"])
+            self.assertIn("champion_r1.md", bench_c["prompt"])
+            self.assertIn("champion_best_r1.md", imp_c["prompt"])
+
+            # B. Video motion studio: keyframes-first suppresses final-MP4 FFmpeg/loudness gates
+            rv = self._run_workflow_harness(
+                {
+                    "task": "Create 60fps product launch video",
+                    "studios": "video_motion",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "runs_dir": tmp_runs,
+                    **sf,
+                    "tracks": [{"name": "Hook", "strategy": "Hero opening", "owned_scope": "scenes/hook.tsx", "deliverable_contract": "Build hero."}, {"name": "Motion", "strategy": "Spring choreography", "owned_scope": "scenes/motion.tsx", "deliverable_contract": "Build motion."}],
+                },
+                stub_overrides={"deliverable": long_deliv},
+            )
+            vsynth = next(c for c in rv["calls"] if c["key"].startswith("stage_2_synth"))
+            vjudge = next(c for c in rv["calls"] if c["key"].startswith("stage_3_r1_judge"))
+            self.assertLessEqual(vsynth["prompt_bytes"], 8192)
+            self.assertLessEqual(vjudge["prompt_bytes"], 8192)
+            self.assertIn("VIDEO KEYFRAMES-FIRST RULE", vsynth["prompt"])
+            for txt in (vsynth["prompt"], rv["brief_txt"]):
+                self.assertNotIn("vm_probe_spec", txt)
+                self.assertNotIn("vm_audio_loudness_and_sync", txt)
+                self.assertNotIn("ffmpeg/ffprobe on final mp4", txt.lower())
+            self.assertIn("vm_visual_contact_sheet_and_anti_freeze", rv["brief_txt"])
+
+            # C. SKILL.md execution_mode='auto' + disk tracks handoff contract
+            with open(os.path.join(ARENA_ROOT, "SKILL.md"), encoding="utf-8") as f:
+                skill_txt = f.read()
+            self.assertLess(len(skill_txt.splitlines()), 95)
+            self.assertRegex(skill_txt, r'execution_mode.*auto')
+            self.assertRegex(skill_txt.lower(), r'never force ["\']?compete["\']?')
+            self.assertIn("tracks/track_X.md", skill_txt)
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_33_skill_md_swarm_session_continuity_and_goal_contract(self):
+        skill_md_path = os.path.join(ARENA_ROOT, "SKILL.md")
+        with open(skill_md_path, "rb") as f:
+            raw_bytes = f.read()
+        self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), "SKILL.md must be UTF-8 without BOM")
+        raw = raw_bytes.decode("utf-8")
+        lines = raw.splitlines()
+        self.assertLess(len(lines), 95, f"SKILL.md must stay strictly under 95 lines (found {len(lines)})")
+        self.assertFalse(arena_core.detect_long_dashes(raw)["found"], "Forbidden em-dash or en-dash in SKILL.md")
+        self.assertIsNone(
+            re.search(r"[\u00e0\u00e2\u00e4\u00e7\u00e8\u00e9\u00ea\u00eb\u00ee\u00ef\u00f4\u00f6\u00f9\u00fb\u00fc\u00c0\u00c7\u00c8\u00c9\u00ca\u00d9]", raw),
+            "SKILL.md must remain 100% English",
+        )
+        concrete_user_path_re = re.compile(
+            r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)"
+        )
+        self.assertIsNone(concrete_user_path_re.search(raw), "Hardcoded personal user path found in SKILL.md")
+
+        parts = raw.split("---", 2)
+        self.assertEqual(len(parts), 3, "SKILL.md must have valid YAML frontmatter")
+        meta = yaml.safe_load(parts[1])
+        self.assertEqual(meta["name"], "foxswarm")
+        desc = str(meta.get("description") or "")
+        self.assertTrue(1 <= len(desc) <= 512, f"Unexpected SKILL.md description length: {len(desc)}")
+        desc_low = desc.lower()
+        self.assertIn("/foxswarm", desc_low)
+        self.assertRegex(desc_low, r"follow[- ]up")
+        self.assertRegex(desc_low, r"never\b.{0,40}\bauto[- ]launch\b.{0,40}\bbrand[- ]new")
+
+        # Per-target sidecar URI must match this target and never leak the sibling target URI
+        expected_uri = self._resolve_expected_sidecar_uri()
+        expected_pill = f"[Open FoxSwarm]({expected_uri})"
+        self.assertGreaterEqual(raw.count(expected_pill), 2)
+        other_uri = (
+            "sidecar://arena-studio-ui/arena_board/"
+            if expected_uri == "sidecar://foxswarm/foxswarm/"
+            else "sidecar://foxswarm/foxswarm/"
+        )
+        self.assertNotIn(other_uri, raw, f"Cross-target sidecar URI leaked into SKILL.md: {other_uri}")
+
+        # Dedicated Session Continuity section placed ahead of Core Architecture & Standard Launch
+        body = parts[2]
+        body_low = body.lower()
+        cont_idx = body.find("## Session Continuity")
+        arch_idx = body.find("## Core Architecture")
+        launch_idx = body.find("## Standard Launch")
+        self.assertGreater(cont_idx, 0, "Missing '## Session Continuity' section in SKILL.md")
+        self.assertLess(cont_idx, arch_idx, "Session Continuity section must precede Core Architecture")
+        self.assertLess(arch_idx, launch_idx, "Core Architecture must precede Standard Launch")
+
+        # 1. Opt-in guard on brand-new conversations (scoped inside Session Continuity section)
+        cont_low = body[cont_idx:arch_idx].lower()
+        self.assertRegex(
+            cont_low,
+            r"never\b.{0,40}\bauto[- ]launch\b.{0,60}\bbrand[- ]new conversation\b.{0,50}/foxswarm",
+        )
+        # 2. Automatic same-conversation follow-up continuity without repeating /foxswarm
+        self.assertRegex(cont_low, r"once\b.{0,30}/foxswarm\b.{0,60}\bconversation\b")
+        self.assertRegex(cont_low, r"follow[- ]up\b.{0,60}\bbuild\b.{0,30}\bui\b.{0,30}\bfeature\b.{0,30}\bbug[- ]fix")
+        self.assertRegex(cont_low, r"same conversation\b.{0,60}\b(?:without repeating|omits?)\b.{0,20}/foxswarm")
+        self.assertRegex(cont_low, r"skip\s+`?run_workflow`?\s+only\s+for\s+pure\s+verbal\s+q&a")
+        # 3. Mandatory t=0s reformulated goal_title (4-8 words) + goal_subtitle (<= 14 words)
+        self.assertRegex(cont_low, r"4[- ]8\s+word\b.{0,40}`?goal_title`?")
+        self.assertRegex(cont_low, r"`?<=\s*14`?\s+word\b.{0,40}`?goal_subtitle`?")
+        self.assertRegex(cont_low, r"at\s+`?t=0s`?")
+        self.assertRegex(cont_low, r"never\b.{0,30}\becho\b.{0,30}\braw\b")
+        # 4. Existing contracts preserved across Core Architecture & Standard Launch
+        launch_low = body[launch_idx:].lower()
+        self.assertIn("goal_title", launch_low)
+        self.assertIn("goal_subtitle", launch_low)
+        self.assertRegex(raw, r'execution_mode.*auto')
+        self.assertRegex(body_low, r'never force ["\']?compete["\']?')
+        self.assertIn("tracks/track_X.md", raw)
+        self.assertIn("skip_grounding", raw)
+        self.assertIn("brief.md", raw)
+
+
+    def _sharpened_fast_fields(self):
+        return {
+            "sharpened_task": "Upgrade foxswarm_core.py and foxswarm_workflow.py: uncap wall time and rounds, inline Turn 1 checklists with optional brief.md, and enable atomic-backed disjoint non-Git disk writes.",
+            "must_haves": ["MUST_HAVE_ALPHA_SENTINEL: inline Turn 1 checklist", "MUST_HAVE_BETA_SENTINEL: zero regressions"],
+            "verification_checks": ["VERIFY_CMD_SENTINEL: python -B -m unittest exits 0", "VERIFY_DASH_SENTINEL: 0 long dashes"],
+            "look_dev": "LOOK_DEV_MONOCHROME_SENTINEL: crisp Apple HIG craft",
+            "shared_contracts": ["CONTRACT_API_SENTINEL: exact JSON schemas"],
+        }
+
+    def test_34_disjoint_scopes_backup_restore_and_sharpen_gate(self):
+        tmp = tempfile.mkdtemp(prefix="foxswarm_disjoint_")
+        try:
+            os.makedirs(os.path.join(tmp, "ui"), exist_ok=True)
+            files = ((os.path.join(tmp, "a.py"), "A = 1\n"), (os.path.join(tmp, "ui", "app.js"), "export const x = 1;\n"), (os.path.join(tmp, "ui", "styles.css"), "body{margin:0}\n"))
+            for p, txt in files:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(txt)
+            ok = arena_core.are_track_scopes_disjoint([{"name": "Core", "owned_scope": "a.py"}, {"name": "UI", "owned_scope": "ui/app.js, ui/styles.css"}], cwd=tmp)
+            self.assertTrue(ok["disjoint"] and isinstance(ok["reason"], str) and len(ok["resolved_paths"]) >= 3)
+            for bad in (
+                [{"name": "T1", "owned_scope": "a.py, ui/app.js"}, {"name": "T2", "owned_scope": "ui/app.js"}],
+                [{"name": "P", "owned_scope": "ui/"}, {"name": "C", "owned_scope": "ui/app.js"}],
+                [{"name": "C", "owned_scope": "ui/app.js"}, {"name": "P", "owned_scope": "ui"}],
+                [], [{"name": "A", "owned_scope": "a.py"}, {"name": "B", "owned_scope": ""}],
+            ):
+                r = arena_core.are_track_scopes_disjoint(bad, cwd=tmp)
+                self.assertFalse(r["disjoint"])
+                self.assertTrue(r["reason"])
+            recs = arena_core.snapshot_owned_scopes_backup(tmp, ["a.py", "ui", "missing_new.py"], os.path.join(tmp, "_bak"))
+            self.assertGreaterEqual(len(recs), 3)
+            for p, _ in files:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("CORRUPTED")
+            self.assertTrue(arena_core.restore_workspace_files(recs))
+            for p, exp in files:
+                with open(p, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), exp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        vague = arena_core.is_request_already_sharpened("Fix the UI and make it nicer")
+        self.assertFalse(vague["sharpened"])
+        self.assertTrue(vague["reason"])
+        self.assertFalse(arena_core.is_request_already_sharpened("Speed up", sharpened_task="Speed up", tracks=[{"name": "UI", "strategy": "Fix UI"}, {"name": "API", "strategy": "Fix API"}])["sharpened"])
+        sf = self._sharpened_fast_fields()
+        good = arena_core.is_request_already_sharpened(
+            "Audit FoxSwarm", sf["sharpened_task"], sf["must_haves"], sf["verification_checks"],
+            tracks=[
+                {"name": "Core", "strategy": "Core helpers", "owned_scope": "foxswarm_core.py", "do_not_touch": "foxswarm_workflow.py", "deliverable_contract": "Export helpers."},
+                {"name": "Workflow", "strategy": "Hybrid prompts", "owned_scope": "foxswarm_workflow.py", "do_not_touch": "foxswarm_core.py", "deliverable_contract": "Snapshot backups."},
+            ],
+        )
+        self.assertTrue(good["sharpened"] and isinstance(good["reason"], str))
+
+    def test_35_uncapped_wall_ram_only_wave_and_small_stagger(self):
+        blend = {"is_hybrid": False, "active_studios": ["code_strategy"]}
+        for task, exp in (("fix button", None), ("Refactor engine", None), ("Build 25 agents", 25)):
+            self.assertIsNone(arena_core.plan_adaptive_swarm(task, blend, explicit_agents=exp)["max_wall_minutes"])
+        near = {"min_score": 91, "blocking_total": 1}
+        self.assertTrue(arena_core.should_run_express_round_3(near, 93, "adaptive", wall_elapsed_s=7200, max_wall_minutes=None))
+        self.assertTrue(arena_core.should_run_express_round_3(near, 93, "adaptive", wall_elapsed_s=7200, max_wall_minutes=0))
+        self.assertEqual((arena_core.compute_optimal_wave_size(20, False, 2.0), arena_core.compute_optimal_wave_size(200, False, 6.0)), (20, 200))
+        self.assertEqual((arena_core.compute_optimal_wave_size(12, False, 1.1), arena_core.compute_optimal_wave_size(19, True, 0.9, studio_ram_profile="heavy")), (12, 19))
+        self.assertTrue(1 <= arena_core.compute_optimal_wave_size(50, False, 1.2) < 50)
+        self.assertEqual(arena_core.compute_optimal_wave_size(50, False, 8.0, override=10), 10)
+        self.assertTrue(all(arena_core.compute_wave_stagger_delay(i, total_in_wave=8) == 0.0 for i in range(8)))
+        self.assertEqual((arena_core.compute_wave_stagger_delay(3), arena_core.compute_wave_stagger_delay(0, total_in_wave=16)), (0.0, 0.0))
+        self.assertTrue(0.0 < arena_core.compute_wave_stagger_delay(1, total_in_wave=16) < arena_core.compute_wave_stagger_delay(8, total_in_wave=16) <= arena_core.compute_wave_stagger_delay(50, total_in_wave=60) <= 6.0)
+
+    def test_36_hybrid_prompts_direct_disjoint_writes_and_auto_sharpen_e2e(self):
+        with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as f:
+            wf_src = f.read()
+        for sym in ("are_track_scopes_disjoint", "snapshot_owned_scopes_backup", "is_request_already_sharpened"):
+            self.assertIn(sym, wf_src)
+        self.assertIsNone(re.search(r"max_rounds\s*=.*\bmin\s*\(\s*3\b", wf_src))
+        self.assertIsNone(re.search(r"judges_count\s*=.*\bmin\s*\(\s*2\b", wf_src))
+
+        tmp_runs, tmp_ws, orig_cwd = tempfile.mkdtemp(prefix="foxswarm_hyb_"), tempfile.mkdtemp(prefix="foxswarm_ws_"), os.getcwd()
+        try:
+            base = {"studios": "code_strategy", "apply_to_workspace": False, "git_safety": False, "save_memory": False, "use_trajectory": False, "judges_count": 1, "runs_dir": tmp_runs}
+            sharp = {
+                **base, **self._sharpened_fast_fields(), "task": "Upgrade prompts and rounds",
+                "goal_title": "Hybrid Prompts & Uncapped Rounds", "goal_subtitle": "Inline Turn 1 checklists", "max_rounds": 4,
+                "tracks": [
+                    {"name": "Core", "strategy": "Core contracts", "owned_scope": "foxswarm_core.py", "do_not_touch": "foxswarm_workflow.py", "deliverable_contract": "Export helpers."},
+                    {"name": "Workflow", "strategy": "Hybrid prompts", "owned_scope": "foxswarm_workflow.py", "do_not_touch": "foxswarm_core.py", "deliverable_contract": "Inline checklists."},
+                ],
+            }
+            r_hyb = self._run_workflow_harness(sharp, stub_overrides={"judge_scores": [80, 82, 84, 96]})
+            self.assertFalse(any(c["key"].startswith("stage_1_director") for c in r_hyb["calls"]))
+            self.assertEqual((r_hyb["result"]["rounds_run"], r_hyb["result"]["best_min_score"]), (4, 96))
+            synth_c = next(c for c in r_hyb["calls"] if c["key"].startswith("stage_2_synth"))
+            judge_c = next(c for c in r_hyb["calls"] if c["key"].startswith("stage_3_r1_judge"))
+            imp_c = next(c for c in r_hyb["calls"] if c["key"].startswith("stage_3_r1_improve"))
+            for label, call in (("Lead", synth_c), ("Judge", judge_c), ("Improver", imp_c)):
+                pr = call["prompt"]
+                for s in ("MUST_HAVE_ALPHA_SENTINEL", "VERIFY_CMD_SENTINEL", "LOOK_DEV_MONOCHROME_SENTINEL"):
+                    self.assertIn(s, pr, f"{label} missing {s}")
+                bl = [ln.lower() for ln in pr.splitlines() if "brief.md" in ln.lower()]
+                self.assertTrue(any("optional" in ln or "only if needed" in ln for ln in bl), f"{label} brief.md not optional")
+            self.assertIn("CONTRACT_API_SENTINEL", synth_c["prompt"])
+
+            r_vague = self._run_workflow_harness({**base, "task": "Fix UI", "enable_grounding": False, "tracks": [{"name": "UI", "strategy": "Fix UI"}, {"name": "API", "strategy": "Fix API"}]})
+            self.assertTrue(any(c["key"].startswith("stage_1_director") for c in r_vague["calls"]))
+
+            for fn, txt in (("mod_a.py", "A = 1\n"), ("mod_b.py", "B = 2\n")):
+                with open(os.path.join(tmp_ws, fn), "w", encoding="utf-8") as f:
+                    f.write(txt)
+            os.chdir(tmp_ws)
+            r_dir = self._run_workflow_harness({
+                **sharp, "apply_to_workspace": True, "git_safety": True, "execution_mode": "parallel_builders", "max_rounds": 1,
+                "tracks": [
+                    {"name": "ModA", "strategy": "Edit mod_a.py", "owned_scope": "mod_a.py", "do_not_touch": "mod_b.py", "deliverable_contract": "Update mod_a.py."},
+                    {"name": "ModB", "strategy": "Edit mod_b.py", "owned_scope": "mod_b.py", "do_not_touch": "mod_a.py", "deliverable_contract": "Update mod_b.py."},
+                ],
+            }, stub_overrides={"judge_scores": [96]})
+            builders = [c for c in r_dir["calls"] if c["key"].startswith("stage_2_compete")]
+            self.assertEqual(len(builders), 2)
+            for b in builders:
+                self.assertNotIn("do NOT edit shared workspace files concurrently", b["prompt"])
+                self.assertRegex(b["prompt"].lower(), r"directly on disk|edit only your|disjoint")
+            self.assertEqual({fn for _r, _ds, fns in os.walk(r_dir["run_dir"]) for fn in fns if fn in ("mod_a.py", "mod_b.py")}, {"mod_a.py", "mod_b.py"})
+        finally:
+            os.chdir(orig_cwd)
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+
+    def test_37_skill_md_swarm_launch_plan_contract(self):
+        with open(os.path.join(ARENA_ROOT, "SKILL.md"), "rb") as f:
+            raw_bytes = f.read()
+        self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"))
+        raw = raw_bytes.decode("utf-8")
+        lines = raw.splitlines()
+        self.assertLess(len(lines), 95)
+        self.assertFalse(arena_core.detect_long_dashes(raw)["found"])
+        self.assertIsNone(re.search(r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)", raw))
+        pill = f"[Open FoxSwarm]({self._resolve_expected_sidecar_uri()})"
+        self.assertGreaterEqual(raw.count(pill), 2)
+        top25 = "\n".join(lines[:25])
+        self.assertIn(pill, top25)
+        for tok in ("uncollapsed", "swarm-style", "objective", "parallel roles", "jury", "t=0s"):
+            self.assertIn(tok, top25.lower())
+        launch_sec = raw[raw.find("## Standard Launch"):]
+        for tok in ("**Objective:**", "- **", "Jury", pill):
+            self.assertIn(tok, launch_sec)
+        arch_low = raw[raw.find("## Core Architecture"):raw.find("## Standard Launch")].lower()
+        for tok in ("reframe + sharpen", "fast-start", "disjoint", "owned_scope", "scratch clones", "max_wall_minutes", "2.0 gb", "0.0s"):
+            self.assertIn(tok, arch_low)
+        self.assertIn("watchdog", arch_low)
+
+    def test_38_anti_hang_watchdog_bounded_subprocesses_and_takeover(self):
+        # 1. Stage- and studio-calibrated timeout ceilings + overrides
+        t_judge = arena_core.resolve_agent_timeouts("stage_3_r1_judge", ["apps_web_ui"])
+        t_comp = arena_core.resolve_agent_timeouts("stage_2_compete", ["apps_web_ui"])
+        t_vid = arena_core.resolve_agent_timeouts("stage_2_compete", ["video_motion"])
+        self.assertLess(t_judge["stall_timeout_s"], t_comp["stall_timeout_s"])
+        self.assertGreater(t_vid["stall_timeout_s"], t_comp["stall_timeout_s"])
+        t_ov = arena_core.resolve_agent_timeouts("stage_2_compete", stall_override=0.2, hard_override=0.1)
+        self.assertEqual((t_ov["stall_timeout_s"], t_ov["hard_timeout_s"]), (0.2, 0.2))
+
+        # 2. Transcript progress discovery & signature tracking
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_watch_brain_")
+        try:
+            cid = "a1112222-3333-4444-5555-666677778888"
+            tr_dir = os.path.join(tmp_brain, cid, ".system_generated", "logs")
+            os.makedirs(tr_dir, exist_ok=True)
+            tr_path = os.path.join(tr_dir, "transcript.jsonl")
+            with open(tr_path, "w", encoding="utf-8") as f:
+                f.write('{"type":"USER_INPUT","content":"[ARENA_TAG run=run_watch_1 agent=stage_2_compete_5] hi"}\n')
+            found = arena_core.find_agent_transcript_file("run_watch_1", "stage_2_compete_5", brain_dir=tmp_brain)
+            self.assertEqual(os.path.realpath(found), os.path.realpath(tr_path))
+            sig1 = arena_core.read_transcript_progress_signature(found)
+            self.assertIsNotNone(sig1)
+            with open(tr_path, "a", encoding="utf-8") as f:
+                f.write('{"type":"PLANNER_RESPONSE","content":"step 2"}\n')
+            sig2 = arena_core.read_transcript_progress_signature(found)
+            self.assertNotEqual(sig1, sig2)
+        finally:
+            shutil.rmtree(tmp_brain, ignore_errors=True)
+
+        # 3. run_subprocess_bounded kills a hung child cleanly within timeout
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            arena_core.run_subprocess_bounded([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.35)
+        self.assertLess(time.monotonic() - t0, 4.0)
+
+        # 4. End-to-end workflow harness: frozen agent recovers once, permanently hung agent hands off to Lead Integrator without blocking peer
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_hang_runs_")
+        try:
+            base = {
+                **self._sharpened_fast_fields(),
+                "task": "Build resilient modules",
+                "goal_title": "Resilient Watchdog Test",
+                "goal_subtitle": "Verify stall recovery and non-blocking takeover",
+                "studios": "code_strategy",
+                "apply_to_workspace": False,
+                "git_safety": False,
+                "save_memory": False,
+                "use_trajectory": False,
+                "judges_count": 1,
+                "max_rounds": 1,
+                "runs_dir": tmp_runs,
+                "agent_stall_timeout_s": 0.2,
+                "agent_hard_timeout_s": 0.4,
+                "agent_watchdog_poll_s": 0.04,
+            }
+            # 4a. Freeze-once worker recovers cleanly via Recovery Mode
+            r_rec = self._run_workflow_harness(
+                {
+                    **base,
+                    "tracks": [
+                        {"name": "TrackOk", "strategy": "Healthy track", "owned_scope": "a.py", "do_not_touch": "b.py", "deliverable_contract": "Build a.py."},
+                        {"name": "TrackFreezeOnce", "strategy": "Recovers on retry", "owned_scope": "b.py", "do_not_touch": "a.py", "deliverable_contract": "Build b.py."},
+                    ],
+                },
+                stub_overrides={"hang_once_roles": ["W1 · TrackFreezeOnce"], "judge_scores": [96]},
+            )
+            self.assertEqual(r_rec["result"]["competitors_succeeded"], 2)
+            self.assertTrue(any(e.get("type") == "agent_stalled" for e in r_rec["events"]))
+            self.assertTrue(any("Recovery Mode:" in c["prompt"] for c in r_rec["calls"] if c["role"] == "W1 · TrackFreezeOnce"))
+            fin_freeze = [
+                e.get("data", {})
+                for e in r_rec["events"]
+                if e.get("type") == "agent_finished" and e.get("data", {}).get("role") == "W1 · TrackFreezeOnce"
+            ]
+            self.assertEqual(len(fin_freeze), 1)
+            self.assertTrue(fin_freeze[0].get("ok"))
+            self.assertIs(fin_freeze[0].get("recovered_from_stall"), True)
+            self.assertEqual(fin_freeze[0].get("stall_recovery_attempts"), 1)
+            fin_ok = [
+                e.get("data", {})
+                for e in r_rec["events"]
+                if e.get("type") == "agent_finished" and e.get("data", {}).get("role") == "W1 · TrackOk"
+            ]
+            self.assertEqual(len(fin_ok), 1)
+            self.assertTrue(fin_ok[0].get("ok"))
+            self.assertNotIn("recovered_from_stall", fin_ok[0])
+
+            # 4b. Permanently hung worker never blocks sibling and hands off scope to Lead Integrator
+            r_take = self._run_workflow_harness(
+                {
+                    **base,
+                    "tracks": [
+                        {"name": "TrackOk", "strategy": "Healthy track", "owned_scope": "a.py", "do_not_touch": "c.py", "deliverable_contract": "Build a.py."},
+                        {"name": "TrackAlwaysHung", "strategy": "Hangs forever", "owned_scope": "c.py", "do_not_touch": "a.py", "deliverable_contract": "Build missing c.py widget."},
+                    ],
+                },
+                stub_overrides={"hang_always_roles": ["W1 · TrackAlwaysHung"], "judge_scores": [96]},
+            )
+            self.assertEqual(r_take["result"]["competitors_succeeded"], 1)
+            self.assertEqual(r_take["result"]["competitors_isolated_failures"], 1)
+            self.assertGreaterEqual(r_take["result"]["telemetry"]["stalled_agents_count"], 2)
+            fin_hung = [
+                e.get("data", {})
+                for e in r_take["events"]
+                if e.get("type") == "agent_finished" and e.get("data", {}).get("role") == "W1 · TrackAlwaysHung"
+            ]
+            self.assertEqual(len(fin_hung), 1)
+            self.assertFalse(fin_hung[0].get("ok"))
+            self.assertIs(fin_hung[0].get("stalled"), True)
+            self.assertNotIn("recovered_from_stall", fin_hung[0])
+            lead_c = next(c for c in r_take["calls"] if c["key"].startswith("stage_2_synth"))
+            self.assertIn("Incomplete / Stalled Tracks (Take Over Directly)", lead_c["prompt"])
+            self.assertIn("TrackAlwaysHung", lead_c["prompt"])
+            self.assertIn("c.py", lead_c["prompt"])
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_39_zero_waste_speed_optimizations(self):
+        # 1. resolve_execution_mode allows direct disjoint disk write on Git repos too, while preserving share on overlapping scopes
+        profiles = arena_core.load_studio_profiles()
+        blend_code = arena_core.detect_and_blend_studios("Build 12 modules", os.getcwd(), profiles, explicit_studios=["code_strategy"])
+        r_git_disjoint = arena_core.resolve_execution_mode(
+            "Build 12 modules", blend_code, True, 12, git_enabled=True, disjoint_scopes=True
+        )
+        self.assertEqual(r_git_disjoint["mode"], "parallel_builders")
+        self.assertEqual(r_git_disjoint["effective_workspace"], "inherit")
+        self.assertIn("direct_disjoint", r_git_disjoint["reason"])
+
+        r_git_overlap = arena_core.resolve_execution_mode(
+            "Build 12 modules", blend_code, True, 12, git_enabled=True, disjoint_scopes=False
+        )
+        self.assertEqual(r_git_overlap["effective_workspace"], "share")
+
+        # 2. Smart Group Synthesis threshold: 18 in direct disjoint mode vs 10 otherwise
+        self.assertEqual(arena_core.resolve_group_synthesis_threshold(direct_disjoint_write=True), 18)
+        self.assertEqual(arena_core.resolve_group_synthesis_threshold(direct_disjoint_write=False), 10)
+
+        # 3. 0-token non-Git backup diff digest (difflib) + compiled bundle skip + markdown rendering
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_opt_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_opt_runs_")
+        orig_cwd = os.getcwd()
+        try:
+            src_py = os.path.join(tmp_ws, "mod_a.py")
+            bundle_html = os.path.join(tmp_ws, "foxswarm.html")
+            with open(src_py, "w", encoding="utf-8") as f:
+                f.write("def greet():\n    return 'old'\n")
+            with open(bundle_html, "w", encoding="utf-8") as f:
+                f.write("<html>old</html>")
+            bak_dir = os.path.join(tmp_runs, "r_diff", "backups", "pre")
+            bak_entries = arena_core.snapshot_owned_scopes_backup(tmp_ws, ["mod_a.py", "foxswarm.html"], bak_dir)
+            with open(src_py, "w", encoding="utf-8") as f:
+                f.write("def greet():\n    return 'fast_new'\n")
+            with open(bundle_html, "w", encoding="utf-8") as f:
+                f.write("<html>updated_bundle</html>")
+
+            pf_ng = arena_core.run_local_preflight_probes(
+                tmp_ws,
+                files_touched=["mod_a.py", "foxswarm.html"],
+                active_studios=["code_strategy"],
+                apply_to_workspace=True,
+                backup_entries=bak_entries,
+                run_id="r_diff",
+                round_idx=1,
+                runs_dir=tmp_runs,
+            )
+            cd = pf_ng["change_digest"]
+            self.assertEqual(cd["source"], "backup")
+            self.assertIn("mod_a.py", cd["summary"])
+            self.assertIn("+1/-1 lines", cd["summary"])
+            self.assertIn("foxswarm.html (compiled/large updated", cd["summary"])
+            self.assertIn("fast_new", cd["inline_diff"])
+            self.assertTrue(os.path.isfile(cd["diff_file_path"]))
+            pf_md = arena_core.format_preflight_markdown(pf_ng)
+            self.assertIn("Changed Lines Digest (0-token preflight)", pf_md)
+            self.assertIn("preflight_diff_r1.diff", pf_md)
+            self.assertFalse(arena_core.detect_long_dashes(pf_md)["found"])
+
+            # 4. End-to-end on a real Git repo with 14 disjoint tracks:
+            #    uses direct_disjoint_write=True (inherit, NOT share!), skips stage_2_semi (14 <= 18),
+            #    injects zero-waste Skills Router / batching / diff-first rules, and keeps all prompts <= 8 KB!
+            git_ws = tempfile.mkdtemp(prefix="foxswarm_opt_git_")
+            try:
+                tracks_14 = []
+                for i in range(1, 15):
+                    fn = f"mod_{i:02d}.py"
+                    with open(os.path.join(git_ws, fn), "w", encoding="utf-8") as f:
+                        f.write(f"VAL = {i}\n")
+                    tracks_14.append({
+                        "name": f"Mod{i:02d}",
+                        "strategy": f"Update {fn}",
+                        "owned_scope": fn,
+                        "do_not_touch": "other modules",
+                        "deliverable_contract": f"Edit {fn} cleanly.",
+                    })
+                arena_core.run_subprocess_bounded(["git", "init", "-q"], cwd=git_ws, timeout=10)
+                arena_core.run_subprocess_bounded(["git", "config", "user.email", "ci@example.com"], cwd=git_ws, timeout=10)
+                arena_core.run_subprocess_bounded(["git", "config", "user.name", "CI"], cwd=git_ws, timeout=10)
+                arena_core.run_subprocess_bounded(["git", "add", "-A"], cwd=git_ws, timeout=10)
+                arena_core.run_subprocess_bounded(["git", "commit", "-q", "-m", "init"], cwd=git_ws, timeout=10)
+
+                os.chdir(git_ws)
+                r_git14 = self._run_workflow_harness(
+                    {
+                        **self._sharpened_fast_fields(),
+                        "task": "Update 14 disjoint modules cleanly",
+                        "goal_title": "Zero-Waste Direct Disjoint on Git",
+                        "goal_subtitle": "14 modules written directly without share clone overhead",
+                        "studios": "code_strategy",
+                        "apply_to_workspace": True,
+                        "git_safety": True,
+                        "execution_mode": "parallel_builders",
+                        "save_memory": False,
+                        "use_trajectory": False,
+                        "judges_count": 1,
+                        "max_rounds": 1,
+                        "runs_dir": tmp_runs,
+                        "tracks": tracks_14,
+                    },
+                    stub_overrides={"judge_scores": [96]},
+                )
+                self.assertTrue(r_git14["result"]["git_safety_active"])
+                self.assertTrue(r_git14["result"]["direct_disjoint_write"])
+                self.assertEqual(r_git14["result"]["effective_workspace"], "inherit")
+                keys_14 = [c["key"] for c in r_git14["calls"]]
+                self.assertEqual(sum(1 for k in keys_14 if k.startswith("stage_2_compete")), 14)
+                self.assertFalse(any(k.startswith("stage_2_semi") for k in keys_14), "14 direct-disjoint builders should skip stage_2_semi (<= 18)")
+
+                w_call = next(c for c in r_git14["calls"] if c["key"].startswith("stage_2_compete"))
+                l_call = next(c for c in r_git14["calls"] if c["key"].startswith("stage_2_synth"))
+                j_call = next(c for c in r_git14["calls"] if c["key"].startswith("stage_3_r1_judge"))
+                for c in (w_call, l_call, j_call):
+                    self.assertIn("skip skills_index.md, SKILL.md", c["prompt"])
+                    self.assertIn("update_steps/update_focus", c["prompt"])
+                    self.assertIn("Local runtimes (use directly, skip hunting):", c["prompt"])
+                    self.assertLessEqual(c["prompt_bytes"], 8192)
+                self.assertIn("changed line ranges", w_call["prompt"].lower())
+                self.assertIn("NEVER read do_not_touch", w_call["prompt"])
+                self.assertIn("1 fast syntax check", w_call["prompt"])
+                self.assertIn("1-2 shell commands", l_call["prompt"])
+                self.assertIn("Changed Lines Digest", j_call["prompt"])
+
+                # 4b. Pre-detected local runtime paths + exact contract pinning in director_prompt & SKILL.md
+                rt = arena_core.detect_local_runtime_paths()
+                self.assertTrue(rt.get("python") and os.path.isfile(rt["python"]))
+                if rt.get("node"):
+                    self.assertNotIn("fnm_multishells", rt["node"].lower())
+                self.assertIn("python=", arena_core.format_local_runtimes_line(rt))
+                with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as f:
+                    wf_txt = f.read()
+                self.assertIn("pinning EXACT shared DOM IDs, CSS state classes", wf_txt)
+                with open(os.path.join(ARENA_ROOT, "SKILL.md"), encoding="utf-8") as f:
+                    sk_txt = f.read()
+                for tok in ("Zero Heavy Pre-Launch Work", "Zero Post-Jury Re-Audit", "Pin exact DOM IDs, CSS state classes"):
+                    self.assertIn(tok, sk_txt)
+
+                # 5. backup_safety=False + git_safety=False skips both Git and disk backups cleanly
+                r_nobak = self._run_workflow_harness(
+                    {
+                        **self._sharpened_fast_fields(),
+                        "task": "Fast run without extra backup",
+                        "goal_title": "Optional Backup Safety Off",
+                        "goal_subtitle": "Verify git_safety=False and backup_safety=False",
+                        "studios": "code_strategy",
+                        "apply_to_workspace": True,
+                        "git_safety": False,
+                        "backup_safety": False,
+                        "execution_mode": "parallel_builders",
+                        "save_memory": False,
+                        "use_trajectory": False,
+                        "judges_count": 1,
+                        "max_rounds": 1,
+                        "runs_dir": tmp_runs,
+                        "tracks": tracks_14[:2],
+                    },
+                    stub_overrides={"judge_scores": [96]},
+                )
+                self.assertFalse(r_nobak["result"]["git_safety_active"])
+                self.assertTrue(r_nobak["result"]["direct_disjoint_write"])
+                self.assertFalse(os.path.isdir(os.path.join(r_nobak["run_dir"], "backups")))
+            finally:
+                os.chdir(orig_cwd)
+                shutil.rmtree(git_ws, ignore_errors=True)
+        finally:
+            os.chdir(orig_cwd)
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,12 @@
+{
+  "name": "foxswarm",
+  "displayName": "FoxSwarm",
+  "version": "1.0.0",
+  "description": "Adaptive multi-agent swarm and live monitor for Antigravity: scales parallel specialists dynamically, enforces independent Jury scoring with self-correction, and tracks every agent in real time.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run /foxswarm to build or upgrade a feature with parallel specialists and Jury review",
+    "Open FoxSwarm to inspect live agents, graph topology, and Jury scores",
+    "Run /foxswarm with 12 parallel agents on this workspace"
+  ]
+}

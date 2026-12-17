@@ -1,0 +1,4672 @@
+/**
+ * FoxSwarm - Monochrome Apple / Swarm Native Controller.
+ *
+ * Key guarantees:
+ * 1. STRICT per-conversation scoping: reads `window.sidecar.conversationId` (or `?conversationId=`)
+ *    with `strict=1`. Chats with no FoxSwarm run show the calm sleeping golden Fox empty state
+ *    and NEVER display agents from another conversation.
+ * 2. Dedicated sleeping pixel-art sprites (`px_<key>_sleep.webp`) whenever an agent or judge
+ *    is sleeping/inactive (zero artificial HTML "Zzz" overlay boxes!).
+ * 3. Generously spaced Apple/Swarm sub-agents list + collapsible "Inactive" section.
+ * 4. Option A Jury: clean 2-column quality card ("Output quality") with real evolution
+ *    and 3 dynamic pillar bars (Engineering, Design, Polish) + chronological verdict timeline.
+ * 5. Clean monochrome "Open chat" link opening the real Antigravity conversation.
+ */
+(function () {
+  'use strict';
+
+  const qs = new URLSearchParams(
+    (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__) ||
+      window.location.search
+  );
+  const forcedTheme = qs.get('theme');
+  if (forcedTheme === 'light' || forcedTheme === 'dark') {
+    document.documentElement.setAttribute('data-theme', forcedTheme);
+  }
+
+  let _themeCtx = null;
+  let _themeBooted = false;
+  let _applyingThemeClass = false;
+
+  function rgbFromCssColor(c) {
+    if (!c || typeof c !== 'string') return null;
+    try {
+      if (!_themeCtx) {
+        const cv = document.createElement('canvas');
+        cv.width = 1;
+        cv.height = 1;
+        _themeCtx = cv.getContext('2d', { willReadFrequently: true });
+      }
+      if (_themeCtx) {
+        _themeCtx.clearRect(0, 0, 1, 1);
+        _themeCtx.fillStyle = '#000000';
+        _themeCtx.fillStyle = c;
+        _themeCtx.fillRect(0, 0, 1, 1);
+        const d = _themeCtx.getImageData(0, 0, 1, 1).data;
+        if (d[3] > 0) return [d[0] / 255, d[1] / 255, d[2] / 255];
+      }
+    } catch {
+      // fallback to numeric parser below
+    }
+    const nums = (c.match(/[\d.]+/g) || []).map(Number);
+    if (nums.length < 3) return null;
+    if (/^oklch|^oklab/i.test(c)) {
+      const l = nums[0] > 1 ? nums[0] / 100 : nums[0];
+      return [l, l, l];
+    }
+    const scale = c.startsWith('color(') ? 1 : 255;
+    return nums.slice(0, 3).map((v) => v / scale);
+  }
+
+  function linearizeChannel(v) {
+    return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  }
+
+  function applyResolvedTheme(nextTheme) {
+    const root = document.documentElement;
+    const prev = root.getAttribute('data-theme');
+    if (prev === nextTheme) return;
+    if (_themeBooted) {
+      _applyingThemeClass = true;
+      root.classList.add('theme-switching');
+      root.setAttribute('data-theme', nextTheme);
+      _applyingThemeClass = false;
+      requestAnimationFrame(() => {
+        _applyingThemeClass = true;
+        root.classList.remove('theme-switching');
+        _applyingThemeClass = false;
+      });
+    } else {
+      root.setAttribute('data-theme', nextTheme);
+    }
+  }
+
+  function syncHostTheme() {
+    if (_applyingThemeClass) return;
+    if (forcedTheme === 'light' || forcedTheme === 'dark') return;
+    if (window.__ARENA_HOST_THEME__ === 'light' || window.__ARENA_HOST_THEME__ === 'dark') {
+      applyResolvedTheme(window.__ARENA_HOST_THEME__);
+      return;
+    }
+    const probe = document.createElement('span');
+    probe.style.cssText =
+      'position:absolute;visibility:hidden;color:var(--background, var(--color-background-primary, #111215))';
+    document.documentElement.appendChild(probe);
+    const c = getComputedStyle(probe).color;
+    probe.remove();
+    const rgb = rgbFromCssColor(c);
+    if (!rgb) return;
+    const lum =
+      0.2126 * linearizeChannel(rgb[0]) +
+      0.7152 * linearizeChannel(rgb[1]) +
+      0.0722 * linearizeChannel(rgb[2]);
+    applyResolvedTheme(lum > 0.179 ? 'light' : 'dark');
+  }
+  syncHostTheme();
+  _themeBooted = true;
+  window.__ARENA_SYNC_THEME__ = syncHostTheme;
+  new MutationObserver(syncHostTheme).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['style', 'class'],
+  });
+
+  const $ = (id) => document.getElementById(id);
+
+  function currentConversationId() {
+    if (typeof window !== 'undefined' && window.sidecar && 'conversationId' in window.sidecar) {
+      return String(window.sidecar.conversationId || '').trim();
+    }
+    const liveSearch =
+      (typeof window !== 'undefined' &&
+        typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' &&
+        window.__ANTIGRAVITY_SIDECAR_SEARCH__) ||
+      (typeof window !== 'undefined' && window.location ? window.location.search : '');
+    const liveQs = new URLSearchParams(liveSearch);
+    return String(liveQs.get('conversationId') || qs.get('conversationId') || '').trim();
+  }
+
+  function isStrictConversationScope(cid) {
+    if (state.explicitRunParam) return false;
+    const inSidecarHost = typeof window !== 'undefined' && Boolean(window.sidecar);
+    return inSidecarHost || Boolean(cid);
+  }
+
+  function mascotSrc(key, sleeping = false) {
+    const k = sleeping && key !== 'repos' ? `${key}_sleep` : key;
+    if (window.ARENA_MASCOTS && window.ARENA_MASCOTS[k]) {
+      return window.ARENA_MASCOTS[k];
+    }
+    if (window.ARENA_MASCOTS && window.ARENA_MASCOTS[key]) {
+      return window.ARENA_MASCOTS[key];
+    }
+    const ver = window.__ARENA_ASSET_VER__ ? `?v=${window.__ARENA_ASSET_VER__}` : '';
+    return `/mascots/px_${k}.webp${ver}`;
+  }
+
+  function mascotVideoSrc(key, sleeping = false) {
+    if (sleeping || !key || key === 'repos') return '';
+    if (window.ARENA_MASCOT_VIDEOS && window.ARENA_MASCOT_VIDEOS[key]) {
+      return window.ARENA_MASCOT_VIDEOS[key];
+    }
+    if (Array.isArray(window.__ARENA_VIDEO_MASCOTS__) && window.__ARENA_VIDEO_MASCOTS__.includes(key)) {
+      const ver = window.__ARENA_ASSET_VER__ ? `?v=${window.__ARENA_ASSET_VER__}` : '';
+      return `/mascots/px_${key}.webm${ver}`;
+    }
+    return '';
+  }
+
+  function mascotMediaHtml(m, alt) {
+    if (m && m.videoSrc) {
+      return `<video src="${m.videoSrc}" poster="${m.src}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(alt)}"></video>`;
+    }
+    return `<img src="${m.src}" alt="${esc(alt)}">`;
+  }
+
+  if (!window.ArenaBridge) {
+    const httpFetch = () => (window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch);
+    window.ArenaBridge = {
+      async init() {
+        return { mode: 'http' };
+      },
+      async listRuns(opts = {}) {
+        const cid =
+          opts && Object.prototype.hasOwnProperty.call(opts, 'convId')
+            ? String(opts.convId || '')
+            : currentConversationId();
+        const strict = Boolean(opts?.strict);
+        const p = new URLSearchParams();
+        if (strict) {
+          p.set('strict', '1');
+          p.set('convId', cid);
+        } else if (cid) {
+          p.set('convId', cid);
+        }
+        const url = p.toString() ? `/api/runs?${p.toString()}` : '/api/runs';
+        const r = await httpFetch()(url, { cache: 'no-store' });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const json = await r.json();
+        window.__ARENA_CHAT_TITLE__ = json.chatTitle || '';
+        if (json.uiPrefs) window.__ARENA_UI_PREFS__ = json.uiPrefs;
+        return json.runs || [];
+      },
+      async getRun(runId, opts = {}) {
+        const p = new URLSearchParams({ runId });
+        if (opts.etag) p.set('etag', opts.etag);
+        if (opts.demoStep !== undefined && opts.demoStep !== null && opts.demoStep !== '') {
+          p.set('demoStep', String(opts.demoStep));
+        }
+        const r = await httpFetch()(`/api/run?${p.toString()}`, { cache: 'no-store' });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return await r.json();
+      },
+      async getChat(runId, agentId, convId) {
+        const p = new URLSearchParams({ runId, agentId: agentId || '', convId: convId || '' });
+        const r = await httpFetch()(`/api/chat?${p.toString()}`, { cache: 'no-store' });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return await r.json();
+      },
+      async getArtifactUrl(runId, artifactId) {
+        const p = new URLSearchParams({ runId, artifactId });
+        return `/api/artifact?${p.toString()}`;
+      },
+      async getPrefs() {
+        const r = await httpFetch()('/api/prefs', { cache: 'no-store' });
+        if (!r.ok) return null;
+        const json = await r.json();
+        return json?.prefs || null;
+      },
+      async setPrefs(patch = {}) {
+        const p = new URLSearchParams();
+        if (typeof patch.showSubagents === 'boolean') p.set('showSubagents', patch.showSubagents ? '1' : '0');
+        if (typeof patch.focusMode === 'boolean') p.set('focusMode', patch.focusMode ? '1' : '0');
+        if (typeof patch.hideInactive === 'boolean') p.set('hideInactive', patch.hideInactive ? '1' : '0');
+        if (patch.graphView === 'steps' || patch.graphView === 'network') p.set('graphView', patch.graphView);
+        const r = await httpFetch()(`/api/prefs?${p.toString()}`, { cache: 'no-store' });
+        if (!r.ok) return null;
+        const json = await r.json();
+        return json?.prefs || null;
+      },
+      canOpenNativeConversation() {
+        return Boolean(window.sidecar?.ui?.toggleConversation);
+      },
+      openNativeConversation(convId) {
+        if (!convId || !window.sidecar?.ui?.toggleConversation) return false;
+        window.sidecar.ui.toggleConversation(convId);
+        return true;
+      },
+      getMode() {
+        return 'http';
+      },
+    };
+  }
+
+  const PREFS_STORAGE_KEY = 'foxswarm_ui_prefs_v1';
+
+  function readLocalPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      return obj && typeof obj === 'object' ? obj : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeLocalPrefs(prefs) {
+    try {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore storage quota or sandbox restrictions
+    }
+  }
+
+  const initialLocalPrefs = readLocalPrefs();
+  const state = {
+    runs: [],
+    runId: qs.get('run') || null,
+    demoStep: qs.get('demoStep'),
+    explicitRunParam: Boolean(qs.get('run')),
+    lastConvId: currentConversationId(),
+    tab: ['overview', 'members', 'graph', 'jury'].includes(qs.get('tab'))
+      ? qs.get('tab')
+      : qs.get('tab') === 'board'
+        ? 'members'
+        : 'overview',
+    overviewFilter: 'all',
+    overviewGroupsOpen: {},
+    juryHistoryOpen: false,
+    juryHistoryRunOpen: {},
+    showSubagents: Boolean(initialLocalPrefs?.showSubagents),
+    hideInactive: Boolean(initialLocalPrefs?.hideInactive),
+    graphView: initialLocalPrefs?.graphView === 'network' ? 'network' : 'steps',
+    prefsUpdatedAt: Number(initialLocalPrefs?.updatedAt || 0),
+    tasksOpen: null, // null = smart default (open when <= 5 tasks, compact collapsed bar when > 5)
+    snap: null,
+    lastEtag: '',
+    lastGoalSig: '',
+    lastGroupsHtml: '',
+    lastGroupsStructSig: '',
+    lastMembersHtml: '',
+    lastMembersStructSig: '',
+    lastJuryHistorySig: '',
+    lastArtsSig: '',
+    juryRenderSeq: 0,
+    refreshSeq: 0,
+    previewSeq: 0,
+    focusAgent: null,
+    displayedFocusAgent: null,
+    displayedFocusPayload: null,
+    focusExpanded: false,
+    focusPointerInside: false,
+    focusViaPointer: false,
+    lastLightboxTrigger: null,
+    openAgentId: null,
+    openJudgeIdx: null,
+    chatCache: new Map(),
+    pollTick: 0,
+    comparePct: 50,
+    baseElapsed: 0,
+    syncedAt: Date.now(),
+    refreshInFlight: false,
+  };
+
+  function esc(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatClockHHMM(isoOrMs) {
+    if (!isoOrMs) return '';
+    const dt = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(String(isoOrMs));
+    if (Number.isNaN(dt.getTime())) return '';
+    try {
+      return dt.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
+    } catch {
+      const hh = String(dt.getHours()).padStart(2, '0');
+      const mm = String(dt.getMinutes()).padStart(2, '0');
+      return `${hh}:${mm}`;
+    }
+  }
+
+  function formatHistoryTimestamp(isoOrMs) {
+    if (!isoOrMs) return '';
+    const dt = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(String(isoOrMs));
+    if (Number.isNaN(dt.getTime())) return '';
+    const hhmm = formatClockHHMM(dt.getTime());
+    const now = new Date();
+    const sameDay =
+      dt.getFullYear() === now.getFullYear() &&
+      dt.getMonth() === now.getMonth() &&
+      dt.getDate() === now.getDate();
+    if (sameDay) return hhmm;
+    try {
+      const datePart = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      return hhmm ? `${datePart} · ${hhmm}` : datePart;
+    } catch {
+      return hhmm;
+    }
+  }
+
+  function agentClock(ag) {
+    return formatClockHHMM(ag?.finished_at || ag?.updated_at || ag?.started_at);
+  }
+
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const p = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${p(m)}:${p(r)}` : `${p(m)}:${p(r)}`;
+  }
+
+  function cleanTitle(raw) {
+    let t = String(raw || 'FoxSwarm Session')
+      .replace(/^AUTHORITATIVE ARCHITECTURE[^:]*:\s*/i, '')
+      .replace(/\s*\((?:MAX QUALITY ARENA|FOXSWARM)[^)]*\)/gi, '')
+      .trim();
+    const letters = t.replace(/[^A-Za-zÀ-ÿ]/g, '');
+    const uppers = letters.replace(/[^A-ZÀ-Þ]/g, '').length;
+    if (letters.length > 10 && uppers / letters.length > 0.72) {
+      t = t.charAt(0).toUpperCase() + t.slice(1).toLowerCase();
+    }
+    if (!t) t = 'FoxSwarm Session';
+    // Never hard-truncate in JS: let CSS text-overflow: ellipsis add "..." ONLY when needed!
+    return t;
+  }
+
+  function isGoalCardPending(goal) {
+    if (!goal || typeof goal !== 'object') return true;
+    if (goal.is_pending === true) return true;
+    const t = String(goal.title || '').trim();
+    return !t || t === 'Defining goal for your request';
+  }
+
+  function displayChatTitle(snap, fallbackRun) {
+    const t = snap?.chat_title || fallbackRun?.chat_title || window.__ARENA_CHAT_TITLE__ || '';
+    if (t && String(t).trim()) return String(t).trim();
+    const g = isGoalCardPending(snap?.goal_card) ? '' : String(snap?.goal_card?.title || '').trim();
+    if (g && g !== 'FoxSwarm Session') return g;
+    return cleanTitle(snap?.raw_task || fallbackRun?.raw_task || 'FoxSwarm Session');
+  }
+
+  function shortHeadline(snap) {
+    if (snap?.status === 'cancelled') return 'Run cancelled';
+    const raw = String(snap?.live_bar?.headline_fr || '').trim();
+    if (!raw) return snap?.status === 'running' ? 'Running…' : snap?.status === 'done' ? 'Run completed' : 'Idle';
+    return raw.replace(/\s*\([^)]{8,}\)\s*$/g, '').trim();
+  }
+
+  function strHash(s) {
+    let h = 7;
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return h;
+  }
+
+  function packMascot(key, tile, shortRole, sleeping) {
+    return {
+      key,
+      src: mascotSrc(key, sleeping),
+      videoSrc: mascotVideoSrc(key, sleeping),
+      tile,
+      shortRole,
+    };
+  }
+
+  // Dedicated sleeping vs awake living 2D animals (30 fps video + WebP fallback, zero HTML Zzz box!)
+  function mascotForJudge(judgeName, sleeping = false) {
+    const j = String(judgeName || '').toLowerCase();
+    const tile = sleeping ? 'var(--ar-tile-sleep)' : null;
+    if (j.includes('diable') || j.includes('avocat') || j.includes('devil') || j.includes('advocate')) {
+      return packMascot('avocat_diable', tile || 'var(--ar-tile-coral)', "Devil's Advocate", sleeping);
+    }
+    if (j.includes('design') || j.includes('qualit') || j.includes('skill')) {
+      return packMascot('juge_design', tile || 'var(--ar-tile-sage)', 'Design Judge', sleeping);
+    }
+    if (j.includes('benchmark') || j.includes('mondial') || j.includes('world')) {
+      return packMascot('juge_mondial', tile || 'var(--ar-tile-gold)', 'World Benchmark', sleeping);
+    }
+    return packMascot('juge_tech', tile || 'var(--ar-tile-emerald)', 'Technical Judge', sleeping);
+  }
+
+  function mascotForAgent(ag, sleeping = false) {
+    const role = String(ag?.role || '').toLowerCase();
+    const aid = String(ag?.id || '').toLowerCase();
+    const isSleep = Boolean(sleeping || ag?.status === 'pending');
+    const tile = (activeTile) => (isSleep ? 'var(--ar-tile-sleep)' : activeTile);
+
+    if (aid === 'user_steering' || role === 'user') {
+      return packMascot('directeur', tile('var(--ar-tile-gold)'), 'User', false);
+    }
+
+    if (isJudgeAgent(ag)) {
+      if (role.includes('diable') || role.includes('avocat') || role.includes('devil') || role.includes('advocate')) {
+        return mascotForJudge('devil', isSleep);
+      }
+      if (role.includes('design') || role.includes('qualit') || role.includes('skill')) {
+        return mascotForJudge('design', isSleep);
+      }
+      if (role.includes('benchmark') || role.includes('mondial') || role.includes('world')) {
+        return mascotForJudge('world', isSleep);
+      }
+      return mascotForJudge('tech', isSleep);
+    }
+
+    if (
+      role.includes('directeur') ||
+      role.includes('director') ||
+      role.includes('chef d') ||
+      role.includes('orchestr') ||
+      role.includes('affûteur') ||
+      role.includes('affuteur') ||
+      role.includes('sharpen')
+    ) {
+      return packMascot('directeur', tile('var(--ar-tile-gold)'), 'Orchestrator', isSleep);
+    }
+    if (role.includes('détecteur') || role.includes('detecteur') || role.includes('routeur') || role.includes('router') || role.includes('studios')) {
+      return packMascot('studios', tile('var(--ar-tile-honey)'), 'Studios', isSleep);
+    }
+    if (role.includes('ancrage') || role.includes('ground') || role.includes('mobbin') || role.includes('référence') || role.includes('reference') || role.includes('research')) {
+      return packMascot('ancrage', tile('var(--ar-tile-teal)'), 'Grounding', isSleep);
+    }
+    if (role.includes('sélecteur') || role.includes('selecteur') || role.includes('selector') || role.includes('a/b') || role.includes('visuel') || role.includes('visual')) {
+      return packMascot('visuel_ab', tile('var(--ar-tile-silver)'), 'Visual A/B', isSleep);
+    }
+    if (role.includes('fusion') || role.includes('finale') || role.includes('champion') || role.includes('demi-finaliste') || role.includes('semifinal') || role.includes('synth')) {
+      return packMascot('fusionneur', tile('var(--ar-tile-cyan)'), 'Synthesizer', isSleep);
+    }
+    if (
+      role.includes('architect') ||
+      role.includes('code') ||
+      role.includes('backend') ||
+      role.includes('sqlite') ||
+      role.includes('engine') ||
+      role.includes('pipeline') ||
+      role.includes('engineer')
+    ) {
+      return packMascot('codeur', tile('var(--ar-tile-indigo)'), 'Architecture', isSleep);
+    }
+    if (role.includes('motion') || role.includes('design') || role.includes('ressort') || role.includes('spring') || role.includes('ui') || role.includes('craft')) {
+      return packMascot('designer', tile('var(--ar-tile-mint)'), 'Design', isSleep);
+    }
+    const pool = [
+      { key: 'codeur', tile: 'var(--ar-tile-indigo)', shortRole: 'Specialist' },
+      { key: 'designer', tile: 'var(--ar-tile-mint)', shortRole: 'Designer' },
+      { key: 'ancrage', tile: 'var(--ar-tile-teal)', shortRole: 'Researcher' },
+      { key: 'visuel_ab', tile: 'var(--ar-tile-silver)', shortRole: 'Evaluator' },
+      { key: 'studios', tile: 'var(--ar-tile-honey)', shortRole: 'Scout' },
+    ];
+    const pick = pool[strHash(String(ag?.id || ag?.role || '')) % pool.length];
+    return packMascot(pick.key, tile(pick.tile), pick.shortRole, isSleep);
+  }
+
+  function cleanJudgeTitle(raw) {
+    const low = String(raw || '').toLowerCase();
+    if (low.includes('benchmark') && (low.includes('diable') || low.includes('avocat') || low.includes('devil') || low.includes('advocate'))) {
+      return "World Benchmark & Devil's Advocate";
+    }
+    if (low.includes('diable') || low.includes('avocat') || low.includes('devil') || low.includes('advocate')) return "Devil's Advocate";
+    if (low.includes('full jury') || low.includes('comprehensive')) return 'Full Jury Judge';
+    if (low.includes('design') || low.includes('qualit') || low.includes('skill')) return 'Design & Skills Judge';
+    if (low.includes('benchmark') || low.includes('mondial') || low.includes('world')) return 'World Benchmark Judge';
+    if (low.includes('engineer') && (low.includes('proof') || low.includes('judge'))) return 'Engineering & Proof Judge';
+    if (low.includes('tech') || low.includes('preuve') || low.includes('proof')) return 'Technical & Proof Judge';
+    return String(raw || 'Judge').replace(/^R\d+\s*·\s*/i, '').trim();
+  }
+
+  function shortAgentName(role) {
+    const raw = String(role || 'Agent');
+    const low = raw.toLowerCase();
+    if (low.includes('détecteur') || low.includes('routeur') || low.includes('router') || low.includes('studios')) return 'Studios';
+    if (low.includes('chef d') || low.includes('orchestr')) return 'Lead';
+    if (low.includes('directeur') || low.includes('director')) return 'Director';
+    if (low.includes('ancrage') || low.includes('ground')) return 'Grounding';
+    if (low.includes('architecte') || low.includes('architect')) return 'Architect';
+    if (low.includes('motion') || low.includes('ressort') || low.includes('spring')) return 'Motion';
+    if (low.includes('affûteur') || low.includes('affuteur') || low.includes('sharpen')) return 'Sharpen';
+    if (low.includes('group synth') || low.includes('wave synth')) {
+      const gm = raw.match(/\bG(\d+)\b/i) || raw.match(/(\d+)/);
+      return gm ? `Group ${gm[1]}` : 'Group';
+    }
+    if (low.includes('demi-finaliste') || low.includes('semifinal')) {
+      const wm = raw.match(/(\d+)/);
+      return wm ? `Wave ${wm[1]}` : 'Wave';
+    }
+    if (low.includes('fusionneur') || low.includes('synthesiz') || low.includes('grande finale') || low.includes('grand finale')) return 'Champion';
+    if (low.includes('sélecteur') || low.includes('selecteur') || low.includes('selector') || low.includes('visual a/b')) return 'Visual A/B';
+    if (low.includes('full jury') || low.includes('comprehensive')) return 'Full Jury';
+    if (low.includes('juge technique') || low.includes('technical') || (low.includes('engineer') && low.includes('proof'))) return 'Tech Judge';
+    if (low.includes('avocat du diable') || low.includes('devil') || low.includes('advocate')) return 'Advocate';
+    if (low.includes('benchmark mondial') || low.includes('world benchmark')) return 'World';
+    if (low.includes('juge qualite') || low.includes('juge qualité') || low.includes('juge design') || low.includes('design judge')) return 'Design';
+    const s = raw
+      .replace(/^R\d+\s*·\s*/i, '')
+      .replace(/^[VW]\d+\s*·\s*/i, '')
+      .replace(/\(.*?\)/g, '')
+      .trim();
+    const words = s.split(/\s+/).filter((w) => !['·', '&', '-', ':'].includes(w));
+    if (words.length === 0) return 'Agent';
+    if (words[0].length >= 11) return words[0].slice(0, 13);
+    const two = words.slice(0, 2).join(' ').trim();
+    return two.length <= 15 ? two : words[0];
+  }
+
+  function isJudgeAgent(ag) {
+    const s = String(ag?.stage_id || '').toLowerCase();
+    const raw = String(ag?.raw_stage || '').toLowerCase();
+    const r = String(ag?.role || '').toLowerCase();
+    if (
+      raw.includes('compete') ||
+      raw.includes('semi') ||
+      raw.includes('synth') ||
+      raw.includes('improve') ||
+      raw.includes('director') ||
+      raw.includes('grounding') ||
+      s === 's2_tournoi' ||
+      s === 'v4_2_tournoi' ||
+      r.includes('improver') ||
+      /^[vw]\d+\s*·/.test(r)
+    ) {
+      return false;
+    }
+    return (
+      s.includes('jury') ||
+      s.includes('audit') ||
+      raw.includes('judge') ||
+      r.includes('juge') ||
+      r.includes('judge') ||
+      r.includes('avocat du diable') ||
+      r.includes('devil') ||
+      r.includes('advocate')
+    );
+  }
+
+  function isAgentActivelyRunning(ag, snap) {
+    if (!ag) return false;
+    if (snap?.status === 'cancelled') return false;
+    return ag.status === 'running';
+  }
+
+  // An agent is awake ONLY while actively running; finished, paused, cancelled, or waiting agents sleep cozily!
+  function isAgentSleeping(ag, snap) {
+    return !isAgentActivelyRunning(ag, snap);
+  }
+
+  function classifyMemberStatus(ag, snap) {
+    if (!ag || typeof ag !== 'object') return 'pending';
+    if (isAgentActivelyRunning(ag, snap)) return 'active';
+    if (Boolean(ag.is_historical)) return 'inactive';
+    if (ag.status !== 'pending') return 'done';
+    return 'pending';
+  }
+
+  const CAP_LABEL_MAP = {
+    proof_cap_80: 'Concrete proof cap (80 max)',
+    visual_proof_cap_80: 'Visual proof cap (80 max)',
+    benchmark_cap_80: 'World benchmark cap (80 max)',
+    anti_pattern_cap_75: 'Anti-pattern cap (75 max)',
+    static_syntax_cap_75: 'Static syntax cap (75 max)',
+    animation_fluidity_cap_75: 'Animation fluidity cap (75 max)',
+  };
+
+  function stripLongDashes(s) {
+    return String(s == null ? '' : s)
+      .replace(/(\d)\s*[\u2013\u2014]\s*(\d)/g, '$1-$2')
+      .replace(/\s*[\u2013\u2014]\s*/g, ': ');
+  }
+
+  function cleanTextList(arr) {
+    return Array.isArray(arr)
+      ? arr.map((x) => stripLongDashes(String(x || '').trim())).filter(Boolean)
+      : [];
+  }
+
+  function formatCapLabel(code) {
+    const k = String(code || '').trim();
+    return CAP_LABEL_MAP[k] || stripLongDashes(k.replace(/_/g, ' '));
+  }
+
+  function isVerdictApproved(v) {
+    return /^APPROVE/i.test(String(v?.verdict || '').trim());
+  }
+
+  function verdictTone(v, target) {
+    const sc = Number(v?.score ?? 0);
+    const issues = cleanTextList(v?.blocking_issues);
+    if (sc >= target || (isVerdictApproved(v) && issues.length === 0)) return 'ok';
+    return sc >= 78 ? 'warn' : 'bad';
+  }
+
+  function aggregateVerdictsTone(score, verdicts, target) {
+    if (score == null) return 'empty';
+    const list = Array.isArray(verdicts) ? verdicts : [];
+    const hasBlockers = list.some((v) => cleanTextList(v?.blocking_issues).length > 0);
+    const allApproved = list.length > 0 && list.every((v) => isVerdictApproved(v));
+    if (score >= target || (allApproved && !hasBlockers)) return 'ok';
+    return score >= 78 ? 'warn' : 'bad';
+  }
+
+  function extractRoundNum(label) {
+    const m = String(label || '').match(/^\s*R(\d+)\b/i);
+    return m ? Number(m[1]) : null;
+  }
+
+  function judgeFamily(label) {
+    const s = String(label || '').toLowerCase();
+    if (s.includes('benchmark') && /diable|avocat|devil|advocate/.test(s)) return 'world_advocate';
+    if (/diable|avocat|devil|advocate/.test(s)) return 'advocate';
+    if (/mondial|world|benchmark/.test(s)) return 'world';
+    if (/design|qualit|skill/.test(s)) return 'design';
+    if (/engineer|tech|preuve|proof/.test(s)) return 'tech';
+    if (/full\s+jury|comprehensive/.test(s)) return 'full';
+    return '';
+  }
+
+  function matchVerdictForJudgeAgent(ag, snap) {
+    const verdicts = Array.isArray(snap?.verdicts) ? snap.verdicts : [];
+    if (!ag || !isJudgeAgent(ag) || verdicts.length === 0) return null;
+    const agRound = extractRoundNum(ag.role);
+    const sameRound = (v) => {
+      const vRound = extractRoundNum(v?.judge);
+      return agRound == null || vRound == null || agRound === vRound;
+    };
+    const pool = verdicts.filter(sameRound);
+    if (pool.length === 0) return null;
+    if (ag.conversation_id) {
+      const byCid = pool.find((v) => v.conversation_id && v.conversation_id === ag.conversation_id);
+      if (byCid) return byCid;
+    }
+    const agTitle = cleanJudgeTitle(ag.role).toLowerCase();
+    const byTitle = pool.find((v) => cleanJudgeTitle(v.judge).toLowerCase() === agTitle);
+    if (byTitle) return byTitle;
+    const fam = judgeFamily(ag.role);
+    if (fam) {
+      const byFam = pool.find((v) => {
+        const vf = judgeFamily(v.judge);
+        return vf === fam || (fam === 'world' && vf === 'world_advocate') || (fam === 'world_advocate' && vf === 'world');
+      });
+      if (byFam) return byFam;
+    }
+    return pool.length === 1 && verdicts.length === 1 ? pool[0] : null;
+  }
+
+  function plainVerdictTagline(v, target) {
+    const sc = Number(v.score || 0);
+    const issues = cleanTextList(v.blocking_issues);
+    const minor = cleanTextList(v.minor_polish_issues);
+    const caps = cleanTextList(v.caps_applied);
+    const approved = (isVerdictApproved(v) || sc >= target) && issues.length === 0;
+
+    if (caps.length > 0) {
+      return `Cap applied · ${issues.length > 0 ? `${issues.length} issue${issues.length > 1 ? 's' : ''} to fix` : 'revision requested'}`;
+    }
+    if (issues.length > 0) {
+      return `${issues.length} blocking issue${issues.length > 1 ? 's' : ''} to fix`;
+    }
+    if (approved) {
+      if (minor.length > 0) {
+        return `Approved · 0 blockers · ${minor.length} polish suggestion${minor.length > 1 ? 's' : ''}`;
+      }
+      return 'Approved · All checks passed';
+    }
+    if (minor.length > 0) {
+      return `Nearly approved · ${minor.length} polish item${minor.length > 1 ? 's' : ''} left`;
+    }
+    return sc >= target ? 'Approved by judge' : 'Polish requested before approval';
+  }
+
+  function plainVerdictSummary(v, target) {
+    const raw = stripLongDashes(String(v.verdict_summary || v.verdict_fr || v.verdict || ''))
+      .replace(/^(APPROVE|REVISE|REJECT)\s*:\s*/i, '')
+      .replace(/\b(?:sous\s+le\s+)?seuil\s+\d{2,3}(?:\/100)?\s*[·:,-]?\s*/gi, '')
+      .trim();
+    if (raw && raw.length >= 12 && !/^(APPROVE|REVISE|REJECT)\.?$/i.test(raw)) {
+      return raw;
+    }
+    return plainVerdictTagline(v, target) + '.';
+  }
+
+  function explainAgentMessage(ag, snap) {
+    if (isJudgeAgent(ag)) {
+      const matched = matchVerdictForJudgeAgent(ag, snap);
+      if (matched) return plainVerdictSummary(matched, snap?.target_score || 93);
+    }
+    const detail = String(ag.detail_fr || '').trim();
+    const summary = String(ag.summary_fr || '').trim();
+    const liveAct = String(ag.live_action_fr || '').trim();
+    const looksRawPathOrCmd = (s) =>
+      /^[A-Za-z]:\\/.test(s) ||
+      /^\/[a-z]/i.test(s) ||
+      /^(Build\s*&\s*Typecheck|npm run|python |node )/i.test(s);
+    const isGenericWorking = (s) => ag.status !== 'running' && /^(Working|En cours de travail)$/i.test(s);
+    const chosen =
+      liveAct ||
+      (!looksRawPathOrCmd(detail) && !isGenericWorking(detail) && detail ? detail : '') ||
+      (!looksRawPathOrCmd(summary) && summary ? summary : '') ||
+      (!isGenericWorking(detail) ? detail : '') ||
+      summary;
+    if (!chosen) return 'Completed its stage and handed off results.';
+    const clean = chosen
+      .replace(/^\[ARENA_TAG[^\]]*\]\s*/i, '')
+      .replace(/^(APPROVE|REVISE|REJECT)\s*:\s*/i, '')
+      .trim();
+    return clean.length > 210 ? clean.slice(0, 209) + '…' : clean;
+  }
+
+  function describeAgentRoleSimple(ag, snap) {
+    const role = String(ag?.role || '');
+    const low = role.toLowerCase();
+    const st = String(ag?.stage_id || '').toLowerCase();
+    if (ag?.id === 'live_lead' || low.includes('chef d') || low.includes('orchestr')) {
+      return 'Coordinates your request, selects the right tools, and dispatches sub-agents as needed.';
+    }
+    if (low.includes('diable') || low.includes('avocat') || low.includes('devil') || low.includes('advocate')) {
+      return 'Actively hunts for visual defects, edge-case bugs, and omissions before final delivery.';
+    }
+    if ((low.includes('juge') || low.includes('judge')) && (low.includes('design') || low.includes('qualit') || low.includes('skill'))) {
+      return 'Audits visual craft, typography, legibility, and domain best practices.';
+    }
+    if (low.includes('benchmark') || low.includes('mondial') || low.includes('world')) {
+      return 'Benchmarks the final output against world-class bars (Apple, Linear, top studios).';
+    }
+    if (low.includes('juge') || low.includes('judge')) {
+      return 'Runs technical checks and verifies concrete proofs (tests, captures, zero errors).';
+    }
+    if (low.includes('routeur') || low.includes('router') || low.includes('détecteur') || low.includes('studios')) {
+      return 'Analyzes the brief, checks available memory, and activates only relevant skills.';
+    }
+    if (low.includes('ancrage') || low.includes('ground') || low.includes('référence') || low.includes('reference')) {
+      return 'Collects verified real-world references (UI screens, motion curves, current docs) before building.';
+    }
+    if (low.includes('architect') || low.includes('directeur') || low.includes('director') || low.includes('affûteur') || low.includes('sharpen')) {
+      return 'Sharpens the objective and defines the master plan plus parallel specialist tracks.';
+    }
+    if (low.includes('fusion') || low.includes('synth') || low.includes('champion') || low.includes('finale')) {
+      return 'Fuses the strongest breakthroughs from competing tracks into one cohesive Champion.';
+    }
+    if (low.includes('demi-finaliste') || low.includes('semifinal')) {
+      return 'Synthesizes tracks in its wave and keeps only the strongest breakthroughs.';
+    }
+    if (low.includes('sélecteur') || low.includes('selector') || low.includes('a/b')) {
+      return 'Compares rendered visual variants on real pixels and picks the clearest direction.';
+    }
+    if (st.includes('tournoi')) {
+      const det = explainAgentMessage(ag, snap);
+      return det && det.length > 16 && !det.startsWith('Generate ')
+        ? det
+        : `Explores the "${role}" approach in parallel to strengthen the final deliverable.`;
+    }
+    return explainAgentMessage(ag, snap);
+  }
+
+  function openAgentOrFallback(ag, inlineBox) {
+    if (!ag) return;
+    if (inlineBox) {
+      const wasHidden = inlineBox.classList.contains('hidden');
+      inlineBox.classList.toggle('hidden', !wasHidden);
+      if (wasHidden) {
+        inlineBox.innerHTML = '<div class="card-sub" style="padding-top:6px">Loading summary…</div>';
+        hydrateInlinePreview(ag, inlineBox);
+      }
+      return;
+    }
+    // Clicking the sub-agent card ALWAYS toggles the compact plain-English summary (never jumps away to chat!)
+    state.openAgentId = state.openAgentId === ag.id ? null : ag.id;
+    state.lastGroupsHtml = '';
+    state.lastMembersHtml = '';
+    renderAgentGroups(state.snap);
+    renderMembersTab(state.snap);
+  }
+
+  async function hydrateInlinePreview(ag, container) {
+    if (!container || !state.snap) return;
+    const mission = describeAgentRoleSimple(ag, state.snap);
+    const memberStatus = classifyMemberStatus(ag, state.snap);
+    const statusLabel = memberStatus === 'active'
+      ? 'Live now'
+      : ag.status === 'error'
+        ? ag.stalled
+          ? 'Stalled'
+          : 'Isolated error'
+        : state.snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running')
+          ? 'Cancelled'
+          : memberStatus === 'inactive'
+            ? 'Inactive'
+            : ag.status === 'paused'
+              ? 'Idle'
+              : ag.recovered_from_stall && ag.status === 'done'
+                ? 'Done · Recovered'
+                : 'Done';
+    const clkPart = agentClock(ag) ? ` · ${agentClock(ag)}` : '';
+    const durPart = ag.duration_s ? ` · ${Math.round(ag.duration_s)}s` : '';
+    const hasNative = Boolean(ag.conversation_id && window.ArenaBridge.canOpenNativeConversation());
+    const footHtml = `
+      <div class="drawer-foot">
+        <span class="tnum">${esc(statusLabel)}${esc(clkPart)}${esc(durPart)}</span>
+        ${hasNative ? `<button type="button" class="row-link-btn" style="margin:0" data-open-native-agent="${esc(ag.conversation_id)}">Open chat</button>` : ''}
+      </div>
+    `;
+
+    // Instant first paint with the clean summary (zero empty flicker)
+    const tok = String(++state.previewSeq);
+    const rid = state.snap.run_id;
+    container.dataset.previewToken = tok;
+    container.innerHTML = `<p class="drawer-mission">${esc(mission)}</p>${footHtml}`;
+
+    const cacheKey = `${rid}|${ag.id}|${ag.conversation_id || ''}`;
+    let chat = state.chatCache.get(cacheKey);
+    if (!chat) {
+      try {
+        chat = await window.ArenaBridge.getChat(rid, ag.id, ag.conversation_id || '');
+        if (ag.status !== 'running') {
+          if (state.chatCache.size >= 40) {
+            const oldestKey = state.chatCache.keys().next().value;
+            if (oldestKey !== undefined) state.chatCache.delete(oldestKey);
+          }
+          state.chatCache.set(cacheKey, chat);
+        }
+      } catch {
+        chat = { events: [] };
+      }
+    }
+
+    if (!container.isConnected || container.dataset.previewToken !== tok || state.runId !== rid) {
+      return;
+    }
+
+    const noiseTitles = new Set([
+      'Tool result received',
+      'Agent response',
+      'Step',
+      "Résultat d'outil reçu",
+      "Réponse de l'agent",
+      'Étape',
+    ]);
+    const evs = (chat?.events || []).filter(
+      (e) => e && e.title && !noiseTitles.has(String(e.title).trim()) && !String(e.title).startsWith('The following is')
+    );
+    const uniqueSteps = [];
+    for (const e of evs) {
+      const label = String(e.title).trim();
+      if (!label || uniqueSteps.includes(label)) continue;
+      uniqueSteps.push(label);
+    }
+    const bullets = uniqueSteps.slice(-3);
+    const bulletsHtml = bullets.length
+      ? `<ul class="drawer-bullets">${bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>`
+      : '';
+
+    container.innerHTML = `<p class="drawer-mission">${esc(mission)}</p>${bulletsHtml}${footHtml}`;
+  }
+
+  const graphCtrl = window.ArenaGraph
+    ? window.ArenaGraph.create({
+        getMascot: mascotForAgent,
+        shortName: shortAgentName,
+        isSleeping: isAgentSleeping,
+        explainMessage: explainAgentMessage,
+        onHideInactiveChange: (val) => {
+          updateUserPrefs({ hideInactive: Boolean(val) });
+        },
+        onGraphViewChange: (val) => {
+          updateUserPrefs({ graphView: val === 'network' ? 'network' : 'steps' });
+        },
+        onOpenAgentChat: (ag, peekEl) => {
+          if (ag?.conversation_id && window.ArenaBridge.canOpenNativeConversation()) {
+            window.ArenaBridge.openNativeConversation(ag.conversation_id);
+            return;
+          }
+          openAgentOrFallback(ag, peekEl);
+        },
+      })
+    : null;
+
+  function applySyncedPrefs(prefs, forceRemote = false) {
+    if (!prefs || typeof prefs !== 'object') return;
+    const remoteTs = Number(prefs.updatedAt || 0);
+    if (!forceRemote && remoteTs < state.prefsUpdatedAt) return;
+    if (remoteTs > state.prefsUpdatedAt) state.prefsUpdatedAt = remoteTs;
+
+    let subsChanged = false;
+    if (typeof prefs.showSubagents === 'boolean' && state.showSubagents !== prefs.showSubagents) {
+      state.showSubagents = prefs.showSubagents;
+      subsChanged = true;
+    }
+    if (typeof prefs.hideInactive === 'boolean' && state.hideInactive !== prefs.hideInactive) {
+      state.hideInactive = prefs.hideInactive;
+      if (graphCtrl?.setHideInactive) graphCtrl.setHideInactive(state.hideInactive);
+    }
+    const nextView = prefs.graphView === 'network' ? 'network' : prefs.graphView === 'steps' ? 'steps' : null;
+    if (nextView && state.graphView !== nextView) {
+      state.graphView = nextView;
+      if (graphCtrl?.setViewMode) graphCtrl.setViewMode(state.graphView);
+    }
+
+    writeLocalPrefs({
+      showSubagents: state.showSubagents,
+      hideInactive: state.hideInactive,
+      graphView: state.graphView,
+      updatedAt: state.prefsUpdatedAt,
+    });
+
+    if (state.snap && subsChanged) {
+      state.lastGroupsHtml = '';
+      renderAgentGroups(state.snap);
+    }
+  }
+
+  function updateUserPrefs(patch = {}) {
+    const now = Math.max(Date.now(), state.prefsUpdatedAt + 1);
+    state.prefsUpdatedAt = now;
+    if (typeof patch.showSubagents === 'boolean') state.showSubagents = patch.showSubagents;
+    if (typeof patch.hideInactive === 'boolean') {
+      state.hideInactive = patch.hideInactive;
+      if (graphCtrl?.setHideInactive) graphCtrl.setHideInactive(state.hideInactive);
+    }
+    if (patch.graphView === 'steps' || patch.graphView === 'network') {
+      state.graphView = patch.graphView;
+      if (graphCtrl?.setViewMode) graphCtrl.setViewMode(state.graphView);
+    }
+    writeLocalPrefs({
+      showSubagents: state.showSubagents,
+      hideInactive: state.hideInactive,
+      graphView: state.graphView,
+      updatedAt: now,
+    });
+    if (typeof window.ArenaBridge?.setPrefs === 'function') {
+      const reqTs = now;
+      window.ArenaBridge
+        .setPrefs(patch)
+        .then((saved) => {
+          if (state.prefsUpdatedAt === reqTs && saved && Number(saved.updatedAt || 0) > state.prefsUpdatedAt) {
+            state.prefsUpdatedAt = Number(saved.updatedAt);
+            writeLocalPrefs(saved);
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function updateTabIndicator(instant = false) {
+    const ind = $('tabIndicator');
+    const nav = document.querySelector('.tabs');
+    const activeTab = document.querySelector('.tab[aria-selected="true"]');
+    if (!ind || !nav || !activeTab) return;
+    const navRect = nav.getBoundingClientRect();
+    const tabRect = activeTab.getBoundingClientRect();
+    const w = tabRect.width > 0 ? tabRect.width : activeTab.offsetWidth;
+    if (w <= 0) return;
+    const x = tabRect.width > 0 ? tabRect.left - navRect.left + nav.scrollLeft : activeTab.offsetLeft;
+    const transformVal = `translate3d(${x.toFixed(2)}px, 0, 0) scaleX(${(w / 100).toFixed(4)})`;
+    const snapNow = instant || !ind.classList.contains('is-ready');
+    if (snapNow) {
+      ind.classList.add('no-anim');
+      ind.style.transform = transformVal;
+      ind.classList.add('is-ready');
+      void ind.offsetWidth;
+      ind.classList.remove('no-anim');
+    } else {
+      ind.style.transform = transformVal;
+      ind.classList.add('is-ready');
+    }
+  }
+
+  // Pause 30fps VP9-alpha mascot videos inside hidden tabs, closed Dynamic Island, or non-current crossfade layers
+  function syncVisibleVideos() {
+    const appVisible = !$('appShell')?.classList.contains('hidden');
+    const islandOpen = Boolean($('focusIslandShell')?.classList.contains('is-open'));
+    document.querySelectorAll('video').forEach((v) => {
+      const inIsland = Boolean(v.closest('#focusIslandShell'));
+      const panel = v.closest('.panel');
+      let isVisible = false;
+      if (appVisible) {
+        if (inIsland) {
+          if (islandOpen) {
+            const xfLayer = v.closest('.xf-layer');
+            isVisible = !xfLayer || xfLayer.classList.contains('is-current');
+          }
+        } else {
+          isVisible = !panel || panel.classList.contains('is-active');
+        }
+      }
+      if (isVisible) {
+        if (v.paused) v.play().catch(() => {});
+      } else if (!v.paused) {
+        v.pause();
+      }
+    });
+  }
+
+  function animateScoreNumber(el, targetScore) {
+    if (!el || targetScore == null) return;
+    const end = Math.round(Number(targetScore));
+    if (!Number.isFinite(end)) return;
+    const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || state.lastAnimatedScore === end) {
+      el.textContent = String(end);
+      state.lastAnimatedScore = end;
+      return;
+    }
+    const start = Number.isFinite(state.lastAnimatedScore) ? state.lastAnimatedScore : Math.max(0, end - 24);
+    state.lastAnimatedScore = end;
+    const dur = 366;
+    const t0 = performance.now();
+    const tick = (now) => {
+      const t = Math.min(1, (now - t0) / dur);
+      const eased = 1 - Math.pow(1 - t, 3);
+      el.textContent = String(Math.round(start + (end - start) * eased));
+      if (t < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  function setTab(name) {
+    state.tab = name;
+    let activeBtn = null;
+    document.querySelectorAll('.tab').forEach((b) => {
+      const selected = b.dataset.tab === name;
+      b.setAttribute('aria-selected', String(selected));
+      b.tabIndex = selected ? 0 : -1;
+      if (selected) activeBtn = b;
+    });
+    document.querySelectorAll('.panel').forEach((p) => {
+      p.classList.toggle('is-active', p.id === `panel-${name}`);
+    });
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      activeBtn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: reduced ? 'auto' : 'smooth' });
+    }
+    requestAnimationFrame(() => {
+      updateTabIndicator(false);
+      syncVisibleVideos();
+    });
+    if (name === 'members' && state.snap) {
+      renderMembersTab(state.snap);
+    }
+    if (name === 'graph' && graphCtrl && state.snap) {
+      requestAnimationFrame(() => graphCtrl.resize());
+    }
+    if (name === 'jury' && state.snap) {
+      requestAnimationFrame(() => renderJury(state.snap));
+    }
+  }
+
+  function closeLightbox(restoreFocus = true) {
+    const lb = $('lightbox');
+    const wasOpen = Boolean(lb?.classList.contains('is-open'));
+    lb?.classList.remove('is-open');
+    if (restoreFocus && wasOpen && state.lastLightboxTrigger?.isConnected) {
+      state.lastLightboxTrigger.focus();
+    }
+    state.lastLightboxTrigger = null;
+  }
+
+  function resetRunScopedState(nextRunId = null) {
+    state.runId = nextRunId;
+    state.lastEtag = '';
+    state.lastGoalSig = '';
+    state.lastGroupsHtml = '';
+    state.lastGroupsStructSig = '';
+    state.lastMembersHtml = '';
+    state.lastMembersStructSig = '';
+    state.lastJuryHistorySig = '';
+    state.lastArtsSig = '';
+    state.juryRenderSeq += 1;
+    state.previewSeq += 1;
+    state.tasksOpen = null;
+    state.overviewFilter = 'all';
+    state.overviewGroupsOpen = {};
+    state.juryHistoryOpen = false;
+    state.juryHistoryRunOpen = {};
+    state.openAgentId = null;
+    state.openJudgeIdx = null;
+    state.focusAgent = null;
+    state.displayedFocusAgent = null;
+    state.displayedFocusPayload = null;
+    state.focusPointerInside = false;
+    state.focusViaPointer = false;
+    setFocusIslandExpanded(false, { instantTitle: true });
+    focusScheduler.reset();
+    state.comparePct = 50;
+    state.lastAnimatedScore = null;
+    state.chatCache.clear();
+    setGoalCardOpen(false);
+    if (graphCtrl?.reset) graphCtrl.reset();
+    else if (graphCtrl?.setScopeMode) graphCtrl.setScopeMode('current');
+    closeLightbox(false);
+  }
+
+  function isNewLaunchTransition(prevSnap, nextSnap) {
+    if (!prevSnap || !nextSnap || prevSnap.run_id !== nextSnap.run_id) return false;
+    if (prevSnap.latest_run_id && nextSnap.latest_run_id && prevSnap.latest_run_id !== nextSnap.latest_run_id) {
+      return true;
+    }
+    if (!prevSnap.jury_pending_new_run && Boolean(nextSnap.jury_pending_new_run)) {
+      return true;
+    }
+    if (prevSnap.current_run_jury_done !== false && nextSnap.current_run_jury_done === false) {
+      return true;
+    }
+    return prevSnap.status === 'cancelled' && nextSnap.status === 'running';
+  }
+
+  function setGoalCardOpen(open) {
+    const isOpen = Boolean(open);
+    const shell = $('goalCardShell');
+    const el = $('goalCard');
+    if (shell) {
+      shell.classList.toggle('is-open', isOpen);
+      shell.setAttribute('aria-hidden', String(!isOpen));
+      shell.inert = !isOpen;
+    } else if (el) {
+      el.classList.toggle('hidden', !isOpen);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 1A: SINGLE-SURFACE APPLE DYNAMIC ISLAND BELOW TABS
+  // Single elevated capsule morphs on hover/focus with instant 0ms collapse
+  // on pointerleave, simultaneous dual-layer crossfade, and dwell coalescing.
+  // -------------------------------------------------------------------------
+  function buildFocusIslandPayload(snap) {
+    const stripDashes = (v) =>
+      typeof stripLongDashes === 'function'
+        ? stripLongDashes(v)
+        : String(v == null ? '' : v)
+            .replace(/(\d)\s*[\u2013\u2014]\s*(\d)/g, '$1-$2')
+            .replace(/\s*[\u2013\u2014]\s*/g, ': ');
+
+    const cleanCopy = (raw, maxLen = 220) => {
+      const s = stripDashes(String(raw || ''))
+        .replace(/^\[ARENA_TAG[^\]]*\]\s*/i, '')
+        .replace(/^(APPROVE|REVISE|REJECT)\s*:\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!s) return '';
+      if (s.length <= maxLen) return s;
+      const slice = s.slice(0, maxLen - 1);
+      const sp = slice.lastIndexOf(' ');
+      const cut = sp >= Math.floor(maxLen * 0.55) ? slice.slice(0, sp) : slice;
+      return `${cut.replace(/[\s,;:\-(["']+$/, '')}…`;
+    };
+
+    const looksRawPathOrCmd = (s) =>
+      /^[A-Za-z]:\\/.test(s) ||
+      /^\/[a-z]/i.test(s) ||
+      /^(Build\s*&\s*Typecheck|npm run|python |node )/i.test(s);
+
+    const isGenericAction = (s) =>
+      /^(Working|Working in background|En cours|En cours de travail|Orchestrator active in this conversation)\.?$/i.test(
+        String(s || '').trim()
+      );
+
+    const sameText = (a, b) => {
+      const na = String(a || '').toLowerCase().replace(/[….!?\s]+$/g, '').trim();
+      const nb = String(b || '').toLowerCase().replace(/[….!?\s]+$/g, '').trim();
+      return Boolean(na && nb && na === nb);
+    };
+
+    const allAgents = Array.isArray(snap?.agents) ? snap.agents.filter((a) => a && !a.is_planned) : [];
+    const runningAgents = snap?.status === 'cancelled' ? [] : allAgents.filter((a) => a.status === 'running');
+    const runningSubs = runningAgents.filter((a) => a.id !== 'live_lead' && a.raw_stage !== 'coordinator');
+
+    let activeAg = null;
+    if (runningSubs.length > 0) {
+      const allTimed = runningSubs.every((a) => a.updated_at && Number.isFinite(Date.parse(a.updated_at)));
+      if (allTimed && runningSubs.length > 1) {
+        activeAg = runningSubs.reduce((best, cur) =>
+          Date.parse(cur.updated_at) >= Date.parse(best.updated_at) ? cur : best
+        );
+      } else {
+        activeAg = runningSubs[runningSubs.length - 1];
+      }
+    } else {
+      activeAg = runningAgents[runningAgents.length - 1] || allAgents[0] || null;
+    }
+
+    const reportedActive = Number(snap?.live_bar?.active_agents_count || 0);
+    const isLive = Boolean(snap && snap.status !== 'cancelled' && (snap.status === 'running' || runningAgents.length > 0));
+    const activeCount =
+      snap?.status === 'cancelled'
+        ? 0
+        : runningAgents.length > 0
+          ? runningAgents.length
+          : isLive && reportedActive > 0
+            ? reportedActive
+            : 0;
+
+    const mascot = activeAg
+      ? typeof mascotForAgent === 'function'
+        ? mascotForAgent(activeAg, !isLive)
+        : { key: 'directeur', src: '', videoSrc: '', tile: 'var(--ar-tile-gold)', shortRole: 'Orchestrator' }
+      : typeof packMascot === 'function'
+        ? packMascot('directeur', 'var(--ar-tile-sleep)', 'Orchestrator', true)
+        : { key: 'directeur', src: '', videoSrc: '', tile: 'var(--ar-tile-sleep)', shortRole: 'Orchestrator' };
+
+    const isJudge = activeAg
+      ? typeof isJudgeAgent === 'function'
+        ? isJudgeAgent(activeAg)
+        : /jury|judge|juge|advocate|diable/i.test(`${activeAg.stage_id || ''} ${activeAg.raw_stage || ''} ${activeAg.role || ''}`)
+      : false;
+
+    const rawRole = activeAg ? String(activeAg.role || 'Orchestrator') : 'Orchestrator';
+    const roleLabel = cleanCopy(
+      activeAg ? (isJudge && typeof cleanJudgeTitle === 'function' ? cleanJudgeTitle(rawRole) : rawRole) : 'Orchestrator',
+      56
+    ) || 'Orchestrator';
+
+    const isCoordinator = Boolean(
+      !activeAg || activeAg.id === 'live_lead' || activeAg.raw_stage === 'coordinator' || /^orchestrator$/i.test(roleLabel)
+    );
+
+    let compactLabel = 'Orchestrator';
+    if (!isCoordinator && activeAg) {
+      compactLabel = cleanCopy(
+        typeof shortAgentName === 'function' ? shortAgentName(activeAg.role) : roleLabel.slice(0, 15),
+        18
+      ) || 'Agent';
+    }
+
+    // Resolve crisp human-readable stage name
+    let stageLabel = 'Idle';
+    if (snap?.status === 'cancelled') {
+      stageLabel = 'Cancelled';
+    } else if (isLive) {
+      if (!activeAg || isCoordinator) {
+        stageLabel = 'Live';
+      } else {
+        const rawSt = String(activeAg.raw_stage || '').toLowerCase();
+        const stId = String(activeAg.stage_id || '').toLowerCase();
+        const rLow = rawRole.toLowerCase();
+        if (rawSt.includes('improve') || rLow.includes('improver')) stageLabel = 'Revision';
+        else if (isJudge) stageLabel = 'Jury';
+        else if (rawSt.includes('stage_2_semi') || rLow.includes('group synth') || rLow.includes('semifinal') || rLow.includes('demi-finaliste')) {
+          stageLabel = 'Groups';
+        } else if (
+          rawSt.includes('stage_2_synth') ||
+          rawSt.includes('visual_ab') ||
+          stId === 's3_fusion_ab' ||
+          stId === 'v4_3_finale' ||
+          rLow.includes('champion') ||
+          rLow.includes('synthesiz')
+        ) {
+          stageLabel = 'Champion';
+        } else if (rawSt === 'subagent' || rawSt === 'subagent_pending') {
+          stageLabel = 'Sub-agent';
+        } else if (rawSt.includes('stage_2_compete') || stId === 's2_tournoi' || stId === 'v4_2_tournoi' || /^[wv]\d+\s*·/.test(rLow)) {
+          stageLabel = 'Tracks';
+        } else if (rawSt.includes('stage_1') || rawSt.includes('stage_0') || stId === 's1_director' || stId === 's0_init' || stId === 'v4_1_arch') {
+          stageLabel = 'Prep';
+        } else {
+          stageLabel = 'Active';
+        }
+      }
+    }
+
+    const metaParts = [roleLabel];
+    if (stageLabel && stageLabel.toLowerCase() !== roleLabel.toLowerCase()) {
+      metaParts.push(stageLabel);
+    }
+    if (isLive && activeCount > 0) {
+      metaParts.push(`${activeCount} active`);
+    }
+    const meta = metaParts.join(' · ');
+
+    const headlineFallback = cleanCopy(
+      typeof shortHeadline === 'function'
+        ? shortHeadline(snap)
+        : snap?.status === 'cancelled'
+          ? 'Run cancelled'
+          : snap?.live_bar?.headline_fr || (isLive ? 'Running…' : 'Idle'),
+      88
+    );
+
+    const rawLiveAct = cleanCopy(activeAg?.live_action_fr, 96);
+    const rawDetail = cleanCopy(activeAg?.detail_fr, 220);
+    const rawSummary = cleanCopy(activeAg?.summary_fr, 220);
+    const usableDetail = rawDetail && !looksRawPathOrCmd(rawDetail) ? rawDetail : '';
+    const usableSummary = rawSummary && !looksRawPathOrCmd(rawSummary) ? rawSummary : '';
+
+    // Bold current execution action (#focusTitle)
+    let title = '';
+    if (snap?.status === 'cancelled') {
+      title = 'Run cancelled';
+    } else if (rawLiveAct && !isGenericAction(rawLiveAct)) {
+      title = rawLiveAct;
+    } else if (usableDetail && !isGenericAction(usableDetail)) {
+      title = cleanCopy(usableDetail, 88);
+    } else if (rawLiveAct) {
+      title = rawLiveAct;
+    } else if (activeAg && typeof explainAgentMessage === 'function') {
+      title = cleanCopy(explainAgentMessage(activeAg, snap), 88);
+    } else if (usableSummary) {
+      title = cleanCopy(usableSummary, 88);
+    }
+    if (!title) {
+      title = headlineFallback || (isLive ? 'Working…' : 'Idle');
+    }
+
+    // Rich readable current work detail (#focusDetail) distinct from title whenever possible
+    const tasks = Array.isArray(snap?.tasks) ? snap.tasks : [];
+    const activeTask = tasks.find((t) => t && t.status === 'in_progress') || tasks.find((t) => t && t.status === 'pending') || null;
+    const taskCopy = cleanCopy(activeTask?.summary || activeTask?.title || '', 180);
+    const goalPending =
+      typeof isGoalCardPending === 'function' ? isGoalCardPending(snap?.goal_card) : Boolean(snap?.goal_card?.is_pending);
+    const goalSub = goalPending ? '' : cleanCopy(snap?.goal_card?.subtitle || snap?.goal_card?.title || '', 180);
+    const roleFallback =
+      activeAg && typeof describeAgentRoleSimple === 'function' ? cleanCopy(describeAgentRoleSimple(activeAg, snap), 180) : '';
+
+    const detailCandidates = [
+      usableDetail && !isGenericAction(usableDetail) ? usableDetail : '',
+      usableSummary && !isGenericAction(usableSummary) ? usableSummary : '',
+      rawLiveAct && !isGenericAction(rawLiveAct) ? rawLiveAct : '',
+      taskCopy,
+      goalSub,
+      headlineFallback,
+      roleFallback,
+      usableDetail,
+      usableSummary,
+    ];
+    let detail = '';
+    for (const cand of detailCandidates) {
+      if (cand && !sameText(cand, title)) {
+        detail = cand;
+        break;
+      }
+    }
+    if (!detail) {
+      detail = usableDetail || usableSummary || rawLiveAct || headlineFallback || (isLive ? 'Executing assigned work.' : 'Idle');
+    }
+
+    const clockSource =
+      activeAg?.updated_at || snap?.live_bar?.updated_at || activeAg?.started_at || snap?.live_bar?.started_at || '';
+    const elapsedVal = Number(snap?.live_bar?.elapsed_s ?? activeAg?.duration_s ?? 0);
+    const clockFromTs = typeof formatClockHHMM === 'function' ? formatClockHHMM(clockSource) : '';
+    const clockFromElapsed =
+      elapsedVal > 0
+        ? typeof formatMMSS === 'function'
+          ? formatMMSS(elapsedVal)
+          : `${Math.floor(elapsedVal / 60)}:${String(Math.floor(elapsedVal % 60)).padStart(2, '0')}`
+        : '';
+    const clock = clockFromTs || clockFromElapsed;
+
+    const compactCountText = activeCount > 1 ? `+${activeCount - 1}` : '';
+    const activeBadgeText = activeCount > 1 ? `· ${activeCount} active` : '';
+    const agentId = activeAg ? String(activeAg.id || '') : '';
+    const agentKey = activeAg ? String(activeAg.id || activeAg.conversation_id || activeAg.role || '') : '';
+    const mediaSig = `${mascot.videoSrc || mascot.src || ''}|${mascot.key || ''}|${mascot.tile || ''}`;
+    const ariaLabel = activeAg
+      ? activeAg.conversation_id
+        ? `Open ${roleLabel} chat`
+        : `View ${roleLabel} details`
+      : 'Open active agent chat';
+
+    const actionTitle = title;
+    const signature = [
+      isLive ? '1' : '0',
+      agentKey,
+      mediaSig,
+      compactLabel,
+      String(activeCount),
+      actionTitle,
+      meta,
+      detail,
+    ].join('|');
+
+    return {
+      isLive,
+      agent: activeAg,
+      agentId,
+      agentKey,
+      role: roleLabel,
+      stage: stageLabel,
+      mascot,
+      mediaSig,
+      compactLabel,
+      activeCount,
+      compactCountText,
+      activeBadgeText,
+      actionTitle,
+      title: actionTitle,
+      meta,
+      detail,
+      clock,
+      ariaLabel,
+      signature,
+    };
+  }
+
+  function createFocusCrossfadeScheduler(opts = {}) {
+    const rawDwell = opts.dwellMs === undefined ? 850 : Number(opts.dwellMs);
+    const dwellMs = Number.isFinite(rawDwell) && rawDwell >= 0 ? rawDwell : 850;
+    const rawHover = opts.hoverDwellMs === undefined ? 1800 : Number(opts.hoverDwellMs);
+    const hoverDwellMs =
+      Number.isFinite(rawHover) && rawHover >= 0 ? Math.max(dwellMs, rawHover) : Math.max(dwellMs, 1800);
+    const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => Date.now();
+    const setTimer =
+      typeof opts.setTimer === 'function'
+        ? opts.setTimer
+        : typeof setTimeout === 'function'
+          ? (fn, ms) => setTimeout(fn, ms)
+          : () => 0;
+    const clearTimer =
+      typeof opts.clearTimer === 'function'
+        ? opts.clearTimer
+        : typeof clearTimeout === 'function'
+          ? (id) => clearTimeout(id)
+          : () => {};
+    const onCommit = typeof opts.onCommit === 'function' ? opts.onCommit : () => {};
+
+    let hasCommitted = false;
+    let hovered = false;
+    let committedPayload = null;
+    let committedSig = '';
+    let committedAgentKey = '';
+    let lastCommitAt = -Infinity;
+    let pendingPayload = null;
+    let pendingTimerId = null;
+    let pendingFireAt = 0;
+
+    const getSig = (p) => {
+      if (!p || typeof p !== 'object') return '';
+      if (typeof p.signature === 'string') return p.signature;
+      if (typeof p.sig === 'string') return p.sig;
+      return JSON.stringify([
+        p.agentKey || p.agentId || p.agent?.id || '',
+        p.actionTitle || p.title || '',
+        p.compactLabel || '',
+        p.meta || '',
+        p.detail || '',
+        p.activeCount ?? '',
+      ]);
+    };
+
+    const getAgentKey = (p) => {
+      if (!p || typeof p !== 'object') return '';
+      return String(p.agentKey || p.agentId || p.agent?.id || p.agent?.conversation_id || p.agent?.role || '');
+    };
+
+    const requiredDwellFor = (p) => {
+      const nextKey = getAgentKey(p);
+      const switchingAgent = Boolean(committedAgentKey && nextKey && nextKey !== committedAgentKey);
+      return hovered && switchingAgent ? hoverDwellMs : dwellMs;
+    };
+
+    const clearPendingTimer = () => {
+      if (pendingTimerId !== null) {
+        clearTimer(pendingTimerId);
+        pendingTimerId = null;
+        pendingFireAt = 0;
+      }
+    };
+
+    const emitCommit = (payload, instant, firstPaint) => {
+      const now = nowFn();
+      hasCommitted = true;
+      committedPayload = payload;
+      committedSig = getSig(payload);
+      committedAgentKey = getAgentKey(payload);
+      lastCommitAt = now;
+      onCommit(payload, { instant: Boolean(instant), firstPaint: Boolean(firstPaint) });
+    };
+
+    const flushPending = () => {
+      pendingTimerId = null;
+      pendingFireAt = 0;
+      const next = pendingPayload;
+      pendingPayload = null;
+      if (!next) return false;
+      const nextSig = getSig(next);
+      if (nextSig === committedSig) return false;
+      const now = nowFn();
+      const req = requiredDwellFor(next);
+      const remaining = lastCommitAt + req - now;
+      if (remaining > 1) {
+        pendingPayload = next;
+        pendingFireAt = lastCommitAt + req;
+        pendingTimerId = setTimer(flushPending, remaining);
+        return false;
+      }
+      emitCommit(next, false, false);
+      return true;
+    };
+
+    const reschedulePendingIfNeeded = () => {
+      if (!pendingPayload) return;
+      const now = nowFn();
+      const req = requiredDwellFor(pendingPayload);
+      const targetAt = lastCommitAt + req;
+      const remaining = targetAt - now;
+      if (remaining <= 0) {
+        clearPendingTimer();
+        const next = pendingPayload;
+        pendingPayload = null;
+        if (getSig(next) !== committedSig) {
+          emitCommit(next, false, false);
+        }
+        return;
+      }
+      if (pendingTimerId === null || pendingFireAt !== targetAt) {
+        clearPendingTimer();
+        pendingFireAt = targetAt;
+        pendingTimerId = setTimer(flushPending, remaining);
+      }
+    };
+
+    const push = (payload, pushOpts = {}) => {
+      if (!payload || typeof payload !== 'object') return false;
+      const nextSig = getSig(payload);
+
+      // First paint is always immediate
+      if (!hasCommitted) {
+        clearPendingTimer();
+        pendingPayload = null;
+        emitCommit(payload, true, true);
+        return true;
+      }
+
+      if (pushOpts.force) {
+        clearPendingTimer();
+        pendingPayload = null;
+        if (nextSig === committedSig && !pushOpts.instant) return false;
+        emitCommit(payload, Boolean(pushOpts.instant), false);
+        return true;
+      }
+
+      // If latest update matches currently displayed state, cancel any superseded pending transition
+      if (nextSig === committedSig) {
+        clearPendingTimer();
+        pendingPayload = null;
+        committedPayload = payload;
+        return false;
+      }
+
+      const now = nowFn();
+      const req = requiredDwellFor(payload);
+      const targetAt = lastCommitAt + req;
+      const remaining = targetAt - now;
+
+      if (remaining <= 0) {
+        clearPendingTimer();
+        pendingPayload = null;
+        emitCommit(payload, Boolean(pushOpts.instant), false);
+        return true;
+      }
+
+      // Coalesce rapid updates behind calm dwell window (always preserving the freshest payload)
+      pendingPayload = payload;
+      if (pendingTimerId === null || pendingFireAt !== targetAt) {
+        clearPendingTimer();
+        pendingFireAt = targetAt;
+        pendingTimerId = setTimer(flushPending, remaining);
+      }
+      return false;
+    };
+
+    const setHovered = (nextHovered) => {
+      const next = Boolean(nextHovered);
+      if (hovered === next) return;
+      hovered = next;
+      reschedulePendingIfNeeded();
+    };
+
+    const flush = () => {
+      clearPendingTimer();
+      const next = pendingPayload;
+      pendingPayload = null;
+      if (!next || getSig(next) === committedSig) return false;
+      emitCommit(next, false, false);
+      return true;
+    };
+
+    const cancel = () => {
+      clearPendingTimer();
+      pendingPayload = null;
+    };
+
+    const reset = () => {
+      clearPendingTimer();
+      hasCommitted = false;
+      committedPayload = null;
+      committedSig = '';
+      committedAgentKey = '';
+      lastCommitAt = -Infinity;
+      pendingPayload = null;
+    };
+
+    const getState = () => ({
+      hasCommitted,
+      hovered,
+      committedPayload,
+      pendingPayload,
+      lastCommitAt,
+    });
+
+    return {
+      push,
+      schedule: push,
+      update: push,
+      setHovered,
+      flush,
+      cancel,
+      reset,
+      getState,
+    };
+  }
+
+  function applyFocusCrossfade(slotEl, content, opts = {}) {
+    if (!slotEl) return false;
+    const isHtml = Boolean(opts.isHtml);
+    const nextStr = content == null ? '' : String(content);
+    const contentKey = opts.contentKey != null ? String(opts.contentKey) : nextStr;
+    const nextSig = `${isHtml ? 'h' : 't'}:${contentKey}`;
+
+    const toArray = (col) => (Array.isArray(col) ? col : Array.from(col || []));
+    const directChildren = toArray(slotEl.children);
+    let host = slotEl;
+    let layers = directChildren.filter((c) => c && c.classList && c.classList.contains('xf-layer'));
+    if (layers.length === 0) {
+      const innerHost =
+        directChildren.find((c) => c && c.classList && c.classList.contains('focus-xfade')) ||
+        (typeof slotEl.querySelector === 'function' ? slotEl.querySelector('.focus-xfade') : null);
+      if (innerHost) {
+        host = innerHost;
+        layers = toArray(host.children).filter((c) => c && c.classList && c.classList.contains('xf-layer'));
+      }
+    }
+
+    if (layers.length < 2 && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      if (host.classList) host.classList.add('focus-xfade');
+      const hostChildren = toArray(host.children);
+      const dotChild = hostChildren.find(
+        (c) =>
+          c &&
+          c.classList &&
+          (c.classList.contains('focus-live-dot') ||
+            c.classList.contains('focus-tile-dot') ||
+            c.classList.contains('row-dot'))
+      );
+
+      const makeLayer = (isCurrent) => {
+        const sp = document.createElement('span');
+        sp.className = isCurrent ? 'xf-layer is-current' : 'xf-layer';
+        if (sp.classList) {
+          sp.classList.add('xf-layer');
+          if (isCurrent) sp.classList.add('is-current');
+        }
+        sp.setAttribute('aria-hidden', isCurrent ? 'false' : 'true');
+        return sp;
+      };
+
+      if (layers.length === 0) {
+        const seedText = !isHtml && hostChildren.length === 0 ? String(host.textContent || '').trim() : '';
+        if (!dotChild) {
+          host.innerHTML = '';
+        } else {
+          for (const n of toArray(host.childNodes || hostChildren)) {
+            if (n !== dotChild && typeof n.remove === 'function') n.remove();
+          }
+        }
+        const l0 = makeLayer(true);
+        if (seedText) l0.textContent = seedText;
+        const l1 = makeLayer(false);
+        if (dotChild && typeof host.insertBefore === 'function') {
+          host.insertBefore(l0, dotChild);
+          host.insertBefore(l1, dotChild);
+        } else {
+          host.appendChild(l0);
+          host.appendChild(l1);
+        }
+        layers = [l0, l1];
+      } else {
+        const l1 = makeLayer(false);
+        if (dotChild && typeof host.insertBefore === 'function') {
+          host.insertBefore(l1, dotChild);
+        } else {
+          host.appendChild(l1);
+        }
+        layers = [layers[0], l1];
+      }
+    }
+
+    if (layers.length < 2) {
+      if (slotEl.dataset && slotEl.dataset.xfSig === nextSig) return false;
+      if (isHtml) slotEl.innerHTML = nextStr;
+      else slotEl.textContent = nextStr;
+      if (slotEl.dataset) slotEl.dataset.xfSig = nextSig;
+      return true;
+    }
+
+    const currentLayer =
+      layers.find((l) => l.classList && (l.classList.contains('is-current') || l.classList.contains('is-active'))) ||
+      layers[0];
+    const incomingLayer = layers.find((l) => l !== currentLayer) || layers[1];
+
+    const prevSig = slotEl.dataset ? slotEl.dataset.xfSig || '' : '';
+    if (prevSig === nextSig) return false;
+
+    const prevRaw = isHtml
+      ? String(currentLayer.innerHTML || '').trim()
+      : String(currentLayer.textContent || '').trim();
+    if (!prevSig && prevRaw === nextStr.trim() && nextStr.trim() !== '') {
+      if (slotEl.dataset) slotEl.dataset.xfSig = nextSig;
+      currentLayer.classList.add('is-current');
+      currentLayer.classList.remove('is-leaving', 'is-entering', 'is-active');
+      currentLayer.setAttribute('aria-hidden', 'false');
+      incomingLayer.classList.remove('is-current', 'is-leaving', 'is-entering', 'is-active');
+      incomingLayer.setAttribute('aria-hidden', 'true');
+      return false;
+    }
+
+    const clearTimerFn =
+      typeof opts.clearTimer === 'function'
+        ? opts.clearTimer
+        : typeof clearTimeout === 'function'
+          ? (id) => clearTimeout(id)
+          : () => {};
+    const setTimerFn =
+      typeof opts.setTimer === 'function'
+        ? opts.setTimer
+        : typeof setTimeout === 'function'
+          ? (fn, ms) => setTimeout(fn, ms)
+          : () => 0;
+    if (slotEl._xfCleanupTimer) {
+      clearTimerFn(slotEl._xfCleanupTimer);
+      slotEl._xfCleanupTimer = 0;
+    }
+
+    const reducedMotion =
+      opts.reducedMotion !== undefined
+        ? Boolean(opts.reducedMotion)
+        : Boolean(
+            typeof window !== 'undefined' &&
+              typeof window.matchMedia === 'function' &&
+              window.matchMedia('(prefers-reduced-motion: reduce)').matches
+          );
+
+    const doInstant = Boolean(opts.instant) || reducedMotion || prevRaw.length === 0;
+    if (slotEl.dataset) slotEl.dataset.xfSig = nextSig;
+
+    if (doInstant) {
+      if (isHtml) currentLayer.innerHTML = nextStr;
+      else currentLayer.textContent = nextStr;
+      currentLayer.classList.add('is-current');
+      currentLayer.classList.remove('is-leaving', 'is-entering', 'is-active');
+      currentLayer.setAttribute('aria-hidden', 'false');
+
+      incomingLayer.classList.remove('is-current', 'is-leaving', 'is-entering', 'is-active');
+      incomingLayer.setAttribute('aria-hidden', 'true');
+      if (isHtml) {
+        try {
+          if (typeof incomingLayer.querySelectorAll === 'function') {
+            incomingLayer.querySelectorAll('video').forEach((v) => v.pause && v.pause());
+          }
+        } catch {
+          // ignore
+        }
+        incomingLayer.innerHTML = '';
+      } else {
+        incomingLayer.textContent = '';
+      }
+      return true;
+    }
+
+    // Snap incoming layer invisibly to resting entry baseline before simultaneous crossfade
+    if (incomingLayer.style) incomingLayer.style.transition = 'none';
+    incomingLayer.classList.remove('is-current', 'is-leaving', 'is-active');
+    incomingLayer.classList.add('is-entering');
+    if (isHtml) incomingLayer.innerHTML = nextStr;
+    else incomingLayer.textContent = nextStr;
+    void incomingLayer.offsetWidth;
+    if (incomingLayer.style) incomingLayer.style.transition = '';
+
+    currentLayer.classList.remove('is-current', 'is-entering', 'is-active');
+    currentLayer.classList.add('is-leaving');
+    currentLayer.setAttribute('aria-hidden', 'true');
+
+    incomingLayer.classList.remove('is-leaving', 'is-entering', 'is-active');
+    incomingLayer.classList.add('is-current');
+    incomingLayer.setAttribute('aria-hidden', 'false');
+
+    const cleanupMs = Math.max(0, Number(opts.cleanupMs ?? 340) || 0);
+    slotEl._xfCleanupTimer = setTimerFn(() => {
+      slotEl._xfCleanupTimer = 0;
+      if (currentLayer.classList.contains('is-leaving') && !currentLayer.classList.contains('is-current')) {
+        if (currentLayer.style) currentLayer.style.transition = 'none';
+        currentLayer.classList.remove('is-leaving', 'is-entering');
+        if (isHtml) {
+          try {
+            if (typeof currentLayer.querySelectorAll === 'function') {
+              currentLayer.querySelectorAll('video').forEach((v) => v.pause && v.pause());
+            }
+          } catch {
+            // ignore
+          }
+          currentLayer.innerHTML = '';
+        } else {
+          currentLayer.textContent = '';
+        }
+        void currentLayer.offsetWidth;
+        if (currentLayer.style) currentLayer.style.transition = '';
+      }
+    }, cleanupMs);
+
+    return true;
+  }
+
+  const focusScheduler = createFocusCrossfadeScheduler({
+    dwellMs: 850,
+    hoverDwellMs: 1800,
+    onCommit: (payload, meta) => commitFocusIslandPayload(payload, meta),
+  });
+
+  function resolveFocusTitleText(payload, expanded) {
+    if (!payload) return '';
+    return expanded
+      ? payload.actionTitle || payload.title || payload.compactLabel || ''
+      : payload.compactLabel || payload.actionTitle || payload.title || '';
+  }
+
+  function syncFocusTitleForExpandState(expanded, instant = false) {
+    const payload = state.displayedFocusPayload || focusScheduler.getState().committedPayload;
+    const titleEl = $('focusTitle');
+    if (!payload || !titleEl) return;
+    applyFocusCrossfade(titleEl, resolveFocusTitleText(payload, expanded), {
+      isHtml: false,
+      instant: Boolean(instant),
+    });
+  }
+
+  const FOCUS_HOVER_INTENT_MS = 180;
+  let focusEnterTimer = 0;
+
+  function cancelFocusEnterTimer() {
+    if (focusEnterTimer) {
+      clearTimeout(focusEnterTimer);
+      focusEnterTimer = 0;
+    }
+  }
+
+  function scheduleFocusExpandIntent(delayMs = FOCUS_HOVER_INTENT_MS) {
+    cancelFocusEnterTimer();
+    const waitMs = Math.max(0, Number(delayMs) || 0);
+    if (waitMs === 0) {
+      if (state.focusPointerInside && $('focusIslandShell')?.classList.contains('is-open')) {
+        setFocusIslandExpanded(true);
+      }
+      return;
+    }
+    focusEnterTimer = setTimeout(() => {
+      focusEnterTimer = 0;
+      if (state.focusPointerInside && $('focusIslandShell')?.classList.contains('is-open')) {
+        setFocusIslandExpanded(true);
+      }
+    }, waitMs);
+  }
+
+  function setFocusIslandExpanded(expanded, opts = {}) {
+    const next = Boolean(expanded);
+    const island = $('focusIsland');
+    const prev = state.focusExpanded;
+    state.focusExpanded = next;
+    if (island) {
+      island.classList.toggle('is-expanded', next);
+      island.setAttribute('aria-expanded', String(next));
+    }
+    focusScheduler.setHovered(next);
+    if (prev !== next) {
+      const shellOpen = Boolean($('focusIslandShell')?.classList.contains('is-open'));
+      syncFocusTitleForExpandState(next, Boolean(opts.instantTitle) || !shellOpen);
+      syncVisibleVideos();
+    }
+  }
+
+  function setFocusIslandOpen(open) {
+    const isOpen = Boolean(open);
+    const shell = $('focusIslandShell');
+    const island = $('focusIsland');
+    const wasOpen = Boolean(shell?.classList.contains('is-open'));
+    if (shell) {
+      shell.classList.toggle('is-open', isOpen);
+      shell.setAttribute('aria-hidden', String(!isOpen));
+      shell.inert = !isOpen;
+    }
+    if (island) {
+      island.tabIndex = isOpen ? 0 : -1;
+      if (!isOpen) {
+        cancelFocusEnterTimer();
+        state.focusPointerInside = false;
+        state.focusViaPointer = false;
+        setFocusIslandExpanded(false, { instantTitle: true });
+        if (document.activeElement === island || (document.activeElement && island.contains(document.activeElement))) {
+          island.blur();
+        }
+      } else if (!island.hasAttribute('aria-expanded')) {
+        island.setAttribute('aria-expanded', 'false');
+      }
+    }
+    if (!isOpen) {
+      focusScheduler.reset();
+    }
+    if (wasOpen !== isOpen) {
+      syncVisibleVideos();
+    }
+  }
+
+  function applyFocusVisibility() {
+    const hasRun = Boolean(state.runId && state.snap);
+    if (!hasRun) return;
+    $('appShell')?.classList.remove('hidden');
+    const runningAgents = (state.snap.agents || []).filter((a) => a.status === 'running');
+    const isLiveNow = state.snap.status !== 'cancelled' && (state.snap.status === 'running' || runningAgents.length > 0);
+    setFocusIslandOpen(isLiveNow);
+  }
+
+  function commitFocusIslandPayload(payload, meta = {}) {
+    if (!payload) return;
+    const instant = Boolean(meta.instant);
+    state.displayedFocusAgent = payload.agent || null;
+    state.displayedFocusPayload = payload;
+
+    const islandEl = $('focusIsland');
+    if (islandEl) {
+      islandEl.title = payload.ariaLabel;
+      islandEl.setAttribute('aria-label', payload.ariaLabel);
+      if (payload.agentId) islandEl.dataset.agentId = payload.agentId;
+      else delete islandEl.dataset.agentId;
+    }
+
+    const m = payload.mascot;
+    const mediaHtml = mascotMediaHtml(m, m.shortRole);
+
+    const tile = $('focusTile');
+    if (tile) {
+      tile.style.background = m.tile;
+      applyFocusCrossfade(tile, mediaHtml, { isHtml: true, instant, contentKey: payload.mediaSig });
+    }
+    const titleEl = $('focusTitle');
+    if (titleEl) {
+      applyFocusCrossfade(titleEl, resolveFocusTitleText(payload, state.focusExpanded), {
+        isHtml: false,
+        instant,
+      });
+    }
+    const metaEl = $('focusMeta');
+    if (metaEl) {
+      applyFocusCrossfade(metaEl, payload.meta, { isHtml: false, instant });
+    }
+    const detailEl = $('focusDetail');
+    if (detailEl) {
+      applyFocusCrossfade(detailEl, payload.detail, { isHtml: false, instant });
+    }
+
+    const badgeEl = $('focusActiveBadge');
+    if (badgeEl) {
+      const badgeText = payload.compactCountText || '';
+      badgeEl.textContent = badgeText;
+      badgeEl.classList.toggle('hidden', !badgeText);
+      badgeEl.setAttribute('aria-hidden', String(!badgeText));
+      if (payload.activeCount > 1) {
+        badgeEl.title = `${payload.activeCount} active agents`;
+      } else {
+        badgeEl.removeAttribute('title');
+      }
+    }
+    const clkEl = $('focusClock');
+    if (clkEl) {
+      clkEl.textContent = payload.clock;
+    }
+
+    syncVisibleVideos();
+  }
+
+  function renderFocusIsland(snap) {
+    const payload = buildFocusIslandPayload(snap);
+    state.focusAgent = payload.agent;
+
+    if (!payload.isLive) {
+      focusScheduler.reset();
+      if (!$('focusIslandShell')?.classList.contains('is-open')) {
+        commitFocusIslandPayload(payload, { instant: true });
+      }
+      return;
+    }
+
+    const schedState = focusScheduler.getState();
+    if (schedState.hasCommitted && schedState.committedPayload?.signature === payload.signature) {
+      if (payload.agent) state.displayedFocusAgent = payload.agent;
+      state.displayedFocusPayload = payload;
+      const clkEl = $('focusClock');
+      if (clkEl && clkEl.textContent !== payload.clock) {
+        clkEl.textContent = payload.clock;
+      }
+    }
+
+    focusScheduler.push(payload);
+  }
+
+  function openFocusIslandAgent() {
+    const ag = state.displayedFocusAgent || state.focusAgent;
+    if (!ag) return;
+    if (ag.conversation_id && window.ArenaBridge.canOpenNativeConversation()) {
+      window.ArenaBridge.openNativeConversation(ag.conversation_id);
+      return;
+    }
+    // Fallback when running outside Sidecar or without a native conversation id: reveal agent drawer cleanly
+    const isRunningNow = isAgentActivelyRunning(ag, state.snap) && !ag.is_historical;
+    if (isRunningNow) {
+      if (state.tab !== 'overview') setTab('overview');
+    } else {
+      if (state.tab !== 'members') setTab('members');
+      ensureAgentVisibleInMembers(ag, state.snap);
+    }
+    state.openAgentId = ag.id;
+    state.lastGroupsHtml = '';
+    state.lastMembersHtml = '';
+    if (state.snap) {
+      renderAgentGroups(state.snap);
+      renderMembersTab(state.snap);
+    }
+    requestAnimationFrame(() => {
+      const scope = state.tab === 'members' ? $('membersRoot') : $('agentGroups');
+      const wrap = scope?.querySelector(`[data-row-wrap="${CSS.escape(ag.id)}"]`);
+      wrap?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // HEADER (STATIC SWARM TITLE + LIVE STATUS PILL)
+  // -------------------------------------------------------------------------
+  function renderHeader(snap) {
+    const curRun = state.runs.find((r) => r.run_id === state.runId) || null;
+    const fullTitle = displayChatTitle(snap, curRun) || 'FoxSwarm Session';
+    const titleEl = $('sessionTitle');
+    if (titleEl) {
+      if (titleEl.textContent !== fullTitle) titleEl.textContent = fullTitle;
+      if (titleEl.title !== fullTitle) titleEl.title = fullTitle;
+    }
+
+    const stEl = $('liveStatus');
+    stEl.classList.remove('is-running', 'is-done', 'is-cancelled');
+    if (snap.status === 'running') {
+      stEl.classList.add('is-running');
+      $('liveLabel').textContent = 'Live';
+    } else if (snap.status === 'done') {
+      stEl.classList.add('is-done');
+      $('liveLabel').textContent = 'Done';
+    } else if (snap.status === 'cancelled') {
+      stEl.classList.add('is-cancelled');
+      $('liveLabel').textContent = 'Cancelled';
+    } else {
+      $('liveLabel').textContent = 'Idle';
+    }
+
+    const realAgents = (snap.agents || []).filter((a) => a && !a.is_planned);
+    if ($('membersTabCount')) {
+      $('membersTabCount').textContent = realAgents.length > 0 ? String(realAgents.length) : '';
+    }
+    const vCount = (snap.verdicts || []).length;
+    $('juryTabCount').textContent = vCount > 0 ? String(vCount) : '';
+    requestAnimationFrame(() => updateTabIndicator(false));
+  }
+
+  // -------------------------------------------------------------------------
+  // TAB 1: OVERVIEW (GOAL + QUEUED FOLLOW-UPS + TASKS + JURY SCORE + AGENT GROUPS)
+  // -------------------------------------------------------------------------
+  const TILE_BY_MASCOT_KEY = {
+    directeur: 'var(--ar-tile-gold)',
+    studios: 'var(--ar-tile-honey)',
+    ancrage: 'var(--ar-tile-teal)',
+    codeur: 'var(--ar-tile-indigo)',
+    designer: 'var(--ar-tile-mint)',
+    visuel_ab: 'var(--ar-tile-silver)',
+    fusionneur: 'var(--ar-tile-cyan)',
+    juge_tech: 'var(--ar-tile-emerald)',
+    juge_mondial: 'var(--ar-tile-gold)',
+    juge_design: 'var(--ar-tile-sage)',
+    avocat_diable: 'var(--ar-tile-coral)',
+    repos: 'var(--ar-tile-sleep)',
+  };
+
+  function taskSpinnerSvg(size = 16) {
+    return `<svg class="task-spinner-svg" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.75"/><circle class="task-spinner-arc" cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-dasharray="14 23" transform="rotate(-90 8 8)"/></svg>`;
+  }
+
+  function taskStatusSvg(status) {
+    if (status === 'done') {
+      return '<svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity="0.28"/><path d="M5.4 8.2 7.2 10l3.5-3.8"/></svg>';
+    }
+    if (status === 'in_progress') {
+      return taskSpinnerSvg(16);
+    }
+    if (status === 'failed') {
+      return '<svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity="0.3"/><path d="M5.8 5.8 10.2 10.2M10.2 5.8 5.8 10.2"/></svg>';
+    }
+    return '<svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6" opacity="0.5"/></svg>';
+  }
+
+  function effectiveTaskStatus(rawSt, snap) {
+    const st = rawSt || 'pending';
+    return snap?.status !== 'running' && st === 'in_progress' ? 'pending' : st;
+  }
+
+  function renderGoalCard(snap) {
+    const el = $('goalCard');
+    const shell = $('goalCardShell');
+    if (!el) return;
+    const goal = snap.goal_card || {
+      title: displayChatTitle(snap),
+      subtitle: shortHeadline(snap),
+      queued_requests: [],
+      is_pending: false,
+    };
+    const tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
+    const queued = Array.isArray(goal.queued_requests)
+      ? goal.queued_requests.map((q) => String(q || '').trim()).filter(Boolean)
+      : [];
+    const goalPending = isGoalCardPending(goal);
+    if (goalPending && queued.length === 0) {
+      setGoalCardOpen(false);
+      state.lastGoalSig = '';
+      return;
+    }
+    const titleTxt = goalPending
+      ? displayChatTitle(snap) || 'Follow-up queued'
+      : String(goal.title || displayChatTitle(snap) || '').trim();
+    const subTxt = goalPending ? '' : String(goal.subtitle || '').trim();
+    if (!titleTxt && tasks.length === 0 && queued.length === 0) {
+      setGoalCardOpen(false);
+      state.lastGoalSig = '';
+      return;
+    }
+
+    const wasOpen = shell ? shell.classList.contains('is-open') : !el.classList.contains('hidden');
+    const isTasksOpen = state.tasksOpen === null ? tasks.length <= 5 : Boolean(state.tasksOpen);
+    const isRunning = snap.status === 'running';
+    const goalSig = JSON.stringify([titleTxt, subTxt, snap.status || '', isRunning, queued, tasks]);
+    if (goalSig === state.lastGoalSig) {
+      if (!wasOpen) {
+        if (shell) void shell.offsetHeight;
+        setGoalCardOpen(true);
+      }
+      const col = $('tasksCollapse');
+      const btn = $('tasksToggleBtn');
+      if (col) col.classList.toggle('is-open', isTasksOpen);
+      if (btn) btn.setAttribute('aria-expanded', String(isTasksOpen));
+      return;
+    }
+    state.lastGoalSig = goalSig;
+
+    const queuedHtml =
+      queued.length > 0
+        ? `<ul class="goal-queue" aria-label="Queued follow-up requests">${queued
+            .map(
+              (q) =>
+                `<li class="goal-queue-item" title="${esc(q)}"><span class="goal-queue-tag">+ Follow-up:</span>${esc(q)}</li>`
+            )
+            .join('')}</ul>`
+        : '';
+
+    let tasksBlockHtml = '';
+    if (tasks.length > 0) {
+      const doneCount = tasks.filter((t) => effectiveTaskStatus(t.status, snap) === 'done').length;
+      const inProgCount = isRunning ? tasks.filter((t) => effectiveTaskStatus(t.status, snap) === 'in_progress').length : 0;
+      const progPct = Math.min(100, Math.round(((doneCount + inProgCount * 0.35) / tasks.length) * 100));
+      const taskWord = tasks.length === 1 ? 'task' : 'tasks';
+      const allDone = doneCount === tasks.length;
+      const isTasksActive = isRunning && !allDone;
+      const toggleIconHtml = allDone
+        ? '<span class="tasks-badge-done" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.3 5 8.8 9.5 3.4"/></svg></span>'
+        : isTasksActive
+          ? `<span class="tasks-spinner-ico" aria-hidden="true">${taskSpinnerSvg(16)}</span>`
+          : '<span class="tasks-idle-ico" aria-hidden="true"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.75" opacity="0.55"/></svg></span>';
+      const toggleLabelHtml = `${doneCount} of ${tasks.length} ${esc(taskWord)}<span class="tasks-done-word"> done</span>`;
+
+      const listItemsHtml = tasks
+        .map((t) => {
+          const st = effectiveTaskStatus(t.status, snap);
+          const mKey = t.mascot_key || mascotForAgent({ role: t.agent_role || t.title }, false).key;
+          const tileBg = TILE_BY_MASCOT_KEY[mKey] || 'var(--ar-fill)';
+          const showSummary = t.summary && t.summary.toLowerCase() !== String(t.title || '').toLowerCase();
+          return `
+            <li class="task-item ${st === 'done' ? 'is-done' : ''}">
+              <span class="task-status-ico ${esc(st)}">${taskStatusSvg(st)}</span>
+              <div class="task-body">
+                <div class="task-title">${esc(t.title || 'Step')}</div>
+                ${showSummary ? `<div class="task-summary">${esc(t.summary)}</div>` : ''}
+              </div>
+              <span class="task-mascot" style="background:${tileBg}" title="${esc(t.agent_role || 'Agent')}">
+                <img src="${mascotSrc(mKey, false)}" alt="${esc(t.agent_role || 'Agent')}">
+              </span>
+            </li>
+          `;
+        })
+        .join('');
+
+      tasksBlockHtml = `
+        <div class="goal-tasks-sep"></div>
+        <button type="button" id="tasksToggleBtn" class="tasks-toggle" aria-expanded="${String(isTasksOpen)}" aria-controls="tasksCollapse">
+          <span class="tasks-toggle-main">
+            ${toggleIconHtml}
+            <span class="tasks-toggle-label tnum">${toggleLabelHtml}</span>
+          </span>
+          <span class="tasks-toggle-right">
+            <span class="tasks-prog-track" aria-hidden="true"><span class="tasks-prog-fill" style="transform:scaleX(${(progPct / 100).toFixed(3)})"></span></span>
+            <svg class="tasks-chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 6.5 8 10l3.5-3.5"/>
+            </svg>
+          </span>
+        </button>
+        <div id="tasksCollapse" class="tasks-collapse ${isTasksOpen ? 'is-open' : ''}">
+          <div class="tasks-collapse-inner">
+            <ul class="tasks-list">${listItemsHtml}</ul>
+          </div>
+        </div>
+      `;
+    }
+
+    const showSub = subTxt && subTxt.toLowerCase() !== titleTxt.toLowerCase();
+    el.innerHTML = `
+      <div class="goal-eyebrow">Goal</div>
+      <h2 class="goal-title">${esc(titleTxt)}</h2>
+      ${showSub ? `<p class="goal-sub${isRunning ? ' is-shimmer' : ''}">${esc(subTxt)}</p>` : ''}
+      ${queuedHtml}
+      ${tasksBlockHtml}
+    `;
+
+    $('tasksToggleBtn')?.addEventListener('click', () => {
+      const curOpen = state.tasksOpen === null ? tasks.length <= 5 : Boolean(state.tasksOpen);
+      state.tasksOpen = !curOpen;
+      $('tasksToggleBtn')?.setAttribute('aria-expanded', String(state.tasksOpen));
+      $('tasksCollapse')?.classList.toggle('is-open', state.tasksOpen);
+    });
+
+    if (!wasOpen) {
+      if (shell) void shell.offsetHeight;
+      setGoalCardOpen(true);
+    }
+  }
+
+  function canShowOverviewHero(snap) {
+    if (!snap || typeof snap !== 'object') return false;
+    return (
+      snap.best_min_score != null &&
+      Number.isFinite(Number(snap.best_min_score)) &&
+      !snap.hide_overview_score &&
+      !snap.jury_pending_new_run &&
+      snap.current_run_jury_done !== false &&
+      snap.status !== 'running'
+    );
+  }
+
+  function renderHero(snap) {
+    const lb = snap.live_bar || {};
+    state.baseElapsed = Number(lb.elapsed_s || 0);
+    state.syncedAt = Date.now();
+
+    // Hide score card in Overview until the current request finishes with a verified Jury score
+    const heroCard = $('heroCard');
+    const showHero = canShowOverviewHero(snap);
+    if (heroCard) heroCard.classList.toggle('hidden', !showHero);
+    if (!showHero) {
+      state.lastAnimatedScore = null;
+      return;
+    }
+
+    const target = snap.target_score || 93;
+    const score = snap.best_min_score;
+    const box = $('heroScoreBox');
+    box.classList.remove('ok', 'warn', 'bad');
+    animateScoreNumber($('heroScoreVal'), score);
+    box.setAttribute('aria-label', `Jury score: ${score} out of 100`);
+    const heroTone = aggregateVerdictsTone(score, snap.verdicts, target);
+    if (heroTone !== 'empty') box.classList.add(heroTone);
+
+    const hl = $('heroHeadline');
+    hl.textContent = shortHeadline(snap);
+    hl.classList.toggle('is-shimmer', snap.status === 'running');
+
+    const total = (snap.agents || []).length;
+    const running = (snap.agents || []).filter((a) => isAgentActivelyRunning(a, snap)).length;
+    const timePart = state.baseElapsed > 0 ? ` · ${formatMMSS(state.baseElapsed)}` : '';
+    const clockTxt = formatClockHHMM(lb.updated_at || lb.started_at);
+    const clockPart = clockTxt ? ` · ${clockTxt}` : '';
+    if (snap.is_live_chat) {
+      const subCount = Math.max(0, total - 1);
+      $('heroMeta').textContent =
+        subCount > 0
+          ? `1 orchestrator · ${subCount} sub-agent${subCount > 1 ? 's' : ''}${clockPart}`
+          : `1 orchestrator · 0 sub-agents configured${clockPart}`;
+    } else {
+      $('heroMeta').textContent =
+        running > 0
+          ? `${running} of ${total} active${timePart}${clockPart}`
+          : `${total} agent${total > 1 ? 's' : ''}${timePart}${clockPart}`;
+    }
+  }
+
+  function renderRecoveryTag(ag) {
+    if (!ag || typeof ag !== 'object') return '';
+    const count = Math.max(0, Math.floor(Number(ag.stalled_count) || 0));
+    if (ag.recovered_from_stall && ag.status === 'done') {
+      const tip =
+        count > 1
+          ? `Recovered automatically after ${count} stalls`
+          : 'Recovered automatically after a stall';
+      return `<span class="row-recovery-tag is-recovered" title="${esc(tip)}">Recovered</span>`;
+    }
+    if (ag.stalled && ag.status === 'error') {
+      const tip =
+        count > 1
+          ? `Stopped after stalling (${count} attempts)`
+          : 'Stopped after stalling without output';
+      return `<span class="row-recovery-tag is-stalled" title="${esc(tip)}">Stalled</span>`;
+    }
+    return '';
+  }
+
+  function renderAgentRow(ag, snap) {
+    const sleeping = isAgentSleeping(ag, snap);
+    const isWorking = isAgentActivelyRunning(ag, snap);
+    const isInactiveMember = classifyMemberStatus(ag, snap) === 'inactive';
+    const m = mascotForAgent(ag, sleeping);
+    const isOpen = state.openAgentId === ag.id;
+    const isJudge = isJudgeAgent(ag);
+    const displayName = isJudge ? cleanJudgeTitle(ag.role) : ag.role;
+    const recoveryTagHtml = renderRecoveryTag(ag);
+    const line = explainAgentMessage(ag, snap);
+    const matchedVerdict = isJudge ? matchVerdictForJudgeAgent(ag, snap) : null;
+    const scoreMatch = isJudge ? String(ag.detail_fr || '').match(/\b(\d{2,3})\/100\b/) : null;
+    const scoreVal =
+      matchedVerdict && matchedVerdict.score != null
+        ? Number(matchedVerdict.score)
+        : scoreMatch
+          ? Number(scoreMatch[1])
+          : null;
+    const target = snap.target_score || 93;
+    const scoreTone =
+      scoreVal == null
+        ? ''
+        : matchedVerdict
+          ? verdictTone(matchedVerdict, target)
+          : scoreVal >= target
+            ? 'ok'
+            : scoreVal >= 78
+              ? 'warn'
+              : 'bad';
+    const clk = agentClock(ag);
+
+    const openLinkHtml = ag.conversation_id
+      ? `<button type="button" class="row-link-btn" data-open-native-agent="${esc(ag.conversation_id)}">Open chat</button>`
+      : '';
+
+    const rightMetaHtml =
+      scoreVal != null
+        ? `<span class="row-score ${scoreTone} tnum">${scoreVal}/100</span>${clk ? `<span class="row-time tnum">${esc(clk)}</span>` : ''}`
+        : ag.status === 'pending'
+          ? '<span class="row-time">Pending</span>'
+          : !isWorking && snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running') && !clk
+            ? '<span class="row-time">Cancelled</span>'
+            : clk
+              ? `<span class="row-time tnum">${esc(clk)}</span>`
+              : ag.duration_s
+                ? `<span class="card-sub tnum">${Math.round(ag.duration_s)}s</span>`
+                : '';
+
+    return `
+      <div class="agent-row-wrap" data-row-wrap="${esc(ag.id)}">
+        <div class="agent-row ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-agent="${esc(ag.id)}">
+          <span class="row-tile ${isWorking ? 'is-working' : ''}" style="background:${m.tile}">
+            ${mascotMediaHtml(m, m.shortRole)}
+            ${isWorking ? '<span class="row-dot running"></span>' : ag.status === 'error' ? '<span class="row-dot error"></span>' : ''}
+          </span>
+          <span class="row-main">
+            <span class="row-name-line">
+              <span class="row-name">${esc(displayName)}</span>
+              ${recoveryTagHtml}
+            </span>
+            <span class="row-line${isWorking ? ' is-shimmer' : ''}">${esc(line)}</span>
+            ${openLinkHtml}
+          </span>
+          <span class="row-right" style="display:flex;flex-direction:column;align-items:flex-end;gap:3px">
+            ${rightMetaHtml}
+          </span>
+        </div>
+        ${isOpen ? `<div class="row-drawer" id="drawer-${esc(ag.id)}"><div class="card-sub">Loading summary…</div></div>` : ''}
+      </div>
+    `;
+  }
+
+  function pickLeadAgents(snap) {
+    const all = snap?.agents || [];
+    if (all.length === 0) return [];
+    const currentPool = all.filter((a) => !a.is_historical);
+    const pool = currentPool.length > 0 ? currentPool : all;
+    const exactLead = pool.filter(
+      (a) => a.id === 'live_lead' || a.raw_stage === 'coordinator' || a.id === 'stage_0_core'
+    );
+    if (exactLead.length > 0) return [exactLead[0]];
+    const isTrackWorker = (a) => {
+      const rawSt = String(a.raw_stage || '').toLowerCase();
+      const stId = String(a.stage_id || '').toLowerCase();
+      const r = String(a.role || '').toLowerCase();
+      return (
+        rawSt.includes('stage_2_compete') ||
+        rawSt.includes('stage_2_semi') ||
+        stId === 's2_tournoi' ||
+        stId === 'v4_2_tournoi' ||
+        /^[wv]\d+\s*·/i.test(r)
+      );
+    };
+    const director = pool.find((a) => {
+      if (isTrackWorker(a)) return false;
+      const r = String(a.role || '').toLowerCase();
+      return (
+        r.includes('chef d') ||
+        r.includes('orchestr') ||
+        r.includes('directeur') ||
+        r.includes('director') ||
+        r.includes('architect') ||
+        r.includes('affûteur') ||
+        r.includes('affuteur') ||
+        r.includes('sharpen')
+      );
+    });
+    if (director) return [director];
+    const prepFirst = pool.find((a) => !isTrackWorker(a) && (a.stage_id === 's1_director' || a.stage_id === 's0_init' || a.stage_id === 'v4_1_arch'));
+    return prepFirst ? [prepFirst] : [];
+  }
+
+  function renderInactiveToggleSection(list, snap) {
+    const hintLabel = state.showSubagents ? 'Hide' : 'Show';
+    return `
+      <section class="group-block">
+        <button type="button" class="retired-toggle" id="subagentsToggleBtn" aria-expanded="${String(state.showSubagents)}">
+          <span>Inactive</span>
+          <span class="retired-sep" aria-hidden="true">·</span>
+          <em class="tnum">${list.length}</em>
+          <span class="retired-sep" aria-hidden="true">·</span>
+          <span class="retired-hint">${esc(hintLabel)}</span>
+          <svg class="retired-chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4.5 6.5 8 10l3.5-3.5"/>
+          </svg>
+        </button>
+        ${state.showSubagents ? `<div class="agent-list">${list.map((a) => renderAgentRow(a, snap)).join('')}</div>` : ''}
+      </section>
+    `;
+  }
+
+  function classifyOverviewBucket(ag) {
+    const id = String(ag?.id || '').toLowerCase();
+    const rawSt = String(ag?.raw_stage || '').toLowerCase();
+    const stId = String(ag?.stage_id || '').toLowerCase();
+    const st = `${stId} ${rawSt} ${id}`;
+    const r = String(ag?.role || '').toLowerCase();
+    if (
+      rawSt.includes('stage_2_semi') ||
+      /(?:^|[_\-\s])semi(?:$|[_\-\s\d])/.test(st) ||
+      r.includes('group synth') ||
+      r.includes('semifinal') ||
+      r.includes('demi-finaliste') ||
+      r.includes('wave synth')
+    ) {
+      return 'groups';
+    }
+    if (
+      rawSt.includes('stage_2_compete') ||
+      stId === 's2_tournoi' ||
+      stId === 'v4_2_tournoi' ||
+      id.startsWith('planned_track_') ||
+      /^[wv]\d+\s*·/.test(r)
+    ) {
+      return 'tracks';
+    }
+    if (
+      rawSt.includes('stage_2_synth') ||
+      rawSt.includes('visual_ab') ||
+      rawSt.includes('improve') ||
+      stId === 's3_fusion_ab' ||
+      stId === 'v4_3_finale'
+    ) {
+      return 'champion';
+    }
+    if (
+      isJudgeAgent(ag) ||
+      rawSt.includes('stage_3') ||
+      stId === 's4_jury_vision' ||
+      stId === 'v4_4_jury' ||
+      stId === 'v4_5_audit'
+    ) {
+      return 'jury';
+    }
+    if (
+      st.includes('synth') ||
+      st.includes('fusion') ||
+      st.includes('finale') ||
+      r.includes('champion') ||
+      r.includes('synthesiz') ||
+      r.includes('improver') ||
+      r.includes('visual a/b')
+    ) {
+      return 'champion';
+    }
+    if (st.includes('compete') || st.includes('tournoi') || st.includes('subagent') || id.startsWith('sub_') || r.includes('track') || r.includes('piste') || r.includes('specialist')) {
+      return 'tracks';
+    }
+    return 'prep';
+  }
+
+  function partitionBalancedGroups(items, maxGroup = 10) {
+    const n = items.length;
+    if (n === 0) return [];
+    if (n <= maxGroup) return [items];
+    const count = Math.ceil(n / maxGroup);
+    const base = Math.floor(n / count);
+    const rem = n % count;
+    const out = [];
+    for (let i = 0, cur = 0; i < count; i++) {
+      const size = base + (i < rem ? 1 : 0);
+      out.push(items.slice(cur, cur + size));
+      cur += size;
+    }
+    return out;
+  }
+
+  function buildOverviewWaveGroups(others) {
+    const b = { prep: [], tracks: [], groups: [], champion: [], jury: [] };
+    for (const ag of others) b[classifyOverviewBucket(ag)].push(ag);
+    const sections = [];
+    if (b.prep.length) sections.push({ key: 'prep', title: 'Prep', agents: b.prep, isTrackGroup: false });
+
+    const waveMap = new Map();
+    for (const ag of b.tracks) {
+      const m = String(ag.role || '').match(/^([WV]\d+)\s*·/i);
+      const wk = m ? m[1].toUpperCase() : '';
+      if (!waveMap.has(wk)) waveMap.set(wk, []);
+      waveMap.get(wk).push(ag);
+    }
+    const waveKeys = [...waveMap.keys()].filter(Boolean);
+    if (waveKeys.length >= 2) {
+      for (const [wk, list] of waveMap.entries()) {
+        const labelBase = wk ? `Wave ${wk.slice(1)}` : 'Tracks';
+        const chunks = partitionBalancedGroups(list, 10);
+        chunks.forEach((ch, idx) => {
+          const title = chunks.length > 1 ? `${labelBase} · Group ${idx + 1}` : labelBase;
+          sections.push({ key: `track_${wk || 'x'}_${idx + 1}`, title, agents: ch, isTrackGroup: true });
+        });
+      }
+    } else if (b.tracks.length) {
+      partitionBalancedGroups(b.tracks, 10).forEach((ch, idx) => {
+        sections.push({ key: `group_${idx + 1}`, title: `Group ${idx + 1}`, agents: ch, isTrackGroup: true });
+      });
+    }
+
+    if (b.groups.length) sections.push({ key: 'groups', title: 'Group Synthesis', agents: b.groups, isTrackGroup: false });
+    if (b.champion.length) sections.push({ key: 'champion', title: 'Champion', agents: b.champion, isTrackGroup: false });
+    if (b.jury.length) sections.push({ key: 'jury', title: 'Jury', agents: b.jury, isTrackGroup: false });
+    return sections;
+  }
+
+  function isWaveGroupOpen(section, idx, anyRunning) {
+    if (Object.prototype.hasOwnProperty.call(state.overviewGroupsOpen, section.key)) {
+      return Boolean(state.overviewGroupsOpen[section.key]);
+    }
+    if (state.overviewFilter !== 'all') return true;
+    if (anyRunning) return section.agents.some((a) => a.status === 'running');
+    return section.key === 'group_1' || (idx === 0 && !section.isTrackGroup);
+  }
+
+  function ensureAgentVisibleInMembers(ag, snap) {
+    if (!ag || !snap) return;
+    const all = (snap.agents || []).filter((a) => a && !a.is_planned);
+    const lead = pickLeadAgents(snap);
+    const leadIds = new Set(lead.map((a) => a.id));
+    const others = all.filter((a) => !leadIds.has(a.id));
+    if (state.overviewFilter !== 'all') state.overviewFilter = 'all';
+    if (others.length >= 10) {
+      if (classifyMemberStatus(ag, snap) === 'inactive') {
+        state.overviewGroupsOpen.inactive_members = true;
+      } else {
+        const currentOthers = others.filter((a) => classifyMemberStatus(a, snap) !== 'inactive');
+        const sections = buildOverviewWaveGroups(currentOthers);
+        const owner = sections.find((s) => s.agents.some((a) => a.id === ag.id));
+        if (owner) state.overviewGroupsOpen[owner.key] = true;
+      }
+    }
+  }
+
+  function renderCompactAgentRow(ag, snap) {
+    const sleeping = isAgentSleeping(ag, snap);
+    const isWorking = isAgentActivelyRunning(ag, snap);
+    const isInactiveMember = classifyMemberStatus(ag, snap) === 'inactive';
+    const m = mascotForAgent(ag, sleeping);
+    const isOpen = state.openAgentId === ag.id;
+    const isJudge = isJudgeAgent(ag);
+    const displayName = isJudge ? cleanJudgeTitle(ag.role) : ag.role;
+    const recoveryTagHtml = renderRecoveryTag(ag);
+    const line = explainAgentMessage(ag, snap);
+    const matchedVerdict = isJudge ? matchVerdictForJudgeAgent(ag, snap) : null;
+    const scoreMatch = isJudge ? String(ag.detail_fr || '').match(/\b(\d{2,3})\/100\b/) : null;
+    const scoreVal =
+      matchedVerdict && matchedVerdict.score != null
+        ? Number(matchedVerdict.score)
+        : scoreMatch
+          ? Number(scoreMatch[1])
+          : null;
+    const target = snap.target_score || 93;
+    const scoreTone =
+      scoreVal == null
+        ? ''
+        : matchedVerdict
+          ? verdictTone(matchedVerdict, target)
+          : scoreVal >= target
+            ? 'ok'
+            : scoreVal >= 78
+              ? 'warn'
+              : 'bad';
+    const clk = agentClock(ag);
+
+    const statusMetaHtml =
+      scoreVal != null
+        ? `<span class="row-score is-compact ${scoreTone} tnum">${scoreVal}/100</span>`
+        : isWorking
+          ? '<span class="row-state-live">Active</span>'
+          : ag.status === 'error'
+            ? '<span class="row-state-err">Error</span>'
+            : ag.status === 'pending'
+              ? '<span class="row-time">Pending</span>'
+              : snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running')
+                ? '<span class="row-time">Cancelled</span>'
+                : clk
+                  ? `<span class="row-time tnum">${esc(clk)}</span>`
+                  : ag.duration_s
+                    ? `<span class="row-time tnum">${Math.round(ag.duration_s)}s</span>`
+                    : isInactiveMember
+                      ? '<span class="row-time">Inactive</span>'
+                      : ag.status === 'paused'
+                        ? '<span class="row-time">Idle</span>'
+                        : '<span class="row-time">Done</span>';
+
+    const openLinkHtml = ag.conversation_id
+      ? `<button type="button" class="row-link-btn is-compact" data-open-native-agent="${esc(ag.conversation_id)}">Open chat</button>`
+      : '';
+
+    return `
+      <div class="agent-row-wrap is-compact" data-row-wrap="${esc(ag.id)}">
+        <div class="agent-row is-compact ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-agent="${esc(ag.id)}">
+          <span class="row-tile is-compact ${isWorking ? 'is-working' : ''}" style="background:${m.tile}">
+            <img src="${m.src}" alt="${esc(m.shortRole)}">
+            ${isWorking ? '<span class="row-dot running"></span>' : ag.status === 'error' ? '<span class="row-dot error"></span>' : ''}
+          </span>
+          <span class="row-main is-compact">
+            <span class="row-name-line">
+              <span class="row-name" title="${esc(`${displayName}: ${line}`)}">${esc(displayName)}</span>
+              ${recoveryTagHtml}
+            </span>
+            <span class="row-compact-detail" title="${esc(line)}">${esc(line)}</span>
+          </span>
+          <span class="row-right-compact">
+            ${statusMetaHtml}
+            ${openLinkHtml}
+          </span>
+        </div>
+        ${isOpen ? `<div class="row-drawer" id="drawer-${esc(ag.id)}"><div class="card-sub">Loading summary…</div></div>` : ''}
+      </div>
+    `;
+  }
+
+  function computeAgentRowStruct(ag, snap) {
+    const sleeping = isAgentSleeping(ag, snap);
+    const isJudge = isJudgeAgent(ag);
+    const displayName = isJudge ? cleanJudgeTitle(ag.role) : ag.role;
+    const matchedVerdict = isJudge ? matchVerdictForJudgeAgent(ag, snap) : null;
+    const scoreMatch = isJudge ? String(ag.detail_fr || '').match(/\b(\d{2,3})\/100\b/) : null;
+    const scoreVal =
+      matchedVerdict && matchedVerdict.score != null
+        ? Number(matchedVerdict.score)
+        : scoreMatch
+          ? Number(scoreMatch[1])
+          : null;
+    const hasClk = Boolean(agentClock(ag));
+    const memberStatus = classifyMemberStatus(ag, snap);
+    return [
+      ag.id,
+      ag.status || '',
+      memberStatus,
+      ag.is_historical ? 1 : 0,
+      sleeping ? 1 : 0,
+      displayName || '',
+      ag.conversation_id || '',
+      scoreVal,
+      hasClk ? 1 : 0,
+      state.openAgentId === ag.id ? 1 : 0,
+      ag.recovered_from_stall ? 1 : 0,
+      ag.stalled ? 1 : 0,
+      Math.max(0, Math.floor(Number(ag.stalled_count) || 0)),
+    ];
+  }
+
+  function patchAgentRowsInPlace(containerEl, allAgents, snap) {
+    if (!containerEl) return false;
+    const byId = new Map((allAgents || []).map((a) => [String(a.id), a]));
+    const wraps = containerEl.querySelectorAll('[data-row-wrap]');
+    if (!wraps.length) return false;
+    for (const wrap of wraps) {
+      const id = wrap.getAttribute('data-row-wrap');
+      const ag = byId.get(id);
+      if (!ag) continue;
+      const line = explainAgentMessage(ag, snap);
+      const rowLine = wrap.querySelector('.row-line');
+      if (rowLine && rowLine.textContent !== line) {
+        rowLine.textContent = line;
+      }
+      const compactDetail = wrap.querySelector('.row-compact-detail');
+      if (compactDetail) {
+        if (compactDetail.textContent !== line) compactDetail.textContent = line;
+        if (compactDetail.getAttribute('title') !== line) compactDetail.setAttribute('title', line);
+      }
+      const rowName = wrap.querySelector('.agent-row.is-compact .row-name');
+      if (rowName) {
+        const displayName = isJudgeAgent(ag) ? cleanJudgeTitle(ag.role) : ag.role;
+        const nextTitle = `${displayName}: ${line}`;
+        if (rowName.getAttribute('title') !== nextTitle) rowName.setAttribute('title', nextTitle);
+      }
+      const clk = agentClock(ag);
+      if (clk && ag.status !== 'pending') {
+        const timeEl = wrap.querySelector('.row-time');
+        if (timeEl && timeEl.textContent !== 'Pending' && timeEl.textContent !== 'Done' && timeEl.textContent !== clk) {
+          timeEl.textContent = clk;
+        }
+      }
+    }
+    return true;
+  }
+
+  // TAB 1 OVERVIEW: ALWAYS crisp, spacious live cards for Orchestrator + currently active agents ONLY.
+  // Historical & completed team members live cleanly in the dedicated Swarm-style Members tab!
+  function renderAgentGroups(snap) {
+    const all = (snap.agents || []).filter((a) => a && !a.is_planned);
+    const currentLaunch = all.filter((a) => !a.is_historical || isAgentActivelyRunning(a, snap));
+    const pool = currentLaunch.length > 0 ? currentLaunch : all;
+    const parts = [];
+
+    const lead = pickLeadAgents({ ...snap, agents: all });
+    const leadIds = new Set(lead.map((a) => a.id));
+    const activeSubs = pool.filter((a) => !leadIds.has(a.id) && isAgentActivelyRunning(a, snap));
+    const otherMembersCount = all.filter((a) => !leadIds.has(a.id) && !isAgentActivelyRunning(a, snap)).length;
+
+    if (lead.length > 0) {
+      parts.push(`
+        <section class="group-block" data-group="lead">
+          <h3 class="group-label"><span>Orchestrator</span><em class="tnum">${lead.length}</em></h3>
+          <div class="agent-list">${lead.map((a) => renderAgentRow(a, snap)).join('')}</div>
+        </section>
+      `);
+    }
+
+    if (activeSubs.length > 0) {
+      parts.push(`
+        <section class="group-block" data-group="active-subagents">
+          <h3 class="group-label"><span class="group-live-dot" aria-hidden="true"></span><span>Active agents</span><em class="tnum">${activeSubs.length}</em></h3>
+          <div class="agent-list">${activeSubs.map((a) => renderAgentRow(a, snap)).join('')}</div>
+        </section>
+      `);
+    } else if (otherMembersCount === 0) {
+      const waitMsg =
+        snap.status === 'cancelled'
+          ? 'Run cancelled. Start a new request to launch agents again.'
+          : 'No active sub-agents right now. They will appear here live as soon as they launch.';
+      parts.push(`
+        <section class="group-block" data-group="empty-subagents">
+          <h3 class="group-label"><span>Active agents</span><em class="tnum">0</em></h3>
+          <div class="wait-card">${waitMsg}</div>
+        </section>
+      `);
+    }
+
+    const structSig = JSON.stringify([
+      'overview',
+      snap.run_id || '',
+      snap.status || '',
+      lead.map((a) => computeAgentRowStruct(a, snap)),
+      activeSubs.map((a) => computeAgentRowStruct(a, snap)),
+      otherMembersCount,
+      all.length,
+    ]);
+    if (
+      state.lastGroupsHtml &&
+      structSig === state.lastGroupsStructSig &&
+      patchAgentRowsInPlace($('agentGroups'), all, snap)
+    ) {
+      return;
+    }
+
+    const nextHtml =
+      parts.join('') || '<div class="card" style="text-align:center;color:var(--ar-muted)">No agents recorded.</div>';
+    if (nextHtml !== state.lastGroupsHtml) {
+      state.lastGroupsHtml = nextHtml;
+      state.lastGroupsStructSig = structSig;
+      $('agentGroups').innerHTML = nextHtml;
+    }
+
+    if (state.openAgentId) {
+      const ag = all.find((a) => a.id === state.openAgentId);
+      const drawer = $('agentGroups')?.querySelector(`#drawer-${CSS.escape(state.openAgentId)}`);
+      if (ag && drawer) hydrateInlinePreview(ag, drawer);
+    }
+  }
+
+  // TAB 2 MEMBERS (SWARM TEAM DIRECTORY): full active + current done + inactive historical roster
+  function renderMembersTab(snap) {
+    const root = $('membersRoot');
+    if (!root || !snap) return;
+    const all = (snap.agents || []).filter((a) => a && !a.is_planned);
+    const parts = [];
+
+    const lead = pickLeadAgents({ ...snap, agents: all });
+    const leadIds = new Set(lead.map((a) => a.id));
+    const others = all.filter((a) => !leadIds.has(a.id));
+
+    const allCount = all.length;
+    const activeCount = all.filter((a) => classifyMemberStatus(a, snap) === 'active').length;
+    const doneCount = all.filter((a) => classifyMemberStatus(a, snap) === 'done').length;
+    const inactiveCount = all.filter((a) => classifyMemberStatus(a, snap) === 'inactive').length;
+
+    const filterPredicate = (a) => {
+      if (state.overviewFilter === 'active') return classifyMemberStatus(a, snap) === 'active';
+      if (state.overviewFilter === 'done') return classifyMemberStatus(a, snap) === 'done';
+      if (state.overviewFilter === 'inactive') return classifyMemberStatus(a, snap) === 'inactive';
+      return true;
+    };
+
+    const useGrouped = others.length >= 10;
+    const currentOthers = others.filter((a) => classifyMemberStatus(a, snap) !== 'inactive');
+    const inactiveOthers = others.filter((a) => classifyMemberStatus(a, snap) === 'inactive');
+
+    let visibleSections = [];
+    if (useGrouped) {
+      const sections = [];
+      if (currentOthers.length > 0) {
+        buildOverviewWaveGroups(currentOthers).forEach((s) => sections.push(s));
+      }
+      if (inactiveOthers.length > 0) {
+        sections.push({
+          key: 'inactive_members',
+          title: 'Inactive',
+          agents: inactiveOthers,
+          isTrackGroup: false,
+          isInactiveGroup: true,
+        });
+      }
+      const anyRunning = activeCount > 0;
+      visibleSections = sections
+        .map((sec, idx) => ({
+          ...sec,
+          filtered: sec.agents.filter(filterPredicate),
+          open:
+            sec.key === 'inactive_members'
+              ? Object.prototype.hasOwnProperty.call(state.overviewGroupsOpen, sec.key)
+                ? Boolean(state.overviewGroupsOpen[sec.key])
+                : state.overviewFilter === 'inactive' || (state.overviewFilter === 'all' && currentOthers.length === 0)
+              : isWaveGroupOpen(sec, idx, anyRunning),
+        }))
+        .filter((sec) => sec.filtered.length > 0);
+    }
+
+    const allOpen = visibleSections.length > 0 && visibleSections.every((s) => s.open);
+    const toggleAllLbl = allOpen ? 'Collapse all' : 'Expand all';
+    const toggleAllAct = allOpen ? 'collapse' : 'expand';
+
+    parts.push(`
+      <div class="swarm-toolbar" data-swarm-toolbar>
+        <div class="seg-control" role="group" aria-label="Filter team members">
+          <button type="button" class="seg-btn" data-overview-filter="all" aria-pressed="${String(state.overviewFilter === 'all')}">All <span class="seg-count tnum">${allCount}</span></button>
+          <button type="button" class="seg-btn" data-overview-filter="active" aria-pressed="${String(state.overviewFilter === 'active')}">Active <span class="seg-count tnum">${activeCount}</span></button>
+          <button type="button" class="seg-btn" data-overview-filter="done" aria-pressed="${String(state.overviewFilter === 'done')}">Done <span class="seg-count tnum">${doneCount}</span></button>
+          <button type="button" class="seg-btn" data-overview-filter="inactive" aria-pressed="${String(state.overviewFilter === 'inactive')}">Inactive <span class="seg-count tnum">${inactiveCount}</span></button>
+        </div>
+        ${useGrouped && visibleSections.length > 0 ? `<button type="button" class="swarm-toggle-all" data-toggle-all-waves="${toggleAllAct}">${toggleAllLbl}</button>` : ''}
+      </div>
+    `);
+
+    const filteredLead = lead.filter(filterPredicate);
+    if (filteredLead.length > 0) {
+      parts.push(`
+        <section class="group-block" data-group="members-lead">
+          <h3 class="group-label"><span>Orchestrator</span><em class="tnum">${filteredLead.length}</em></h3>
+          <div class="agent-list">${filteredLead.map((a) => renderAgentRow(a, snap)).join('')}</div>
+        </section>
+      `);
+    }
+
+    if (useGrouped) {
+      if (visibleSections.length === 0 && filteredLead.length === 0) {
+        const emptyMsg =
+          state.overviewFilter === 'active'
+            ? 'No active members right now.'
+            : state.overviewFilter === 'inactive'
+              ? 'No inactive members from previous requests.'
+              : state.overviewFilter === 'done'
+                ? 'No completed members for this request yet.'
+                : 'No members match this filter.';
+        parts.push(`
+          <div class="wait-card board-empty-filtered">
+            <p class="board-empty-text">${esc(emptyMsg)}</p>
+            <button type="button" class="graph-empty-reset" data-reset-overview-filter>Show all</button>
+          </div>
+        `);
+      } else if (visibleSections.length > 0) {
+        const accHtml = visibleSections
+          .map((sec) => {
+            const totalInSec = sec.filtered.length;
+            const actInSec = sec.filtered.filter((a) => classifyMemberStatus(a, snap) === 'active').length;
+            const doneInSec = sec.filtered.filter((a) => classifyMemberStatus(a, snap) === 'done').length;
+            const inactInSec = sec.filtered.filter((a) => classifyMemberStatus(a, snap) === 'inactive').length;
+            const agentWord = totalInSec === 1 ? 'agent' : 'agents';
+            const metaBits = [`${totalInSec} ${agentWord}`];
+            if (actInSec > 0) metaBits.push(`${actInSec} active`);
+            else if (doneInSec > 0) metaBits.push(`${doneInSec} done`);
+            else if (inactInSec > 0) metaBits.push(`${inactInSec} inactive`);
+            const bodyId = `wave-body-${sec.key}`;
+            const groupAttr = sec.isInactiveGroup ? ' data-group="members-inactive"' : '';
+            return `
+              <section class="wave-acc ${sec.open ? 'is-open' : ''}${sec.isInactiveGroup ? ' is-inactive-wave' : ''}" data-wave-acc="${esc(sec.key)}"${groupAttr}>
+                <button type="button" class="wave-acc-head" data-toggle-wave="${esc(sec.key)}" aria-expanded="${String(sec.open)}" aria-controls="${esc(bodyId)}">
+                  <span class="wave-acc-left">
+                    ${actInSec > 0 ? '<span class="group-live-dot" aria-hidden="true"></span>' : ''}
+                    <span class="wave-acc-title">${esc(sec.title)}</span>
+                    <span class="wave-acc-sep" aria-hidden="true">·</span>
+                    <span class="wave-acc-meta tnum">${esc(metaBits.join(' · '))}</span>
+                  </span>
+                  <svg class="wave-acc-chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4.5 6.5 8 10l3.5-3.5"/>
+                  </svg>
+                </button>
+                ${sec.open ? `<div class="wave-acc-body" id="${esc(bodyId)}">${sec.filtered.map((a) => renderCompactAgentRow(a, snap)).join('')}</div>` : ''}
+              </section>
+            `;
+          })
+          .join('');
+        parts.push(`<div class="wave-acc-stack">${accHtml}</div>`);
+      }
+    } else {
+      const filteredOthers = others.filter(filterPredicate);
+      const actList = filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'active');
+      const doneList = filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'done');
+      const pendingList = filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'pending');
+      const inactiveList = filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'inactive');
+      if (actList.length > 0) {
+        parts.push(`
+          <section class="group-block" data-group="members-active">
+            <h3 class="group-label"><span class="group-live-dot" aria-hidden="true"></span><span>Active</span><em class="tnum">${actList.length}</em></h3>
+            <div class="agent-list">${actList.map((a) => renderAgentRow(a, snap)).join('')}</div>
+          </section>
+        `);
+      }
+      if (doneList.length > 0) {
+        parts.push(`
+          <section class="group-block" data-group="members-done">
+            <h3 class="group-label"><span>Done</span><em class="tnum">${doneList.length}</em></h3>
+            <div class="agent-list">${doneList.map((a) => renderAgentRow(a, snap)).join('')}</div>
+          </section>
+        `);
+      }
+      if (pendingList.length > 0) {
+        parts.push(`
+          <section class="group-block" data-group="members-pending">
+            <h3 class="group-label"><span>Pending</span><em class="tnum">${pendingList.length}</em></h3>
+            <div class="agent-list">${pendingList.map((a) => renderAgentRow(a, snap)).join('')}</div>
+          </section>
+        `);
+      }
+      if (inactiveList.length > 0) {
+        parts.push(`
+          <section class="group-block" data-group="members-inactive">
+            <h3 class="group-label"><span>Inactive</span><em class="tnum">${inactiveList.length}</em></h3>
+            <div class="agent-list">${inactiveList.map((a) => renderAgentRow(a, snap)).join('')}</div>
+          </section>
+        `);
+      }
+      if (filteredLead.length === 0 && filteredOthers.length === 0) {
+        const emptyMsg =
+          state.overviewFilter === 'active'
+            ? 'No active members right now.'
+            : state.overviewFilter === 'inactive'
+              ? 'No inactive members from previous requests.'
+              : state.overviewFilter === 'done'
+                ? 'No completed members for this request yet.'
+                : 'No members match the selected filter.';
+        parts.push(`
+          <div class="wait-card board-empty-filtered">
+            <p class="board-empty-text">${esc(emptyMsg)}</p>
+            <button type="button" class="graph-empty-reset" data-reset-overview-filter>Show all</button>
+          </div>
+        `);
+      }
+    }
+
+    const memStructSig = JSON.stringify([
+      'members',
+      snap.run_id || '',
+      snap.status || '',
+      state.overviewFilter,
+      useGrouped,
+      allCount,
+      activeCount,
+      doneCount,
+      inactiveCount,
+      filteredLead.map((a) => computeAgentRowStruct(a, snap)),
+      useGrouped
+        ? visibleSections.map((s) => [s.key, s.open, s.filtered.map((a) => computeAgentRowStruct(a, snap))])
+        : others.filter(filterPredicate).map((a) => computeAgentRowStruct(a, snap)),
+    ]);
+    if (
+      state.lastMembersHtml &&
+      memStructSig === state.lastMembersStructSig &&
+      patchAgentRowsInPlace(root, all, snap)
+    ) {
+      return;
+    }
+
+    const nextHtml = parts.join('');
+    if (nextHtml !== state.lastMembersHtml) {
+      state.lastMembersHtml = nextHtml;
+      state.lastMembersStructSig = memStructSig;
+      root.innerHTML = nextHtml;
+    }
+
+    if (state.openAgentId) {
+      const ag = all.find((a) => a.id === state.openAgentId);
+      const drawer = root.querySelector(`#drawer-${CSS.escape(state.openAgentId)}`);
+      if (ag && drawer) hydrateInlinePreview(ag, drawer);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // TAB 2: BOARD (SWARM SHARED FEED WITH @MENTIONS & DOM MEMOIZATION)
+  // -------------------------------------------------------------------------
+  const BOARD_KIND_LABEL = {
+    brief: 'Brief',
+    handoff: 'Handoff',
+    verdict: 'Verdict',
+    update: 'Update',
+    steering: 'Steering',
+  };
+
+  function boardAuthorHandle(post) {
+    const role = String(post?.author_role || '').trim();
+    const low = role.toLowerCase();
+    const aid = String(post?.author_id || '').toLowerCase();
+    if (aid === 'user_steering' || low === 'user') {
+      return '@user';
+    }
+    if (
+      aid === 'live_lead' ||
+      low.includes('chef d') ||
+      low.includes('orchestr') ||
+      low.includes('directeur') ||
+      low.includes('director') ||
+      low.includes('affûteur') ||
+      low.includes('affuteur') ||
+      low.includes('sharpen')
+    ) {
+      return '@orchestrator';
+    }
+    if (low.includes('détecteur') || low.includes('detecteur') || low.includes('routeur') || low.includes('router') || low.includes('studios')) {
+      return '@studios';
+    }
+    if (low.includes('ancrage') || low.includes('ground') || low.includes('mobbin') || low.includes('référence') || low.includes('reference')) {
+      return '@grounding';
+    }
+    if (low.includes('sélecteur') || low.includes('selecteur') || low.includes('selector') || low.includes('visuel') || low.includes('visual') || low.includes('a/b')) {
+      return '@visual';
+    }
+    if (low.includes('fusion') || low.includes('synth') || low.includes('finale') || low.includes('champion')) {
+      return '@champion';
+    }
+    if (low.includes('avocat') || low.includes('diable') || low.includes('devil') || low.includes('advocate')) {
+      return '@advocate';
+    }
+    if (low.includes('juge') || low.includes('judge') || low.includes('jury') || low.includes('benchmark')) {
+      return '@jury';
+    }
+    const clean = role
+      .replace(/^R\d+\s*·\s*/i, '')
+      .replace(/^V\d+\s*·\s*/i, '')
+      .replace(/\(.*?\)/g, ' ')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    const tokens = clean.split(/\s+/).filter(Boolean);
+    if (!tokens.length) return '@agent';
+    const two = tokens.slice(0, 2).join('-');
+    return `@${two.length <= 20 ? two : tokens[0].slice(0, 16)}`;
+  }
+
+  function isBoardTrackAuthor(post) {
+    const r = String(post?.author_role || '').toLowerCase();
+    const aid = String(post?.author_id || '').toLowerCase();
+    return /^v\d+\s*·/.test(r) || r.includes('piste') || r.includes('track') || aid.includes('compete') || /^demo_c\d/.test(aid);
+  }
+
+  function isBoardJuryPost(post) {
+    if (!post) return false;
+    if (post.kind === 'verdict') return true;
+    const low = String(post.author_role || '').toLowerCase();
+    if (low.includes('juge') || low.includes('judge') || low.includes('jury') || low.includes('avocat') || low.includes('advocate') || low.includes('devil') || low.includes('benchmark')) {
+      return true;
+    }
+    return (post.mentions || []).some((m) => m === '@jury' || m === '@advocate' || m === '@avocat');
+  }
+
+  function renderBoard(snap) {
+    const feedEl = $('boardFeed');
+    if (!feedEl) return;
+    const allPosts = (Array.isArray(snap?.board_posts) ? snap.board_posts : []).filter(
+      (p) => p && !/^(APPROVE|REVISE|REJECT)\.?$/i.test(String(p.body_fr || '').trim())
+    );
+
+    document.querySelectorAll('[data-board-filter]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.getAttribute('data-board-filter') === state.boardFilter));
+    });
+
+    const filtered = allPosts.filter((p) => {
+      if (state.boardFilter === 'mentions' && (!Array.isArray(p.mentions) || p.mentions.length === 0)) {
+        return false;
+      }
+      if (state.boardFilter === 'jury' && !isBoardJuryPost(p)) {
+        return false;
+      }
+      if (state.boardMention) {
+        const needle = state.boardMention.toLowerCase();
+        const inMentions = (p.mentions || []).some((m) => String(m).toLowerCase() === needle);
+        const authorHandle = boardAuthorHandle(p);
+        const byAuthor =
+          authorHandle === needle ||
+          (needle === '@chef' && authorHandle === '@orchestrator') ||
+          (needle === '@orchestrator' && authorHandle === '@chef') ||
+          ((needle === '@tracks' || needle === '@pistes') && isBoardTrackAuthor(p));
+        if (!inMentions && !byAuthor) return false;
+      }
+      return true;
+    });
+
+    const isFiltered = state.boardFilter !== 'all' || Boolean(state.boardMention);
+    const countEl = $('boardCount');
+    if (countEl) {
+      const noun = allPosts.length === 1 ? 'post' : 'posts';
+      countEl.textContent = isFiltered
+        ? `${filtered.length}/${allPosts.length} ${noun}`
+        : `${allPosts.length} ${noun}`;
+    }
+
+    const activeBar = $('boardActiveMentionBar');
+    if (activeBar) {
+      if (state.boardMention) {
+        activeBar.classList.remove('hidden');
+        activeBar.innerHTML = `
+          <span class="board-filter-label">Active filter <span class="board-filter-pill">${esc(state.boardMention)}</span></span>
+          <button type="button" class="board-clear-btn" data-clear-board-mention>Clear</button>
+        `;
+      } else {
+        activeBar.classList.add('hidden');
+        activeBar.innerHTML = '';
+      }
+    }
+
+    const boardSig = JSON.stringify([
+      snap?.run_id || '',
+      state.boardFilter,
+      state.boardMention,
+      filtered.map((p) => `${p.id}|${p.seq}|${p.author_status}|${p.kind}|${(p.mentions || []).join(',')}|${p.body_fr}|${p.ts || ''}|${p.author_conversation_id || ''}`),
+    ]);
+    if (boardSig === state.lastBoardSig) return;
+    state.lastBoardSig = boardSig;
+
+    if (allPosts.length === 0) {
+      feedEl.innerHTML =
+        '<div class="wait-card">No agent board activity yet. Briefs, handoffs, and verdicts will appear here live with @mentions.</div>';
+      return;
+    }
+
+    if (filtered.length === 0) {
+      feedEl.innerHTML = `
+        <div class="wait-card board-empty-filtered">
+          <p class="board-empty-text">No posts match the selected filter.</p>
+          <button type="button" class="graph-empty-reset" data-reset-board-filters>Show all</button>
+        </div>
+      `;
+      return;
+    }
+
+    feedEl.innerHTML = filtered
+      .map((p) => {
+        const isRunning = p.author_status === 'running';
+        const m = mascotForAgent({ id: p.author_id, role: p.author_role, status: p.author_status }, !isRunning);
+        const clk = formatClockHHMM(p.ts);
+        const kindLabel = BOARD_KIND_LABEL[p.kind] || 'Update';
+        const mentions = Array.isArray(p.mentions) ? p.mentions.filter(Boolean) : [];
+        const mentionsHtml = mentions.length
+          ? `<div class="board-mentions">${mentions
+              .map((tag) => {
+                const isTagOn = state.boardMention && state.boardMention.toLowerCase() === String(tag).toLowerCase();
+                return `<button type="button" class="mention-chip" data-board-mention="${esc(tag)}" aria-pressed="${String(Boolean(isTagOn))}">${esc(tag)}</button>`;
+              })
+              .join('')}</div>`
+          : '';
+        const footHtml = p.author_conversation_id
+          ? `<div class="board-foot"><button type="button" class="row-link-btn" style="margin:0" data-open-native-agent="${esc(p.author_conversation_id)}">Open chat</button></div>`
+          : '';
+        const matchCls = state.boardMention ? ' is-mention-match' : '';
+
+        return `
+          <article class="board-post${matchCls}" data-board-post="${esc(p.id)}">
+            <div class="board-post-head">
+              <span class="board-av" style="background:${m.tile}">
+                ${mascotMediaHtml(m, m.shortRole)}
+                ${isRunning ? '<span class="row-dot running" aria-hidden="true"></span>' : ''}
+              </span>
+              <div class="board-author-wrap">
+                <span class="board-author" title="${esc(p.author_role)}">${esc(p.author_role)}</span>
+                <span class="board-kind">${esc(kindLabel)}</span>
+              </div>
+              <span class="board-meta tnum">
+                ${clk ? `<span class="board-time">${esc(clk)}</span>` : ''}
+                <span class="board-seq">#${esc(p.seq)}</span>
+              </span>
+            </div>
+            ${mentionsHtml}
+            <p class="board-body">${esc(p.body_fr)}</p>
+            ${footHtml}
+          </article>
+        `;
+      })
+      .join('');
+  }
+
+  // -------------------------------------------------------------------------
+  // TAB 4: JURY OPTION A (OUTPUT QUALITY + REAL EVOLUTION + 3 PILLAR BARS)
+  // -------------------------------------------------------------------------
+  function scopeJuryRoundsForRun(exps, latestRunId) {
+    const list = Array.isArray(exps) ? exps.filter(Boolean) : [];
+    if (list.length === 0) return [];
+    const hasRunIds = list.some((r) => Boolean(r.source_run_id));
+    if (!hasRunIds) return list;
+    if (latestRunId) {
+      const matched = list.filter((r) => r.source_run_id === latestRunId);
+      if (matched.length > 0) return matched;
+    }
+    const lastRunId = list[list.length - 1]?.source_run_id;
+    return lastRunId ? list.filter((r) => r.source_run_id === lastRunId) : list;
+  }
+
+  function formatJuryEvolution(exps, verdicts, latestRunId = null) {
+    const scoped = scopeJuryRoundsForRun(exps, latestRunId);
+    const scores = scoped
+      .map((r) => (r && r.min_score != null ? Number(r.min_score) : NaN))
+      .filter((n) => Number.isFinite(n));
+    if (scores.length >= 2) {
+      const first = Math.round(scores[0]);
+      const last = Math.round(scores[scores.length - 1]);
+      const delta = last - first;
+      const sign = delta > 0 ? `+${delta}` : String(delta);
+      const cls = delta > 0 ? 'jq-delta is-pos' : 'jq-delta';
+      return `${first} → ${last} <span class="${cls}">(${sign})</span>`;
+    }
+    if (scores.length === 1 || (verdicts && verdicts.length > 0)) {
+      const firstEntry = scoped[0];
+      const rawRound = firstEntry?.run_round ?? (firstEntry?.source_run_id ? 1 : firstEntry?.round) ?? 1;
+      const rNum = Number(rawRound);
+      return `<span class="jq-evo-muted">Round ${Number.isFinite(rNum) && rNum > 0 ? rNum : 1}</span>`;
+    }
+    return '<span class="jq-evo-muted">Pending</span>';
+  }
+
+  function computeJuryPillars(verdicts, preflight, fallbackScore) {
+    const rawList = (Array.isArray(verdicts) ? verdicts : []).filter((v) => v && typeof v === 'object');
+    const clamp = (n) => Math.max(0, Math.min(100, Math.round(n)));
+
+    const avgField = (arr, field) => {
+      const vals = arr
+        .map((v) => v?.[field])
+        .filter((x) => x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x)))
+        .map((x) => Number(x));
+      if (vals.length === 0) return null;
+      return clamp(vals.reduce((s, n) => s + n, 0) / vals.length);
+    };
+
+    const realEng = avgField(rawList, 'score_engineering');
+    const realDes = avgField(rawList, 'score_design');
+    const realPol = avgField(rawList, 'score_polish');
+
+    const list = rawList.filter((v) => v.score != null && Number.isFinite(Number(v.score)));
+    if (list.length === 0 && fallbackScore == null && realEng == null && realDes == null && realPol == null) {
+      return [
+        { key: 'engineering', label: 'Engineering', score: null },
+        { key: 'design', label: 'Design', score: null },
+        { key: 'polish', label: 'Polish', score: null },
+      ];
+    }
+
+    const avg = (arr, fb) =>
+      arr.length > 0 ? arr.reduce((sum, v) => sum + Number(v.score || 0), 0) / arr.length : fb;
+    const allAvg = avg(list, Number(fallbackScore ?? realEng ?? realDes ?? realPol ?? 0));
+
+    const techJudges = list.filter((v) => /tech|proof|preuve|code|secur|s[eé]cur|test|complet|engineer/i.test(String(v.judge || '')));
+    const designJudges = list.filter((v) => /design|qualit|benchmark|world|mondial|visual|visuel|ui|skill/i.test(String(v.judge || '')));
+    const finishJudges = list.filter((v) => /advocate|devil|avocat|diable|audit|polish|finition/i.test(String(v.judge || '')));
+
+    const sc = preflight?.static_checks || {};
+    const staticErrs = ['json_errors', 'py_syntax_errors', 'ruff_issues', 'secret_hits'].reduce(
+      (sum, k) => sum + (Array.isArray(sc[k]) ? sc[k].length : 0),
+      0
+    );
+    const missingVis = Array.isArray(preflight?.visual_artifacts?.missing)
+      ? preflight.visual_artifacts.missing.length
+      : 0;
+    const longDashes = Number(preflight?.disk_long_dashes?.total_count || 0);
+
+    const blockers = list.reduce((sum, v) => sum + (Array.isArray(v.blocking_issues) ? v.blocking_issues.length : 0), 0);
+    const minors = list.reduce((sum, v) => sum + (Array.isArray(v.minor_polish_issues) ? v.minor_polish_issues.length : 0), 0);
+    const anti = list.reduce((sum, v) => sum + (Array.isArray(v.anti_patterns_triggered) ? v.anti_patterns_triggered.length : 0), 0);
+    const caps = list.reduce((sum, v) => sum + (Array.isArray(v.caps_applied) ? v.caps_applied.length : 0), 0);
+
+    const engScore = realEng ?? clamp(avg(techJudges, allAvg) - Math.min(15, staticErrs * 5));
+    const designScore = realDes ?? clamp(avg(designJudges, allAvg) - Math.min(12, missingVis * 6));
+    const distinctFinish = finishJudges.filter((v) => !designJudges.includes(v));
+    const finishBase = distinctFinish.length > 0 ? avg(distinctFinish, allAvg) : allAvg;
+    const finishPenalty = Math.min(20, blockers * 4 + Math.min(3, minors) + anti * 3 + caps * 3 + Math.min(10, longDashes * 5));
+    const polishScore = realPol ?? clamp(finishBase - finishPenalty);
+
+    return [
+      { key: 'engineering', label: 'Engineering', score: engScore },
+      { key: 'design', label: 'Design', score: designScore },
+      { key: 'polish', label: 'Polish', score: polishScore },
+    ];
+  }
+
+  function formatPhaseDurationShort(sec) {
+    if (sec === null || sec === undefined || sec === '' || typeof sec === 'boolean') return '';
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n < 0) return '';
+    const s = Math.round(n);
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m`;
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${String(m).padStart(2, '0')}m`;
+  }
+
+  function formatPhaseTimingsHtml(phaseTimings) {
+    if (!Array.isArray(phaseTimings) || phaseTimings.length === 0) return '';
+    const valid = [];
+    for (const p of phaseTimings) {
+      if (!p || typeof p !== 'object') continue;
+      const label = stripLongDashes(String(p.label || p.id || '').trim());
+      const dur = formatPhaseDurationShort(p.duration_s);
+      if (!label || !dur) continue;
+      valid.push({ id: String(p.id || label.toLowerCase()), label, dur });
+    }
+    if (valid.length === 0) return '';
+    const itemsHtml = valid
+      .map(
+        (item) =>
+          `<span class="jq-timing-item" data-phase="${esc(item.id)}"><span class="jq-timing-lbl">${esc(item.label)}</span><span class="jq-timing-dur tnum">${esc(item.dur)}</span></span>`
+      )
+      .join('');
+    return `<div class="jq-timings tnum" aria-label="Phase durations">${itemsHtml}</div>`;
+  }
+
+  function renderJuryQualityCard(exps, verdicts, target, bestMin, preflight, opts = {}) {
+    const juryPending = Boolean(opts?.juryPending);
+    const pendingLabel = String(opts?.pendingLabel || 'Pending');
+    const latestRunId = opts?.latestRunId || null;
+    const phaseTimings = Array.isArray(opts?.phaseTimings) ? opts.phaseTimings : [];
+    const scopedExps = scopeJuryRoundsForRun(exps, latestRunId);
+
+    const roundScores = scopedExps
+      .map((r) => (r && r.min_score != null ? Number(r.min_score) : NaN))
+      .filter((n) => Number.isFinite(n));
+    const verdictScores = (verdicts || [])
+      .map((v) => (v && v.score != null ? Number(v.score) : NaN))
+      .filter((n) => Number.isFinite(n));
+
+    const score = juryPending
+      ? null
+      : bestMin != null && Number.isFinite(Number(bestMin))
+        ? Math.round(Number(bestMin))
+        : roundScores.length > 0
+          ? Math.round(roundScores[roundScores.length - 1])
+          : verdictScores.length > 0
+            ? Math.round(Math.min(...verdictScores))
+            : null;
+
+    const aggTone = juryPending ? 'empty' : aggregateVerdictsTone(score, verdicts, target);
+    const scoreTone = aggTone === 'empty' ? 'is-empty' : `is-${aggTone}`;
+
+    const evoHtml = juryPending
+      ? `<span class="jq-evo-muted">${esc(pendingLabel)}</span>`
+      : formatJuryEvolution(scopedExps, verdicts, latestRunId);
+    const pillars = juryPending
+      ? [
+          { key: 'engineering', label: 'Engineering', score: null },
+          { key: 'design', label: 'Design', score: null },
+          { key: 'polish', label: 'Polish', score: null },
+        ]
+      : computeJuryPillars(verdicts, preflight, score);
+    const barsHtml = pillars
+      .map((p) => {
+        const ratio = p.score == null ? 0 : Math.max(0, Math.min(1, p.score / 100));
+        const valTxt = p.score == null ? '--' : String(p.score);
+        return `
+          <div class="jq-pillar" data-pillar="${esc(p.key)}">
+            <span class="jq-pillar-lbl">${esc(p.label)}</span>
+            <span class="jq-pillar-track" aria-hidden="true">
+              <span class="jq-pillar-fill" style="transform:scaleX(${ratio.toFixed(3)})"></span>
+            </span>
+            <span class="jq-pillar-val tnum${p.score == null ? ' is-empty' : ''}">${valTxt}</span>
+          </div>
+        `;
+      })
+      .join('');
+
+    const ariaScore = score == null ? 'Jury score pending' : `Jury score: ${score} out of 100`;
+    const timingsHtml = !juryPending && phaseTimings.length > 0 ? formatPhaseTimingsHtml(phaseTimings) : '';
+    return `
+      <div class="curve-head">
+        <h2 class="card-title">Output quality</h2>
+        <span class="jq-evo tnum">${evoHtml}</span>
+      </div>
+      <div class="jq-body">
+        <div class="jq-score" aria-label="${esc(ariaScore)}">
+          <span class="jq-score-val ${scoreTone} tnum">${score == null ? '--' : score}</span>
+          <span class="jq-score-unit tnum">/100</span>
+        </div>
+        <div class="jq-sep" aria-hidden="true"></div>
+        <div class="jq-pillars">${barsHtml}</div>
+      </div>
+      ${timingsHtml}
+    `;
+  }
+
+  function describeVisualArtifact(a) {
+    const rawName = String(a?.label || a?.id || '').replace(/\.[a-z0-9]+$/i, '');
+    const low = rawName.toLowerCase();
+
+    const widthMatch = low.match(/(?:^|[_-])(300|320|360|375|390|420|430|768|1024|1280|1440|1920)(?:[_-]|$)/);
+    const widthVal = widthMatch ? Number(widthMatch[1]) : null;
+    const formatTxt =
+      widthVal === 300 || widthVal === 320
+        ? `Ultra-narrow pane, ${widthVal} px`
+        : widthVal === 420
+          ? 'Side pane, 420 px'
+          : widthVal === 1440
+            ? 'Full screen, 1440 px'
+            : widthVal
+              ? `Width ${widthVal} px`
+              : '';
+
+    const isLight = low.includes('light') || low.includes('clair');
+    const isDark = low.includes('dark') || low.includes('sombre');
+    const themeTxt = isLight ? 'Light theme' : isDark ? 'Dark theme' : '';
+    const suffix = [formatTxt, themeTxt].filter(Boolean).join(' · ');
+
+    if (low.includes('graph') && (low.includes('network') || low.includes('reseau'))) {
+      return {
+        title: `Network graph${widthVal ? ` · ${widthVal} px` : ''}`,
+        desc: `Verifies radial Network view, curved edges, and exchange count badges${formatTxt ? ` (${formatTxt.toLowerCase()})` : ''}.`,
+        pairGroup: `graph_network_${widthVal || 'std'}`,
+        pairSide: isLight ? 'light' : 'dark',
+      };
+    }
+    if (low.includes('graph') && (low.includes('steps') || low.includes('etapes'))) {
+      return {
+        title: `Steps graph${widthVal ? ` · ${widthVal} px` : ''}`,
+        desc: `Verifies the 4 lanes (Prep, Tracks, Champion, Jury), handoff edges, and zero vertical whitespace${formatTxt ? ` (${formatTxt.toLowerCase()})` : ''}.`,
+        pairGroup: `graph_steps_${widthVal || 'std'}`,
+        pairSide: isLight ? 'light' : 'dark',
+      };
+    }
+    if (low.includes('graph') && (low.includes('hide') || low.includes('inactive'))) {
+      return {
+        title: `Idle graph${widthVal ? ` · ${widthVal} px` : ''}`,
+        desc: 'Verifies graph legibility when all agents are completed or idle.',
+        pairGroup: null,
+        pairSide: null,
+      };
+    }
+    if (low.includes('drawer') || low.includes('tiroir')) {
+      return {
+        title: `Agent drawer${widthVal ? ` · ${widthVal} px` : ''}`,
+        desc: `Confirms long file paths and summaries wrap cleanly without overflow${formatTxt ? ` (${formatTxt.toLowerCase()})` : ''}.`,
+        pairGroup: null,
+        pairSide: null,
+      };
+    }
+    if (low.includes('board') || low.includes('echang')) {
+      return {
+        title: `Board tab${suffix ? ` · ${suffix}` : ''}`,
+        desc: 'Verifies shared agent feed, clickable @mentions, filters, and mascots.',
+        pairGroup: `board_${widthVal || 'std'}${low.includes('filtered') ? '_filtered' : ''}`,
+        pairSide: isLight ? 'light' : 'dark',
+      };
+    }
+    if (low.includes('overview') || low.includes('accueil')) {
+      const subKey = low.includes('noscore') ? '_noscore' : low.includes('menu') ? '_menu' : '';
+      return {
+        title: `Overview${suffix ? ` · ${suffix}` : ''}`,
+        desc: isLight
+          ? 'Verifies light-theme legibility: goal, queued follow-ups, tasks, active agents, and Dynamic Island.'
+          : 'Verifies Goal card, active tasks, Live status pill, active agents, and spacing.',
+        pairGroup: `overview_${widthVal || 'std'}${subKey}`,
+        pairSide: isLight ? 'light' : 'dark',
+      };
+    }
+    if (low.includes('jury')) {
+      return {
+        title: `Jury tab${suffix ? ` · ${suffix}` : ''}`,
+        desc: 'Verifies Output quality pillar bars and judge verdicts.',
+        pairGroup: `jury_${widthVal || 'std'}`,
+        pairSide: isLight ? 'light' : 'dark',
+      };
+    }
+    if (low.includes('mascot') || low.includes('live2d')) {
+      return {
+        title: 'Mascot verification sheet',
+        desc: 'Checks sharpness, transparency, and smooth looping of 2D animated mascots.',
+        pairGroup: null,
+        pairSide: null,
+      };
+    }
+    if (low.includes('island') || low.includes('focus')) {
+      return {
+        title: `Dynamic Island${low.includes('idle') ? ' · Idle' : ' · Live'}`,
+        desc: low.includes('idle')
+          ? 'Confirms the island retracts cleanly to 0px when no agent is running.'
+          : 'Confirms smooth spring reveal of the live activity island below tabs.',
+        pairGroup: 'island_state',
+        pairSide: low.includes('idle') ? 'idle' : 'live',
+      };
+    }
+    if (low.includes('contact_sheet') || low.includes('poster')) {
+      return {
+        title: 'Video keyframe contact sheet',
+        desc: 'Verifies composition, pacing, and sharpness across main scenes before approval.',
+        pairGroup: null,
+        pairSide: null,
+      };
+    }
+
+    const cleanReadable = rawName
+      .replace(/^(qa|v\d+|screen|capture)[_-]*/i, '')
+      .replace(/[_-]+/g, ' ')
+      .trim();
+    const prettyTitle = cleanReadable
+      ? cleanReadable.charAt(0).toUpperCase() + cleanReadable.slice(1)
+      : 'Verification capture';
+    return {
+      title: suffix ? `${prettyTitle} · ${suffix}` : prettyTitle,
+      desc: 'Rendered capture inspected by the Jury to confirm zero visual defects.',
+      pairGroup: null,
+      pairSide: null,
+    };
+  }
+
+  function findComparablePair(items) {
+    // Only offer the Before/After slider when two captures genuinely share the exact same view & viewport!
+    const byGroup = new Map();
+    for (const item of items) {
+      if (!item.meta?.pairGroup) continue;
+      const arr = byGroup.get(item.meta.pairGroup) || [];
+      arr.push(item);
+      byGroup.set(item.meta.pairGroup, arr);
+    }
+    for (const [, arr] of byGroup) {
+      if (arr.length < 2) continue;
+      const darkOrLive = arr.find((x) => x.meta.pairSide === 'dark' || x.meta.pairSide === 'live');
+      const lightOrIdle = arr.find((x) => x.meta.pairSide === 'light' || x.meta.pairSide === 'idle');
+      if (darkOrLive && lightOrIdle && darkOrLive !== lightOrIdle) {
+        return {
+          left: darkOrLive,
+          right: lightOrIdle,
+          leftTag: darkOrLive.meta.pairSide === 'live' ? 'Live' : 'Dark theme',
+          rightTag: lightOrIdle.meta.pairSide === 'idle' ? 'Idle' : 'Light theme',
+        };
+      }
+    }
+    return null;
+  }
+
+  function renderVerdictDetailsHtml(v, target) {
+    const sc = Number(v?.score || 0);
+    const issues = cleanTextList(v?.blocking_issues);
+    const minor = cleanTextList(v?.minor_polish_issues);
+    const strengths =
+      Array.isArray(v?.strengths) && v.strengths.length > 0
+        ? cleanTextList(v.strengths)
+        : cleanTextList(v?.points_forts_fr);
+    const caps = cleanTextList(v?.caps_applied);
+    const rawScore = Number(v?.score_before_cap || 0);
+    const fullSummary = plainVerdictSummary(v, target);
+    const blocks = [];
+
+    blocks.push(`
+      <div class="tl-sec">
+        <div class="tl-sec-label">Summary</div>
+        <p class="tl-sec-text">${esc(fullSummary)}</p>
+      </div>
+    `);
+
+    if (caps.length > 0 || (rawScore > 0 && rawScore - sc >= 4)) {
+      const capLabels = caps.map(formatCapLabel);
+      const capNote =
+        caps.length > 0
+          ? `Score cap applied (${capLabels.join(', ')}): capped at ${sc}/100 until blocking issues are resolved.`
+          : `Evaluated at ${rawScore}/100, adjusted to ${sc}/100 under strict Jury scoring rules.`;
+      blocks.push(`
+        <div class="tl-sec">
+          <div class="tl-sec-label is-warn">Score note</div>
+          <p class="tl-sec-text">${esc(capNote)}</p>
+        </div>
+      `);
+    }
+
+    if (issues.length > 0) {
+      blocks.push(`
+        <div class="tl-sec">
+          <div class="tl-sec-label is-bad">Blocking issues (${issues.length})</div>
+          <ul class="tl-checklist is-bad">
+            ${issues.slice(0, 5).map((x) => `<li>${esc(String(x))}</li>`).join('')}
+          </ul>
+        </div>
+      `);
+    }
+
+    if (minor.length > 0) {
+      blocks.push(`
+        <div class="tl-sec">
+          <div class="tl-sec-label is-warn">Minor polish (${minor.length})</div>
+          <ul class="tl-checklist is-warn">
+            ${minor.slice(0, 4).map((x) => `<li>${esc(String(x))}</li>`).join('')}
+          </ul>
+        </div>
+      `);
+    }
+
+    if (strengths.length > 0) {
+      blocks.push(`
+        <div class="tl-sec">
+          <div class="tl-sec-label is-ok">Strengths (${strengths.length})</div>
+          <ul class="tl-checklist is-ok">
+            ${strengths.slice(0, 4).map((x) => `<li>${esc(String(x))}</li>`).join('')}
+          </ul>
+        </div>
+      `);
+    }
+
+    return blocks.join('');
+  }
+
+  function renderJuryHistoryBubble(snap) {
+    const section = $('juryHistorySection');
+    if (!section) return;
+    const runs = Array.isArray(snap?.previous_jury_runs)
+      ? snap.previous_jury_runs.filter((r) => r && typeof r === 'object')
+      : [];
+    if (runs.length === 0) {
+      section.classList.add('hidden');
+      if (state.lastJuryHistorySig !== '') {
+        state.lastJuryHistorySig = '';
+        section.innerHTML = '';
+      }
+      return;
+    }
+
+    section.classList.remove('hidden');
+    const isOpen = Boolean(state.juryHistoryOpen);
+    const sig = JSON.stringify([
+      snap?.run_id || '',
+      isOpen,
+      runs.map((r, idx) => {
+        const rk = String(r.run_id || `prev_run_${idx}`);
+        return [
+          rk,
+          Boolean(state.juryHistoryRunOpen[rk]),
+          r.min_score ?? null,
+          r.rounds_count ?? null,
+          r.title || '',
+          r.finished_at || '',
+          Array.isArray(r.verdicts) ? r.verdicts.length : 0,
+        ];
+      }),
+    ]);
+    if (sig === state.lastJuryHistorySig && section.innerHTML) return;
+    state.lastJuryHistorySig = sig;
+
+    const latestRun = runs[0];
+    const latestMin =
+      latestRun?.min_score != null && Number.isFinite(Number(latestRun.min_score))
+        ? Math.round(Number(latestRun.min_score))
+        : null;
+    const latestHintHtml =
+      !isOpen && latestMin != null
+        ? `<span class="jury-history-latest tnum">Latest ${latestMin}/100</span>`
+        : '';
+
+    let bodyHtml = '';
+    if (isOpen) {
+      const itemsHtml = runs
+        .map((run, idx) => {
+          const runKey = String(run.run_id || `prev_run_${idx}`);
+          const runBodyId = `jury-history-run-${idx}`;
+          const isRunOpen = Boolean(state.juryHistoryRunOpen[runKey]);
+          const runTarget = Number(run.target_score || snap?.target_score || 93);
+          const runVerdicts = Array.isArray(run.verdicts)
+            ? run.verdicts.filter((v) => v && typeof v === 'object')
+            : [];
+          const scoreVals = runVerdicts
+            .map((v) => (v.score != null ? Number(v.score) : NaN))
+            .filter(Number.isFinite);
+          const minScore =
+            run.min_score != null && Number.isFinite(Number(run.min_score))
+              ? Math.round(Number(run.min_score))
+              : scoreVals.length > 0
+                ? Math.round(Math.min(...scoreVals))
+                : null;
+          const hasBlockers = runVerdicts.some((v) => cleanTextList(v.blocking_issues).length > 0);
+          const runTone =
+            minScore == null
+              ? ''
+              : run.approved === true && !hasBlockers
+                ? 'ok'
+                : aggregateVerdictsTone(minScore, runVerdicts, runTarget);
+          const runNum = Number(run.run_number);
+          const fallbackTitle =
+            Number.isFinite(runNum) && runNum > 0
+              ? `Run #${Math.floor(runNum)}`
+              : `Previous run ${runs.length - idx}`;
+          const runTitle = stripLongDashes(String(run.title || '').trim()) || fallbackTitle;
+          const roundsNum = Math.max(1, Math.floor(Number(run.rounds_count) || 1));
+          const roundLbl = roundsNum > 1 ? `${roundsNum} rounds` : 'Round 1';
+          const timeLbl = formatHistoryTimestamp(run.finished_at);
+          const metaParts = [];
+          if (Number.isFinite(runNum) && runNum > 0 && !/^run\s*#?\d+/i.test(runTitle)) {
+            metaParts.push(`Run #${Math.floor(runNum)}`);
+          }
+          metaParts.push(roundLbl);
+          if (runVerdicts.length > 0) {
+            metaParts.push(`${runVerdicts.length} judge${runVerdicts.length > 1 ? 's' : ''}`);
+          }
+          if (timeLbl) metaParts.push(timeLbl);
+
+          let runDetailHtml = '';
+          if (isRunOpen) {
+            const pObj = run.pillars && typeof run.pillars === 'object' ? run.pillars : null;
+            const pickPillar = (val) =>
+              val != null && val !== '' && Number.isFinite(Number(val)) ? Math.round(Number(val)) : null;
+            const pEng = pickPillar(pObj?.engineering);
+            const pDes = pickPillar(pObj?.design);
+            const pPol = pickPillar(pObj?.polish);
+            const pillarsList =
+              pEng != null || pDes != null || pPol != null
+                ? [
+                    { label: 'Engineering', score: pEng },
+                    { label: 'Design', score: pDes },
+                    { label: 'Polish', score: pPol },
+                  ].filter((p) => p.score != null)
+                : runVerdicts.length > 0
+                  ? computeJuryPillars(runVerdicts, null, minScore).filter((p) => p.score != null)
+                  : [];
+
+            const pillarsHtml = pillarsList.length
+              ? `<div class="jury-history-pillars" aria-label="Pillar scores">${pillarsList
+                  .map(
+                    (p) =>
+                      `<span class="jury-history-pillar-pill tnum"><span>${esc(p.label)}</span><strong>${p.score}</strong></span>`
+                  )
+                  .join('')}</div>`
+              : '';
+
+            const verdictsHtml =
+              runVerdicts.length > 0
+                ? `<div class="jury-history-verdicts">${runVerdicts
+                    .map((v) => {
+                      const sc = Number(v.score || 0);
+                      const issues = cleanTextList(v.blocking_issues);
+                      const vTone = verdictTone(v, runTarget);
+                      const jm = mascotForJudge(v.judge, true);
+                      const jTitle = cleanJudgeTitle(v.judge || jm.shortRole);
+                      const tagline = plainVerdictTagline(v, runTarget);
+                      const statusTxt =
+                        issues.length === 0 && (sc >= runTarget || isVerdictApproved(v))
+                          ? 'Approved'
+                          : 'Revision requested';
+                      const judgeClk = formatClockHHMM(v.ts || v.finished_at || v.updated_at);
+                      const linkHtml = v.conversation_id
+                        ? `<button type="button" class="row-link-btn" style="margin:0" data-open-native-agent="${esc(v.conversation_id)}">Open chat</button>`
+                        : '';
+                      return `
+                        <article class="jury-history-verdict">
+                          <div class="jury-history-verdict-head">
+                            <span class="jury-history-verdict-av" style="background:${jm.tile}">
+                              <img src="${jm.src}" alt="${esc(jm.shortRole)}">
+                            </span>
+                            <div class="jury-history-verdict-info">
+                              <span class="jury-history-verdict-title">${esc(jTitle)}</span>
+                              <span class="jury-history-verdict-tag">${esc(tagline)}</span>
+                            </div>
+                            <span class="row-score is-compact ${vTone} tnum">${esc(sc)}/100</span>
+                          </div>
+                          ${renderVerdictDetailsHtml(v, runTarget)}
+                          <div class="drawer-foot">
+                            <span class="tnum">${esc(statusTxt)}${judgeClk ? ` · ${esc(judgeClk)}` : ''}</span>
+                            ${linkHtml}
+                          </div>
+                        </article>
+                      `;
+                    })
+                    .join('')}</div>`
+                : '<p class="jury-history-empty">Score recorded without detailed judge notes.</p>';
+
+            runDetailHtml = `
+              <div class="jury-history-run-body" id="${esc(runBodyId)}">
+                ${pillarsHtml}
+                ${verdictsHtml}
+              </div>
+            `;
+          }
+
+          return `
+            <article class="jury-history-run${isRunOpen ? ' is-open' : ''}" data-jury-history-run="${esc(runKey)}">
+              <button type="button" class="jury-history-run-head" data-toggle-jury-history-run="${esc(runKey)}" aria-expanded="${String(isRunOpen)}" aria-controls="${esc(runBodyId)}">
+                <span class="row-score is-compact ${runTone} tnum">${minScore == null ? '--' : esc(minScore)}/100</span>
+                <span class="jury-history-run-main">
+                  <span class="jury-history-run-title" title="${esc(runTitle)}">${esc(runTitle)}</span>
+                  <span class="jury-history-run-meta tnum">${esc(metaParts.join(' · '))}</span>
+                </span>
+                <svg class="jury-history-run-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 6.5 8 10l3.5-3.5"/>
+                </svg>
+              </button>
+              ${runDetailHtml}
+            </article>
+          `;
+        })
+        .join('');
+      bodyHtml = `<div id="juryHistoryBody" class="jury-history-body">${itemsHtml}</div>`;
+    }
+
+    section.innerHTML = `
+      <div class="jury-history-card${isOpen ? ' is-open' : ''}">
+        <button type="button" class="jury-history-toggle" data-toggle-jury-history aria-expanded="${String(isOpen)}" aria-controls="juryHistoryBody">
+          <span class="jury-history-toggle-left">
+            <svg class="jury-history-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="6"/>
+              <path d="M8 4.8V8l2.2 1.4"/>
+            </svg>
+            <span class="jury-history-label">Previous jury runs</span>
+            <span class="jury-history-count tnum">${runs.length}</span>
+          </span>
+          <span class="jury-history-toggle-right">
+            ${latestHintHtml}
+            <svg class="jury-history-chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 6.5 8 10l3.5-3.5"/>
+            </svg>
+          </span>
+        </button>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
+  async function renderJury(snap) {
+    const verdicts = snap.verdicts || [];
+    const exps = snap.experiment_log || [];
+    const target = snap.target_score || 93;
+    const sleeping = snap.status !== 'running';
+    const noCurrentJury =
+      verdicts.length === 0 &&
+      (Boolean(snap.jury_pending_new_run) ||
+        snap.current_run_jury_done === false ||
+        snap.best_min_score == null);
+    const pendingLabel =
+      snap.status === 'running' ? 'Pending' : 'No jury yet';
+
+    $('juryCurveCard').innerHTML = renderJuryQualityCard(
+      exps,
+      verdicts,
+      target,
+      snap.best_min_score,
+      snap.preflight,
+      {
+        juryPending: noCurrentJury,
+        pendingLabel,
+        latestRunId: snap.latest_run_id || null,
+        phaseTimings: snap.phase_timings || [],
+      }
+    );
+
+    if (verdicts.length === 0) {
+      const livePartials = Array.isArray(snap.live_partial_verdicts) ? snap.live_partial_verdicts : [];
+      const currentJudges = (snap.agents || []).filter(
+        (a) => !a.is_historical && !a.is_planned && isJudgeAgent(a)
+      );
+      if (currentJudges.length > 0 || livePartials.length > 0) {
+        $('juryTimeline').classList.remove('is-empty');
+        const rows = currentJudges.length > 0 ? currentJudges : livePartials.map((p, idx) => ({
+          id: `partial_j_${idx}`,
+          role: p.judge,
+          status: 'done',
+          conversation_id: p.conversation_id || '',
+        }));
+        $('juryTimeline').innerHTML = rows
+          .map((ag) => {
+            const isWorking = isAgentActivelyRunning(ag, snap);
+            const isCancelledJudge = snap.status === 'cancelled' && !isWorking && ag.status !== 'done';
+            const roleLow = String(ag.role || '').toLowerCase();
+            const partial = livePartials.find((p) => {
+              const pLow = String(p.judge || '').toLowerCase();
+              return pLow === roleLow || (p.conversation_id && p.conversation_id === ag.conversation_id);
+            });
+            const jm = mascotForJudge(ag.role, !isWorking);
+            const title = cleanJudgeTitle(ag.role || jm.shortRole);
+            const summary = partial
+              ? plainVerdictTagline(partial, target)
+              : isWorking
+                ? explainAgentMessage(ag, snap)
+                : isCancelledJudge
+                  ? 'Stopped when run was cancelled.'
+                  : ag.status === 'done'
+                    ? 'Evaluation submitted; waiting for peer judge to finalize round.'
+                    : 'Waiting for the Champion build before starting evaluation.';
+            const partialTone = partial ? verdictTone(partial, target) : '';
+            const rightBadge = partial
+              ? `<span class="row-score ${partialTone} tnum">${esc(partial.score)}/100</span>`
+              : isWorking
+                ? '<span class="row-state-live">Live</span>'
+                : isCancelledJudge
+                  ? '<span class="row-time">Cancelled</span>'
+                  : ag.status === 'done'
+                    ? '<span class="row-time">Done</span>'
+                    : '<span class="row-time">Pending</span>';
+            const dotCls = partial ? partialTone : isWorking || ag.status === 'done' ? 'ok' : '';
+            return `
+              <article class="tl-item">
+                <span class="tl-dot ${dotCls}" aria-hidden="true"></span>
+                <div class="tl-card">
+                  <div class="tl-row" style="cursor:default">
+                    <span class="row-tile ${isWorking ? 'is-working' : ''}" style="background:${jm.tile}">
+                      ${mascotMediaHtml(jm, jm.shortRole)}
+                      ${isWorking ? '<span class="row-dot running"></span>' : ''}
+                    </span>
+                    <div class="tl-main">
+                      <div class="tl-title">${esc(title)}</div>
+                      <p class="tl-summary${isWorking ? ' is-shimmer' : ''}">${esc(summary)}</p>
+                    </div>
+                    <span class="tl-right">${rightBadge}</span>
+                  </div>
+                </div>
+              </article>
+            `;
+          })
+          .join('');
+      } else {
+        $('juryTimeline').classList.add('is-empty');
+        $('juryTimeline').innerHTML =
+          snap.status === 'cancelled'
+            ? '<div class="wait-card">Run cancelled before Jury evaluation.</div>'
+            : snap.status === 'done' && snap.current_run_jury_done === false
+              ? '<div class="wait-card">No Jury evaluation ran for this request.</div>'
+              : '<div class="wait-card">The Jury will evaluate the output automatically once the Champion is assembled.</div>';
+      }
+    } else {
+      $('juryTimeline').classList.remove('is-empty');
+      $('juryTimeline').innerHTML = verdicts
+        .map((v, idx) => {
+          const sc = Number(v.score || 0);
+          const issues = cleanTextList(v.blocking_issues);
+          const isApproved = isVerdictApproved(v);
+          const tone = verdictTone(v, target);
+          const jm = mascotForJudge(v.judge, sleeping);
+          const title = cleanJudgeTitle(v.judge || jm.shortRole);
+          const tagline = plainVerdictTagline(v, target);
+          const isOpen = state.openJudgeIdx === idx;
+          const judgeClk = formatClockHHMM(v.ts || v.finished_at || v.updated_at);
+
+          let drawerHtml = '';
+          if (isOpen) {
+            const statusTxt =
+              issues.length === 0 && (sc >= target || isApproved)
+                ? 'Approved'
+                : 'Revision requested';
+            const judgeLinkHtml = v.conversation_id
+              ? `<button type="button" class="row-link-btn" style="margin:0" data-open-native-agent="${esc(v.conversation_id)}">Open chat</button>`
+              : '';
+
+            drawerHtml = `
+              <div class="tl-drawer">
+                ${renderVerdictDetailsHtml(v, target)}
+                <div class="drawer-foot">
+                  <span class="tnum">${esc(statusTxt)}${judgeClk ? ` · ${esc(judgeClk)}` : ''}</span>
+                  ${judgeLinkHtml}
+                </div>
+              </div>
+            `;
+          }
+
+          return `
+            <article class="tl-item ${isOpen ? 'is-open' : ''}">
+              <span class="tl-dot ${tone}" aria-hidden="true"></span>
+              <div class="tl-card">
+                <div class="tl-row" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-judge="${idx}">
+                  <span class="row-tile" style="background:${jm.tile}">
+                    ${mascotMediaHtml(jm, jm.shortRole)}
+                  </span>
+                  <div class="tl-main">
+                    <div class="tl-title">${esc(title)}</div>
+                    <p class="tl-summary">${esc(tagline)}</p>
+                  </div>
+                  <span class="tl-right">
+                    <span class="row-score ${tone} tnum">${esc(sc)}/100</span>
+                    <span class="tl-right-meta">
+                      ${judgeClk ? `<span class="row-time tnum">${esc(judgeClk)}</span>` : ''}
+                      <svg class="tl-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M4.5 6.5 8 10l3.5-3.5"/>
+                      </svg>
+                    </span>
+                  </span>
+                </div>
+                ${drawerHtml}
+              </div>
+            </article>
+          `;
+        })
+        .join('');
+    }
+
+    renderJuryHistoryBubble(snap);
+  }
+
+  // -------------------------------------------------------------------------
+  // STRICT PER-CONVERSATION DATA LOADING & ZERO-WASTE POLLING
+  // -------------------------------------------------------------------------
+  const isHidden = () => document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
+
+  function showEmptyState() {
+    $('skeleton').classList.add('hidden');
+    setFocusIslandOpen(false);
+    setGoalCardOpen(false);
+    closeLightbox(false);
+    if (graphCtrl?.reset) graphCtrl.reset();
+    else if (graphCtrl?.setScopeMode) graphCtrl.setScopeMode('current');
+    $('appShell').classList.add('hidden');
+    $('emptyShell').classList.remove('hidden');
+    $('emptyFoxImg').src = mascotSrc('directeur', true);
+    syncVisibleVideos();
+  }
+
+  function pickCanonicalRunId(runs) {
+    if (!Array.isArray(runs) || runs.length === 0) return null;
+    const cont = runs.find(
+      (r) => r && (r.is_continuous_chat || String(r.run_id || '').startsWith('chat_'))
+    );
+    return cont?.run_id || runs[0]?.run_id || null;
+  }
+
+  async function loadRuns(preferred) {
+    const cid = currentConversationId();
+    state.lastConvId = cid;
+    const strict = isStrictConversationScope(cid);
+
+    try {
+      state.runs = await window.ArenaBridge.listRuns({ convId: cid, strict });
+      if (window.__ARENA_UI_PREFS__) {
+        applySyncedPrefs(window.__ARENA_UI_PREFS__, false);
+      }
+    } catch {
+      state.runs = [];
+    }
+
+    $('skeleton').classList.add('hidden');
+
+    if (state.explicitRunParam && state.runId) {
+      // Allow explicit standalone QA `?run=<id>` inspection
+    } else if (preferred && state.runs.some((r) => r.run_id === preferred)) {
+      state.runId = preferred;
+    } else if (!state.runId || !state.runs.some((r) => r.run_id === state.runId)) {
+      state.runId = pickCanonicalRunId(state.runs);
+    }
+
+    if (!state.runId) {
+      state.snap = null;
+      state.lastEtag = '';
+      showEmptyState();
+      return;
+    }
+
+    $('emptyShell').classList.add('hidden');
+    await refresh(true);
+    applyFocusVisibility();
+  }
+
+  async function refresh(force = false) {
+    const cid = currentConversationId();
+    const convSwitched = cid !== state.lastConvId;
+    if (!force && !convSwitched && (isHidden() || state.refreshInFlight)) return;
+    const rSeq = ++state.refreshSeq;
+    state.refreshInFlight = true;
+    try {
+      // Detect if the user switched conversations in Antigravity!
+      // If the user opened a CHILD SUB-AGENT of the current chat, backend resolves the SAME parent run_id -> ZERO reset!
+      if (convSwitched) {
+        state.lastConvId = cid;
+        try {
+          const nextRuns = await window.ArenaBridge.listRuns({ convId: cid, strict: isStrictConversationScope(cid) });
+          if (rSeq !== state.refreshSeq) return;
+          const nextId = pickCanonicalRunId(nextRuns);
+          if (nextId && nextId === state.runId) {
+            // Same parent Arena session (user opened a sub-agent child chat!) -> keep UI 100% steady!
+            state.runs = nextRuns;
+          } else {
+            state.runs = nextRuns;
+            resetRunScopedState(nextId);
+            if (!state.runId) {
+              state.snap = null;
+              showEmptyState();
+              return;
+            }
+            force = true;
+          }
+        } catch {
+          // ignore transient glitch
+        }
+      }
+
+      if (!state.runId) {
+        if (rSeq === state.refreshSeq) state.refreshInFlight = false;
+        await loadRuns(null);
+        return;
+      }
+
+      // Continuous chat mode (chat_<rootConvId>): stay smoothly on the unified stream with zero reset!
+      // When still on live_<convId>, seamlessly upgrade once to chat_<rootConvId> on the 1st tournament.
+      state.pollTick = (state.pollTick || 0) + 1;
+      const isContinuous = String(state.runId).startsWith('chat_');
+      const isLiveOnly = String(state.runId).startsWith('live_');
+      const shouldCheckNewRuns =
+        !state.explicitRunParam && (isLiveOnly || state.pollTick % 3 === 0);
+      if (shouldCheckNewRuns) {
+        try {
+          const freshRuns = await window.ArenaBridge.listRuns({ convId: cid, strict: isStrictConversationScope(cid) });
+          if (rSeq !== state.refreshSeq) return;
+          if (isStrictConversationScope(cid) && (!Array.isArray(freshRuns) || freshRuns.length === 0)) {
+            state.runs = [];
+            resetRunScopedState(null);
+            state.snap = null;
+            showEmptyState();
+            return;
+          }
+          const continuousRun = freshRuns.find(
+            (r) => r && (r.is_continuous_chat || String(r.run_id || '').startsWith('chat_'))
+          );
+          if (isContinuous) {
+            state.runs = freshRuns;
+            if (continuousRun && continuousRun.run_id !== state.runId) {
+              resetRunScopedState(continuousRun.run_id);
+              force = true;
+            }
+          } else if (isLiveOnly) {
+            state.runs = freshRuns;
+            const upgraded =
+              continuousRun ||
+              freshRuns.find((r) => !String(r.run_id || '').startsWith('live_'));
+            if (upgraded && upgraded.run_id !== state.runId) {
+              resetRunScopedState(upgraded.run_id);
+              force = true;
+            }
+          } else {
+            const curMeta = state.runs.find((r) => r.run_id === state.runId) || null;
+            const curMtime = Number(curMeta?.mtimeMs || 0);
+            state.runs = freshRuns;
+            const nextRunning = freshRuns.find(
+              (r) =>
+                !String(r.run_id || '').startsWith('live_') &&
+                r.status === 'running' &&
+                r.run_id !== state.runId &&
+                Number(r.mtimeMs || 0) > curMtime
+            );
+            const newerReal = !nextRunning
+              ? freshRuns.find(
+                  (r) =>
+                    !String(r.run_id || '').startsWith('live_') &&
+                    r.run_id !== state.runId &&
+                    Number(r.mtimeMs || 0) > curMtime + 2000
+                )
+              : null;
+            const targetRun = continuousRun || nextRunning || newerReal;
+            if (targetRun && targetRun.run_id !== state.runId) {
+              resetRunScopedState(targetRun.run_id);
+              force = true;
+            }
+          }
+        } catch {
+          // continue with current snapshot
+        }
+      }
+
+      try {
+        const reqRunId = state.runId;
+        const runOpts = { etag: force ? '' : state.lastEtag };
+        if (state.demoStep !== null && state.demoStep !== '') runOpts.demoStep = state.demoStep;
+        const snap = await window.ArenaBridge.getRun(reqRunId, runOpts);
+        if (rSeq !== state.refreshSeq || state.runId !== reqRunId) return;
+        if (!snap || snap.error || snap.unchanged) return;
+        const prevSnap = state.snap;
+        const wasShellHidden = Boolean($('appShell')?.classList.contains('hidden'));
+        if (isNewLaunchTransition(prevSnap, snap)) {
+          state.tasksOpen = null;
+          state.openJudgeIdx = null;
+          state.lastAnimatedScore = null;
+          state.lastGoalSig = '';
+          state.lastGroupsStructSig = '';
+          state.lastMembersStructSig = '';
+          if (state.openAgentId) {
+            const stillCurrent = (snap.agents || []).some((a) => a && !a.is_historical && a.id === state.openAgentId);
+            if (!stillCurrent) state.openAgentId = null;
+          }
+        }
+        state.snap = snap;
+        state.lastEtag = snap.etag || '';
+        $('emptyShell').classList.add('hidden');
+        $('appShell').classList.remove('hidden');
+        if (snap.ui_prefs) applySyncedPrefs(snap.ui_prefs, false);
+        renderFocusIsland(snap);
+        renderHeader(snap);
+        renderGoalCard(snap);
+        renderHero(snap);
+        renderAgentGroups(snap);
+        renderMembersTab(snap);
+        if (graphCtrl) graphCtrl.update(snap);
+        await renderJury(snap);
+        applyFocusVisibility();
+        syncVisibleVideos();
+        if (wasShellHidden) {
+          requestAnimationFrame(() => {
+            updateTabIndicator(true);
+            if (state.tab === 'graph' && graphCtrl) graphCtrl.resize();
+          });
+        }
+        if (prevSnap?.status !== 'running' && snap.status === 'running') {
+          scheduleAdaptivePoll(true);
+        }
+      } catch {
+        // Keep last valid frame
+      }
+    } finally {
+      if (rSeq === state.refreshSeq) {
+        state.refreshInFlight = false;
+      }
+    }
+  }
+
+  // Event delegation + WCAG 2.2 AA APG keyboard navigation (tablist)
+  const tabButtons = Array.from(document.querySelectorAll('.tab'));
+  tabButtons.forEach((b, idx) => {
+    b.addEventListener('click', () => setTab(b.dataset.tab));
+    b.addEventListener('keydown', (e) => {
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabButtons.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabButtons.length - 1;
+      if (nextIdx !== -1) {
+        e.preventDefault();
+        const target = tabButtons[nextIdx];
+        setTab(target.dataset.tab);
+        target.focus();
+      }
+    });
+  });
+
+  $('heroCard')?.addEventListener('click', () => {
+    if (canShowOverviewHero(state.snap)) setTab('jury');
+  });
+  $('heroCard')?.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && canShowOverviewHero(state.snap)) {
+      e.preventDefault();
+      setTab('jury');
+    }
+  });
+
+  const focusIslandEl = $('focusIsland');
+  if (focusIslandEl) {
+    focusIslandEl.setAttribute('aria-expanded', 'false');
+    focusIslandEl.addEventListener('pointerenter', (e) => {
+      if (e.pointerType === 'touch') return;
+      if (!$('focusIslandShell')?.classList.contains('is-open')) return;
+      state.focusPointerInside = true;
+      if (!state.focusExpanded) {
+        scheduleFocusExpandIntent(FOCUS_HOVER_INTENT_MS);
+      }
+    });
+    focusIslandEl.addEventListener('pointerleave', (e) => {
+      if (e.pointerType === 'touch') return;
+      cancelFocusEnterTimer();
+      state.focusPointerInside = false;
+      setFocusIslandExpanded(false);
+    });
+    focusIslandEl.addEventListener('pointerdown', () => {
+      state.focusViaPointer = true;
+    });
+    const clearPointerFocusFlag = () => {
+      setTimeout(() => {
+        state.focusViaPointer = false;
+      }, 0);
+    };
+    focusIslandEl.addEventListener('pointerup', clearPointerFocusFlag);
+    focusIslandEl.addEventListener('pointercancel', clearPointerFocusFlag);
+    focusIslandEl.addEventListener('focusin', () => {
+      if (!$('focusIslandShell')?.classList.contains('is-open')) return;
+      if (state.focusViaPointer) return;
+      cancelFocusEnterTimer();
+      setFocusIslandExpanded(true);
+    });
+    focusIslandEl.addEventListener('focusout', (e) => {
+      if (e.relatedTarget && focusIslandEl.contains(e.relatedTarget)) return;
+      cancelFocusEnterTimer();
+      if (!state.focusPointerInside) {
+        setFocusIslandExpanded(false);
+      }
+    });
+    focusIslandEl.addEventListener('click', () => {
+      cancelFocusEnterTimer();
+      openFocusIslandAgent();
+    });
+    focusIslandEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        cancelFocusEnterTimer();
+        if (state.focusExpanded) {
+          e.preventDefault();
+          state.focusPointerInside = false;
+          setFocusIslandExpanded(false);
+        }
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        cancelFocusEnterTimer();
+        openFocusIslandAgent();
+      }
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    // Explicit "Open chat" opens the real Antigravity conversation (or falls back to agent drawer outside Sidecar)
+    const nativeBtn = e.target.closest('[data-open-native-agent]');
+    if (nativeBtn) {
+      e.stopPropagation();
+      const cid = nativeBtn.getAttribute('data-open-native-agent');
+      if (cid && window.ArenaBridge.canOpenNativeConversation()) {
+        window.ArenaBridge.openNativeConversation(cid);
+      } else if (cid && state.snap) {
+        const matched = (state.snap.agents || []).find((a) => a.conversation_id === cid);
+        if (matched) {
+          if (state.tab !== 'members') setTab('members');
+          ensureAgentVisibleInMembers(matched, state.snap);
+          state.openAgentId = matched.id;
+          state.lastMembersHtml = '';
+          renderMembersTab(state.snap);
+          requestAnimationFrame(() => {
+            $('membersRoot')?.querySelector(`[data-row-wrap="${CSS.escape(matched.id)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        }
+      }
+      return;
+    }
+
+    const ovFilter = e.target.closest('[data-overview-filter]');
+    if (ovFilter && state.snap) {
+      const nextF = ovFilter.getAttribute('data-overview-filter') || 'all';
+      if (state.overviewFilter !== nextF) {
+        state.overviewFilter = nextF;
+        state.lastMembersHtml = '';
+        renderMembersTab(state.snap);
+        document.querySelector(`[data-overview-filter="${CSS.escape(nextF)}"]`)?.focus();
+      }
+      return;
+    }
+
+    if (e.target.closest('[data-reset-overview-filter]') && state.snap) {
+      state.overviewFilter = 'all';
+      state.lastMembersHtml = '';
+      renderMembersTab(state.snap);
+      document.querySelector('[data-overview-filter="all"]')?.focus();
+      return;
+    }
+
+    const waveBtn = e.target.closest('[data-toggle-wave]');
+    if (waveBtn && state.snap) {
+      const wKey = waveBtn.getAttribute('data-toggle-wave');
+      if (wKey) {
+        const wasOpen = waveBtn.getAttribute('aria-expanded') === 'true';
+        state.overviewGroupsOpen[wKey] = !wasOpen;
+        state.lastMembersHtml = '';
+        renderMembersTab(state.snap);
+        document.querySelector(`[data-toggle-wave="${CSS.escape(wKey)}"]`)?.focus();
+      }
+      return;
+    }
+
+    const allWavesBtn = e.target.closest('[data-toggle-all-waves]');
+    if (allWavesBtn && state.snap) {
+      const act = allWavesBtn.getAttribute('data-toggle-all-waves');
+      const allAgents = (state.snap.agents || []).filter((a) => a && !a.is_planned);
+      const lead = pickLeadAgents({ ...state.snap, agents: allAgents });
+      const leadIds = new Set(lead.map((a) => a.id));
+      const others = allAgents.filter((a) => !leadIds.has(a.id));
+      const currentOthers = others.filter((a) => classifyMemberStatus(a, state.snap) !== 'inactive');
+      for (const sec of buildOverviewWaveGroups(currentOthers)) {
+        state.overviewGroupsOpen[sec.key] = act === 'expand';
+      }
+      if (others.some((a) => classifyMemberStatus(a, state.snap) === 'inactive')) {
+        state.overviewGroupsOpen.inactive_members = act === 'expand';
+      }
+      state.lastMembersHtml = '';
+      renderMembersTab(state.snap);
+      document.querySelector('[data-toggle-all-waves]')?.focus();
+      return;
+    }
+
+    const jhToggle = e.target.closest('[data-toggle-jury-history]');
+    if (jhToggle && state.snap) {
+      state.juryHistoryOpen = !state.juryHistoryOpen;
+      state.lastJuryHistorySig = '';
+      renderJuryHistoryBubble(state.snap);
+      document.querySelector('[data-toggle-jury-history]')?.focus();
+      return;
+    }
+
+    const jhRunToggle = e.target.closest('[data-toggle-jury-history-run]');
+    if (jhRunToggle && state.snap) {
+      const rKey = jhRunToggle.getAttribute('data-toggle-jury-history-run');
+      if (rKey) {
+        const wasOpen = jhRunToggle.getAttribute('aria-expanded') === 'true';
+        state.juryHistoryRunOpen[rKey] = !wasOpen;
+        state.lastJuryHistorySig = '';
+        renderJuryHistoryBubble(state.snap);
+        document.querySelector(`[data-toggle-jury-history-run="${CSS.escape(rKey)}"]`)?.focus();
+      }
+      return;
+    }
+
+    const bf = e.target.closest('[data-board-filter]');
+    if (bf && state.snap) {
+      const nextF = bf.getAttribute('data-board-filter') || 'all';
+      if (state.boardFilter !== nextF) {
+        state.boardFilter = nextF;
+        state.lastBoardSig = '';
+        renderBoard(state.snap);
+      }
+      return;
+    }
+
+    const bm = e.target.closest('[data-board-mention]');
+    if (bm && state.snap) {
+      const tag = bm.getAttribute('data-board-mention') || '';
+      state.boardMention =
+        state.boardMention && state.boardMention.toLowerCase() === tag.toLowerCase() ? '' : tag;
+      state.lastBoardSig = '';
+      renderBoard(state.snap);
+      return;
+    }
+
+    if (e.target.closest('[data-clear-board-mention]') && state.snap) {
+      state.boardMention = '';
+      state.lastBoardSig = '';
+      renderBoard(state.snap);
+      return;
+    }
+
+    if (e.target.closest('[data-reset-board-filters]') && state.snap) {
+      state.boardFilter = 'all';
+      state.boardMention = '';
+      state.lastBoardSig = '';
+      renderBoard(state.snap);
+      return;
+    }
+
+    const agRow = e.target.closest('[data-click-agent]');
+    if (agRow && state.snap) {
+      const aid = agRow.getAttribute('data-click-agent');
+      const ag = (state.snap.agents || []).find((a) => a.id === aid);
+      openAgentOrFallback(ag, null);
+      return;
+    }
+
+    const jRow = e.target.closest('[data-click-judge]');
+    if (jRow && state.snap) {
+      const idx = Number(jRow.getAttribute('data-click-judge'));
+      state.openJudgeIdx = state.openJudgeIdx === idx ? null : idx;
+      renderJury(state.snap);
+      return;
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    state.focusViaPointer = false;
+    if (e.key === 'Escape' && (state.focusExpanded || focusEnterTimer)) {
+      e.preventDefault();
+      cancelFocusEnterTimer();
+      state.focusPointerInside = false;
+      setFocusIslandExpanded(false);
+    }
+    if (e.key === 'Escape' && state.tab === 'board' && state.boardMention && state.snap) {
+      state.boardMention = '';
+      state.lastBoardSig = '';
+      renderBoard(state.snap);
+    }
+    if ((e.key === 'Enter' || e.key === ' ') && e.target?.matches?.('[data-click-agent],[data-click-judge]')) {
+      e.preventDefault();
+      e.target.click();
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    updateTabIndicator(true);
+    if (state.tab === 'graph' && graphCtrl) graphCtrl.resize();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      cancelFocusEnterTimer();
+      state.focusPointerInside = false;
+      if (state.focusExpanded) setFocusIslandExpanded(false);
+      return;
+    }
+    refresh(false);
+    syncVisibleVideos();
+    scheduleAdaptivePoll(true);
+  });
+
+  window.addEventListener('focus', () => {
+    if (!isHidden()) {
+      refresh(false);
+      scheduleAdaptivePoll(true);
+    }
+  });
+
+  let pollTimerId = 0;
+  function scheduleAdaptivePoll(immediateBoost = false) {
+    if (pollTimerId) clearTimeout(pollTimerId);
+    const isActive =
+      immediateBoost ||
+      (state.snap?.status !== 'cancelled' &&
+        (state.snap?.status === 'running' ||
+          (state.snap?.agents || []).some((a) => a.status === 'running')));
+    const delayMs = isActive ? 800 : 2500;
+    pollTimerId = setTimeout(async () => {
+      if (!isHidden() && !state.refreshInFlight) {
+        await refresh(false);
+      }
+      scheduleAdaptivePoll(false);
+    }, delayMs);
+  }
+
+  window.addEventListener('storage', (e) => {
+    if (e.key !== PREFS_STORAGE_KEY || !e.newValue) return;
+    try {
+      const parsed = JSON.parse(e.newValue);
+      applySyncedPrefs(parsed, false);
+    } catch {
+      // ignore
+    }
+  });
+
+  async function boot() {
+    setFocusIslandOpen(false);
+    await window.ArenaBridge.init({
+      onRunSelected: (rid) => {
+        if (rid) {
+          state.explicitRunParam = true;
+          resetRunScopedState(rid);
+          loadRuns(rid);
+        }
+      },
+    });
+    if (graphCtrl?.setHideInactive) graphCtrl.setHideInactive(state.hideInactive);
+    if (graphCtrl?.setViewMode) graphCtrl.setViewMode(state.graphView);
+    if (typeof window.ArenaBridge?.getPrefs === 'function') {
+      try {
+        const serverPrefs = await window.ArenaBridge.getPrefs();
+        if (serverPrefs) applySyncedPrefs(serverPrefs, Number(serverPrefs.updatedAt || 0) > 0);
+      } catch {
+        // continue with defaults
+      }
+    }
+    setTab(state.tab);
+    requestAnimationFrame(() => updateTabIndicator(true));
+    if (document.fonts && typeof document.fonts.ready?.then === 'function') {
+      document.fonts.ready.then(() => updateTabIndicator(true)).catch(() => {});
+    }
+    await loadRuns(state.runId);
+
+    // Adaptive Swarm-grade live polling: 800 ms while active, automatically 2 500 ms when idle (-70% idle CPU!)
+    scheduleAdaptivePoll(false);
+  }
+
+  window.FoxSwarmUi = {
+    classifyMemberStatus,
+    canShowOverviewHero,
+    buildFocusIslandPayload,
+    createFocusCrossfadeScheduler,
+    applyFocusCrossfade,
+  };
+
+  boot();
+})();

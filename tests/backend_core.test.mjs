@@ -1,0 +1,4315 @@
+/**
+ * Automated unit tests for FoxSwarm shared backend engine (`shared/backend_core.mjs`).
+ * Runs 100% isolated in os.tmpdir() with zero side effects on live Antigravity data.
+ */
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createServer as createNetServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+
+const __testDir = dirname(fileURLToPath(import.meta.url));
+const pluginRoot = join(__testDir, '..');
+
+function resolveSidecarDir(rootDir) {
+  const root = join(rootDir, 'sidecars');
+  const pref = join(root, 'foxswarm');
+  if (existsSync(join(pref, 'main.mjs')) && existsSync(join(pref, 'sidecar.json'))) return pref;
+  const hit = readdirSync(root, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && existsSync(join(root, d.name, 'main.mjs')) && existsSync(join(root, d.name, 'sidecar.json')))
+    .map((d) => d.name)
+    .sort()[0];
+  if (!hit) throw new Error(`No sidecar directory under ${root}`);
+  return join(root, hit);
+}
+
+const sidecarDir = resolveSidecarDir(pluginRoot);
+const sidecarName = basename(sidecarDir);
+const sidecarMainPath = join(sidecarDir, 'main.mjs');
+const sidecarJsonPath = join(sidecarDir, 'sidecar.json');
+const mcpServerPath = join(pluginRoot, 'mcp', 'foxswarm_app_server.mjs');
+const bundleHtmlPath = join(pluginRoot, 'ui', 'foxswarm.html');
+const hasMcpSdk = () => {
+  try {
+    createRequire(mcpServerPath).resolve('@modelcontextprotocol/sdk/package.json');
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const tmpRoot = mkdtempSync(join(tmpdir(), 'foxswarm-ui-test-'));
+const fakeBrainDir = join(tmpRoot, 'brain');
+const fakeRunsDir = join(tmpRoot, 'runs');
+const fakePrefsFile = join(tmpRoot, 'cache', 'ui_prefs.json');
+
+mkdirSync(fakeBrainDir, { recursive: true });
+mkdirSync(fakeRunsDir, { recursive: true });
+
+process.env.FOXSWARM_BRAIN_DIR = fakeBrainDir;
+process.env.FOXSWARM_RUNS_DIR = fakeRunsDir;
+process.env.FOXSWARM_PREFS_FILE = fakePrefsFile;
+
+const core = await import('../shared/backend_core.mjs');
+
+after(() => {
+  try {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup error on Windows
+  }
+});
+
+function writeTranscript(convId, lines) {
+  const dir = join(fakeBrainDir, convId, '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  const content = lines.map((obj) => JSON.stringify(obj)).join('\n') + '\n';
+  writeFileSync(join(dir, 'transcript.jsonl'), content, 'utf8');
+}
+
+describe('Arena Studio UI - ui_prefs & graphView persistence', () => {
+  it('returns clean defaults including graphView = steps', () => {
+    const prefs = core.getUiPrefs();
+    assert.equal(prefs.showSubagents, false);
+    assert.equal(prefs.hideInactive, false);
+    assert.equal(prefs.graphView, 'steps');
+  });
+
+  it('persists showSubagents, hideInactive, graphView and rejects invalid graphView', () => {
+    const updated = core.setUiPrefs({
+      showSubagents: true,
+      hideInactive: true,
+      graphView: 'network',
+    });
+    assert.equal(updated.showSubagents, true);
+    assert.equal(updated.hideInactive, true);
+    assert.equal(updated.graphView, 'network');
+    assert.ok(updated.updatedAt > 0);
+
+    const invalidAttempt = core.setUiPrefs({ graphView: 'invalid_mode' });
+    assert.equal(invalidAttempt.graphView, 'network');
+
+    const back = core.setUiPrefs({
+      showSubagents: false,
+      hideInactive: false,
+      graphView: 'steps',
+    });
+    assert.equal(back.showSubagents, false);
+    assert.equal(back.hideInactive, false);
+    assert.equal(back.graphView, 'steps');
+  });
+});
+
+describe('Arena Studio UI - live transcript parsing, update_steps & subagent lookahead', () => {
+  it('extracts goal_card and tasks from JSON-stringified update_steps and detects in-flight invoke_subagent immediately', () => {
+    const convId = '11111111-2222-3333-4444-555555555555';
+    const nowIso = new Date().toISOString();
+    const stepsPayload = JSON.stringify([
+      { title: 'Analyser le CSS Live', status: 'done' },
+      { title: 'Construire la vue Réseau SVG', status: 'in_progress' },
+      { title: 'Vérifier avec Playwright silencieux', status: 'pending' },
+    ]);
+
+    writeTranscript(convId, [
+      {
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: nowIso,
+        content: '<USER_REQUEST>Refonte complète de la barre Live et du Graphe Réseau</USER_REQUEST>',
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        model: 'Gemini 4',
+        tool_calls: [
+          {
+            name: 'update_focus',
+            args: { focus: '"Construction du graphe radial"' },
+          },
+          {
+            name: 'update_steps',
+            args: { steps: stepsPayload },
+          },
+          {
+            name: 'invoke_subagent',
+            args: {
+              Role: '"Codebase Researcher"',
+              TypeName: '"research"',
+              Prompt: '"Inspecter shared/backend_core.mjs et ui/graph.js"',
+            },
+          },
+        ],
+      },
+    ]);
+
+    const snap = core.buildLiveConversationSnapshot(convId);
+    assert.ok(snap, 'snapshot must be built');
+    assert.equal(snap.status, 'running');
+    assert.ok(snap.goal_card.title.includes('Refonte complète'));
+    assert.equal(snap.goal_card.subtitle, 'Construction du graphe radial');
+
+    // Tasks extracted from update_steps
+    assert.equal(snap.tasks.length, 3);
+    assert.equal(snap.tasks[0].title, 'Analyser le CSS Live');
+    assert.equal(snap.tasks[0].status, 'done');
+    assert.equal(snap.tasks[1].status, 'in_progress');
+    assert.equal(snap.tasks[1].mascot_key, 'ancrage'); // matched to active Codebase Researcher!
+    assert.equal(snap.tasks[2].status, 'pending');
+
+    // Immediate lookahead subagent materialized BEFORE GENERIC confirmation arrives
+    const pendingSub = snap.agents.find((a) => a.is_pending_launch);
+    assert.ok(pendingSub, 'in-flight invoke_subagent must appear immediately');
+    assert.equal(pendingSub.role, 'Codebase Researcher');
+    assert.equal(pendingSub.status, 'running');
+    assert.equal(pendingSub.exchange_count, 1);
+  });
+
+  it('evaluates child subagent live status via transcriptTurnEnded() and invalidates ETag immediately when child finishes', () => {
+    const parentId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const childId = '99999999-8888-7777-6666-555555555555';
+    const nowIso = new Date().toISOString();
+
+    // Child is actively running a tool call
+    writeTranscript(childId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: 'Audit UI' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        tool_calls: [{ name: 'read_file', args: { Path: 'C:\\proj\\very_long_filename_without_spaces.css' } }],
+      },
+    ]);
+
+    // Parent invokes subagent, receives conversationId in GENERIC, sends a follow-up message, then finishes turn
+    writeTranscript(parentId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: 'Lancer audit UI' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        tool_calls: [
+          { name: 'invoke_subagent', args: { Role: 'UI Auditor', Prompt: 'Check overflow at 320px' } },
+        ],
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        created_at: nowIso,
+        content: `Created the following subagent: {"conversationId": "${childId}"}`,
+      },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        tool_calls: [
+          { name: 'send_message', args: { Recipient: childId, Message: 'Vérifie aussi 420px' } },
+        ],
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        created_at: nowIso,
+        content: 'Message delivered.',
+      },
+      {
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        content: 'Sous-agent lancé en arrière-plan.',
+      },
+    ]);
+
+    const snapRunning = core.buildLiveConversationSnapshot(parentId);
+    const subRunning = snapRunning.agents.find((a) => a.conversation_id === childId);
+    assert.ok(subRunning, 'child subagent must be attached');
+    assert.equal(subRunning.status, 'running', 'child with unended tool call must be running');
+    assert.equal(snapRunning.status, 'running', 'parent snapshot must stay running while child runs');
+    assert.equal(subRunning.exchange_count, 2); // 1 invoke + 1 send_message
+
+    // Now child completes its turn (PLANNER_RESPONSE with 0 tool_calls) immediately (0 ms ago!)
+    writeTranscript(childId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: 'Audit UI' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        content: 'Audit terminé : 0 débordement.',
+      },
+    ]);
+
+    const snapDone = core.buildLiveConversationSnapshot(parentId);
+    const subDone = snapDone.agents.find((a) => a.conversation_id === childId);
+    assert.ok(subDone);
+    assert.equal(subDone.status, 'done', 'child must switch to done immediately upon turn end (no 45s delay)');
+    assert.equal(snapDone.status, 'paused', 'parent snapshot switches to paused when all turns ended');
+    assert.notEqual(snapDone.etag, snapRunning.etag, 'composite ETag must change immediately on child update');
+    assert.equal(subDone.exchange_count, 3); // 1 invoke + 1 send_message + 1 return
+  });
+});
+
+describe('Arena Studio UI - tournament & demo goal_card, tasks and exchange counts', () => {
+  it('populates goal_card, tasks and exchange_count for real tournament runs', () => {
+    const runId = '20261216_210000_test_tournament_run';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const ts = new Date().toISOString();
+    const events = [
+      {
+        ts,
+        type: 'run_started',
+        data: {
+          raw_task: `Refonte complète Swarm ${String.fromCharCode(8212)} test`,
+          active_studios: ['apps_web_ui', 'code_strategy'],
+          target_score: 93,
+          engine_version: '5.8-studio-proof-live',
+        },
+      },
+      {
+        ts,
+        type: 'agent_started',
+        data: { agent_key: 's1_dir', stage_id: 'stage_1_director', role: 'Directeur Création', detail_fr: 'Cadrage' },
+      },
+      {
+        ts,
+        type: 'agent_finished',
+        data: { agent_key: 's1_dir', stage_id: 'stage_1_director', role: 'Directeur Création', ok: true, duration_s: 12 },
+      },
+      {
+        ts,
+        type: 'agent_started',
+        data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'V1 · Architecture UI', detail_fr: 'En cours' },
+      },
+    ];
+    writeFileSync(
+      join(runDir, 'live_events.jsonl'),
+      events.map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf8'
+    );
+
+    const snap = core.getRunSnapshot(runId);
+    assert.ok(snap);
+    assert.ok(snap.goal_card);
+    assert.ok(!/[\u2013\u2014]/.test(snap.goal_card.title), 'goal_card title must contain zero long dashes');
+    assert.equal(snap.target_score, 93, 'target_score must remain 93 in backend');
+    assert.ok(!/seuil/i.test(snap.goal_card.subtitle), 'goal_card subtitle must never expose Seuil 93');
+    assert.ok(snap.goal_card.subtitle.includes('Apps & UI'), 'subtitle should show short studio names');
+    assert.ok(Array.isArray(snap.tasks) && snap.tasks.length === snap.agents.length);
+    assert.ok(snap.tasks.some((t) => t.status === 'in_progress'));
+    assert.ok(snap.tasks.every((t) => typeof t.mascot_key === 'string' && t.mascot_key.length > 0));
+    assert.ok(snap.agents.every((a) => Number(a.exchange_count) >= 1));
+  });
+
+  it('populates goal_card, tasks and exchange_count in demo_live_studio', () => {
+    const demo = core.buildDemoRunSnapshot(15);
+    assert.ok(demo.goal_card && demo.goal_card.title.length > 5);
+    assert.equal(demo.target_score, 93);
+    assert.ok(!/seuil/i.test(demo.goal_card.subtitle), 'demo subtitle must never mention Seuil');
+    assert.ok(!/^\[DÉMO/i.test(demo.goal_card.title), 'demo title must strip heavy demo prefix');
+    assert.ok(demo.goal_card.title.length <= 64, 'demo title must be compact <= 64 chars');
+    assert.equal(demo.tasks.length, demo.agents.length);
+    assert.ok(demo.agents.every((a) => Number(a.exchange_count) >= 1));
+  });
+});
+
+describe('FoxSwarm - simplifyGoalTitle cleanup and word-boundary truncation', () => {
+  it('strips Windows/Unix file paths, heavy prefixes, trailing colons and long dashes', () => {
+    const raw = `Targeted upgrade in FoxSwarm plugin (folder C:\\Users\\dev\\.gemini\\config\\plugins\\arena-studio-ui) ${String.fromCharCode(8212)} part 2 :`;
+    const clean = core.simplifyGoalTitle(raw);
+    assert.ok(!clean.includes('C:\\Users'), 'Windows path must be stripped');
+    assert.ok(!clean.includes('folder'), 'Parenthesized path label must be stripped');
+    assert.ok(!/:\s*$/.test(clean), 'trailing colon must be stripped');
+    assert.ok(!/[\u2013\u2014]/.test(clean), 'long dashes must be stripped');
+    assert.ok(clean.length <= 64);
+
+    const unixRaw = '[ARENA_TAG run=abc agent=s1] /foxswarm Full UI audit /Users/dev/project/app.js :';
+    const unixClean = core.simplifyGoalTitle(unixRaw);
+    assert.equal(unixClean, 'Full UI audit');
+  });
+
+  it('cuts cleanly on word boundary <= 64 chars without dangling function words', () => {
+    const longPrompt =
+      'Targeted redesign and implementation of the Swarm-style Board tab inside the Antigravity FoxSwarm plugin for all agents:';
+    const out = core.simplifyGoalTitle(longPrompt, 64);
+    assert.ok(out.length <= 64, `expected <= 64 chars, got ${out.length}: ${out}`);
+    assert.ok(out.endsWith('…'), 'long title should end with single ellipsis');
+    const lastWord = out.slice(0, -1).trim().split(/\s+/).pop().toLowerCase();
+    assert.ok(
+      !['de', 'du', 'des', 'et', 'dans', 'pour', 'avec', 'sur', 'le', 'la', 'les', 'of', 'the', 'and', 'for', 'in', 'with'].includes(lastWord),
+      `last word before ellipsis must not be dangling: ${lastWord}`
+    );
+  });
+
+  it('keeps clean short titles intact and falls back on empty or path-only input', () => {
+    assert.equal(core.simplifyGoalTitle('Live header redesign'), 'Live header redesign');
+    assert.equal(core.simplifyGoalTitle('(folder C:\\Users\\dev\\test) :'), 'FoxSwarm Session');
+    assert.equal(core.simplifyGoalTitle(''), 'FoxSwarm Session');
+  });
+});
+
+describe('FoxSwarm - board_posts (@mentions, seq, 4 sources & ETag)', () => {
+  it('builds chronological board_posts with @mentions for real tournament runs and updates ETag on new event', () => {
+    const runId = '20261216_211500_board_tournament_test';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const t0 = Date.now() - 120000;
+    const iso = (sec) => new Date(t0 + sec * 1000).toISOString();
+    const events = [
+      {
+        ts: iso(0),
+        type: 'run_started',
+        data: {
+          raw_task: 'Board tab redesign (folder C:\\Users\\dev\\repo) :',
+          active_studios: ['apps_web_ui', 'code_strategy'],
+          target_score: 93,
+          visual_ab_enabled: true,
+        },
+      },
+      {
+        ts: iso(10),
+        type: 'agent_finished',
+        data: {
+          agent_key: 's1_dir',
+          stage_id: 'stage_1_director',
+          role: 'Creative Director',
+          ok: true,
+          summary_fr: 'Brief sharpened with 3 complementary tracks.',
+        },
+      },
+      {
+        ts: iso(25),
+        type: 'agent_finished',
+        data: {
+          agent_key: 's2_c1',
+          stage_id: 'stage_2_compete_1',
+          role: 'V1 · Monochrome Architecture',
+          ok: true,
+          summary_fr: '320px grid ready for synthesis.',
+        },
+      },
+      {
+        ts: iso(40),
+        type: 'ab_decision',
+        data: {
+          winner_label: 'A (Swarm Clarity)',
+          visual_rationale_fr: 'Crisp contrast at 420px and 1440px.',
+        },
+      },
+      {
+        ts: iso(55),
+        type: 'round_judged',
+        data: {
+          round: 1,
+          min_score: 88,
+          verdicts: [
+            {
+              judge: 'R1 · Technical Judge',
+              score: 88,
+              blocking_issues: ['Tighten secondary contrast'],
+              verdict: 'REVISE: tighten secondary contrast before approval.',
+            },
+          ],
+        },
+      },
+    ];
+    const evFile = join(runDir, 'live_events.jsonl');
+    writeFileSync(evFile, events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    const snap1 = core.getRunSnapshot(runId);
+    assert.ok(Array.isArray(snap1.board_posts) && snap1.board_posts.length >= 5);
+    snap1.board_posts.forEach((p, idx) => {
+      assert.equal(p.seq, idx + 1, 'seq must be strictly 1..N');
+      assert.ok(['brief', 'handoff', 'verdict', 'update'].includes(p.kind));
+      assert.ok(Array.isArray(p.mentions) && p.mentions.length > 0);
+      assert.ok(p.mentions.every((m) => /^@[a-z0-9][a-z0-9_-]*$/.test(m)), `invalid mention: ${p.mentions}`);
+      assert.ok(!/[\u2013\u2014]/.test(p.body_fr), 'board body must contain zero long dashes');
+      assert.ok(!/seuil\s*93/i.test(p.body_fr), 'board body must never mention Seuil 93');
+      assert.ok(!p.body_fr.includes('C:\\Users'), 'board body must never leak file paths');
+    });
+    assert.ok(snap1.board_posts.some((p) => p.kind === 'brief' && p.mentions.includes('@tracks')));
+    assert.ok(snap1.board_posts.some((p) => p.kind === 'handoff' && p.mentions.includes('@champion')));
+    assert.ok(snap1.board_posts.some((p) => p.kind === 'verdict' && p.mentions.includes('@champion')));
+
+    // Append final event and verify board_posts grows and ETag invalidates
+    events.push({
+      ts: iso(80),
+      type: 'run_finished',
+      data: { best_min_score: 95 },
+    });
+    writeFileSync(evFile, events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    const snap2 = core.getRunSnapshot(runId);
+    assert.ok(snap2.board_posts.length > snap1.board_posts.length);
+    assert.ok(snap2.board_posts.at(-1).mentions.includes('@all'));
+    assert.notEqual(snap2.etag, snap1.etag, 'snapshot.etag must change when a new board post arrives');
+  });
+
+  it('builds live chat board_posts from invoke_subagent, send_message and child replies, and overlays onto finished tournament', () => {
+    const parentId = '12345678-aaaa-bbbb-cccc-1234567890ab';
+    const childId = '87654321-aaaa-bbbb-cccc-1234567890ab';
+    const baseMs = Date.now() - 60000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+
+    writeTranscript(childId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(25), content: 'Verify 320px layout' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(35),
+        content: 'Audit complete: symmetrical alignment and 0 overflow at 320px.',
+      },
+    ]);
+
+    writeTranscript(parentId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(20), content: 'Inspect the 320px side pane' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(22),
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: 'UI Auditor', Prompt: 'Inspect 320px' } }],
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        created_at: iso(24),
+        content: `Created the following subagent: {"conversationId": "${childId}"}`,
+      },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(28),
+        tool_calls: [{ name: 'send_message', args: { Recipient: childId, Message: 'Also verify light theme.' } }],
+      },
+      { step_index: 5, type: 'GENERIC', created_at: iso(29), content: 'Message delivered.' },
+      { step_index: 6, type: 'PLANNER_RESPONSE', created_at: iso(40), content: 'All checks verified.' },
+    ]);
+
+    const liveSnap = core.buildLiveConversationSnapshot(parentId);
+    assert.ok(Array.isArray(liveSnap.board_posts) && liveSnap.board_posts.length === 3);
+    assert.equal(liveSnap.board_posts[0].kind, 'brief');
+    assert.deepEqual(liveSnap.board_posts[0].mentions, ['@ui-auditor']);
+    assert.equal(liveSnap.board_posts[1].kind, 'handoff');
+    assert.deepEqual(liveSnap.board_posts[1].mentions, ['@ui-auditor']);
+    assert.equal(liveSnap.board_posts[2].kind, 'handoff');
+    assert.deepEqual(liveSnap.board_posts[2].mentions, ['@orchestrator']);
+    assert.equal(liveSnap.board_posts[2].author_conversation_id, childId);
+
+    // Overlay onto an older finished tournament belonging to the same parent conversation
+    const runId = '20261216_210500_overlay_board_test';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { parent_conversation_id: parentId, raw_task: 'Session parent' } },
+        { ts: iso(5), type: 'run_finished', data: { best_min_score: 94 } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const overlaid = core.getRunSnapshot(runId);
+    assert.ok(overlaid.board_posts.length >= 5, 'overlayLiveParentChat must merge tournament + follow-up board posts');
+    assert.ok(overlaid.board_posts.some((p) => p.author_conversation_id === childId));
+    assert.deepEqual(
+      overlaid.board_posts.map((p) => p.seq),
+      overlaid.board_posts.map((_, i) => i + 1)
+    );
+  });
+
+  it('builds progressive board_posts in demo_live_studio without Seuil 93 or long dashes', () => {
+    const p1 = core.buildDemoRunSnapshot(4);
+    const p4 = core.buildDemoRunSnapshot(40);
+    assert.ok(p1.board_posts.length >= 6);
+    assert.ok(p4.board_posts.length > p1.board_posts.length);
+    assert.ok(p1.board_posts.some((p) => p.author_status === 'running'));
+    assert.ok(p4.board_posts.every((p) => !/seuil\s*93/i.test(p.body_fr) && !/[\u2013\u2014]/.test(p.body_fr)));
+    assert.notEqual(p1.etag, p4.etag);
+  });
+});
+
+describe('Arena Studio UI - v18 memory bounds, parity, reset & static invariants', () => {
+  it('reads only the tail of transcripts > 4 MB via readTailBytes() without cutting final JSONL lines', () => {
+    const convId = 'f1f2f3f4-1111-2222-3333-444455556666';
+    const dir = join(fakeBrainDir, convId, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    const padChunk = 'x'.repeat(4000);
+    const lines = [];
+    // > 4.2 MB synthetic transcript
+    for (let i = 0; i < 1100; i++) {
+      lines.push(
+        JSON.stringify({
+          step_index: i + 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: nowIso,
+          thinking: `Etape ${i} ${padChunk}`,
+        })
+      );
+    }
+    lines.push(
+      JSON.stringify({
+        step_index: 1101,
+        type: 'USER_INPUT',
+        created_at: nowIso,
+        content: '<USER_REQUEST>Derniere consigne finale apres 4 Mo</USER_REQUEST>',
+      })
+    );
+    lines.push(
+      JSON.stringify({
+        step_index: 1102,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        content: 'Synthese finale validee apres lecture bornee.',
+      })
+    );
+    const full = lines.join('\n') + '\n';
+    assert.ok(Buffer.byteLength(full, 'utf8') > 4.2 * 1024 * 1024, 'synthetic transcript must exceed 4.2 MB');
+    writeFileSync(join(dir, 'transcript.jsonl'), full, 'utf8');
+
+    const res = core.readAgentTranscript(convId, 20);
+    assert.equal(res.exists, true);
+    assert.ok(res.events.length > 0, 'tail events must be parsed cleanly');
+    assert.ok(
+      res.events.some((e) => String(e.text || '').includes('Derniere consigne finale apres 4 Mo')),
+      'must preserve final USER_INPUT line at the tail'
+    );
+    assert.ok(
+      res.events.some((e) => String(e.text || '').includes('Synthese finale validee')),
+      'must preserve final PLANNER_RESPONSE line at the tail'
+    );
+  });
+
+  it('resets stale score to null on follow-up request and resolves root conversation title consistently', () => {
+    const rootId = '22223333-4444-5555-6666-777788889999';
+    const childId = '99998888-7777-6666-5555-444433332222';
+    const baseMs = Date.now() - 40000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+
+    writeTranscript(childId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(15), content: 'Verifier contraste' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(20),
+        tool_calls: [{ name: 'read_file', args: { Path: 'styles.css' } }],
+      },
+    ]);
+    writeTranscript(rootId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(12), content: '/foxswarm Nouvelle demande de finition' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(14),
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Verificateur', Prompt: 'Check' } }],
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        created_at: iso(15),
+        content: `Created the following subagent: {"conversationId": "${childId}"}`,
+      },
+    ]);
+
+    const runId = '20261216_220500_followup_reset_test';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { parent_conversation_id: rootId, raw_task: 'Tournoi precedent' } },
+        { ts: iso(5), type: 'run_finished', data: { best_min_score: 94 } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    // Ensure root lookup works for both root and child conversation IDs
+    assert.equal(core.resolveRootConversationId(rootId), rootId);
+    const snap = core.getRunSnapshot(runId);
+    assert.equal(snap.status, 'running');
+    assert.equal(snap.best_min_score, null, 'stale previous-turn score must reset to null when follow-up runs');
+    assert.equal(snap.target_score, 93, 'backend target_score remains 93');
+    assert.equal(typeof core.getConversationTitle(rootId), 'string');
+  });
+
+  it('enforces v18 static UI & bundle invariants (native colors, zero hover jump, --/100, 34 mascots, zero long dashes)', () => {
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const bridgeMjs = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
+    const mcpMjs = readFileSync(join(pluginRoot, 'mcp', 'foxswarm_app_server.mjs'), 'utf8');
+    const sidecarMjs = readFileSync(sidecarMainPath, 'utf8');
+    const backendMjs = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const bundleHtml = readFileSync(join(pluginRoot, 'ui', 'foxswarm.html'), 'utf8');
+
+    // 1. Native Antigravity colors (zero hardcoded blue-gray hexes, zero transition: all)
+    assert.ok(!/#1F2229/i.test(stylesCss), 'styles.css must not contain hardcoded #1F2229');
+    assert.ok(!/#1B1D23/i.test(stylesCss), 'styles.css must not contain hardcoded #1B1D23');
+    assert.ok(!/#1F2229/i.test(bundleHtml), 'bundle must not contain hardcoded #1F2229');
+    assert.ok(!/#1B1D23/i.test(bundleHtml), 'bundle must not contain hardcoded #1B1D23');
+    assert.ok(/--g-node-bg:\s*var\(--ar-card\)/.test(stylesCss), '--g-node-bg must alias var(--ar-card)');
+    assert.ok(!/transition\s*:\s*all\b/i.test(stylesCss), 'zero transition: all allowed');
+
+    // 2. Static Swarm title #sessionTitle (zero interactive dropdown button or hover padding jump)
+    assert.ok(
+      shellHtml.includes('<h1 id="sessionTitle" class="session-title">'),
+      'shell.html must render static <h1 id="sessionTitle" class="session-title">'
+    );
+    assert.ok(
+      !/\.session-btn\b/i.test(stylesCss),
+      'styles.css must not keep obsolete .session-btn rules'
+    );
+
+    // 3. Clean --/100 pre-score and zero Seuil 93 / ?/100 in UI
+    assert.ok(shellHtml.includes('id="heroScoreVal" class="score-badge-val">--</span>'));
+    assert.ok(!appJs.includes("'?/100'"), 'app.js must not display ?/100');
+    assert.ok(!shellHtml.includes('>?</span>'), 'shell.html must not display literal ? score');
+    assert.ok(!/seuil\s*93/i.test(shellHtml), 'shell.html must never show Seuil 93');
+    assert.ok(!/seuil\s*93/i.test(appJs), 'app.js must never show Seuil 93');
+
+    // 4. Smart Hide inactive Graph controls, replay bypass & MCP parity present
+    for (const id of ['gHideInactive', 'graphEmptyNote', 'gShowAll']) {
+      assert.ok(shellHtml.includes(`id="${id}"`), `shell.html missing #${id}`);
+      assert.ok(graphJs.includes(id), `graph.js missing #${id}`);
+      assert.ok(bundleHtml.includes(`id="${id}"`), `bundle missing #${id}`);
+    }
+    assert.ok(/isLive\s*&&\s*gState\.hideInactive/.test(graphJs), 'graph.js missing replay bypass');
+    assert.ok(/isLive\s*&&\s*gState\.hideInactive/.test(bundleHtml), 'bundle missing replay bypass');
+    assert.ok(graphJs.includes('jury_pending_new_run') && graphJs.includes('!a.is_historical'), 'graph.js missing historical scope');
+    assert.ok(/\.player-row\.sub\s*\{[^}]*flex-wrap\s*:\s*nowrap/s.test(stylesCss), '.player-row.sub must be nowrap');
+    assert.ok(mcpMjs.includes('resolveRootConversationId'), 'MCP server must resolve root conversation');
+    assert.ok(mcpMjs.includes('getConversationTitle'), 'MCP server must return chatTitle parity');
+    assert.ok(bridgeMjs.includes('__ARENA_CHAT_TITLE__'), 'bridge_entry must propagate chatTitle in MCP App mode');
+
+    // 5. Exactly 34 files preserved in assets/mascots/
+    const mascotFiles = readdirSync(join(pluginRoot, 'assets', 'mascots'));
+    assert.equal(mascotFiles.length, 34, `expected 34 mascot assets, found ${mascotFiles.length}`);
+
+    // 6. Strictly ZERO em-dashes or en-dashes in all source files and compiled bundle
+    const allSources = [
+      ['styles.css', stylesCss],
+      ['shell.html', shellHtml],
+      ['app.js', appJs],
+      ['graph.js', graphJs],
+      ['bridge_entry.mjs', bridgeMjs],
+      ['foxswarm_app_server.mjs', mcpMjs],
+      ['main.mjs', sidecarMjs],
+      ['backend_core.mjs', backendMjs],
+      ['foxswarm.html', bundleHtml],
+    ];
+    for (const [label, txt] of allSources) {
+      assert.ok(!/[\u2013\u2014]/.test(txt), `${label} must contain zero em-dash or en-dash characters`);
+    }
+  });
+});
+
+describe('Arena Studio UI - v19 continuous chat mode, Swarm typography & Jury Option A invariants', () => {
+  it('translates run_command toolSummary cleanly without "Exécute : " prefix and caps at 78 chars', () => {
+    const shortRes = core.translateToolCallFr('run_command', {
+      CommandLine: 'node inspect.mjs',
+      toolSummary: 'Locate snapshot and conversation builders',
+    });
+    assert.equal(shortRes.text, 'Locate snapshot and conversation builders');
+    assert.ok(!shortRes.text.startsWith('Exécute : '), 'must never prepend Exécute : ');
+
+    const longSummary = 'Analyse complete des fichiers du tableau de bord et verification de la compatibilite multi-lancements';
+    const longRes = core.translateToolCallFr('run_command', {
+      CommandLine: 'node inspect.mjs',
+      toolSummary: longSummary,
+    });
+    assert.equal(longRes.text.length, 78);
+    assert.equal(longRes.text, longSummary.slice(0, 78));
+
+    const emptyRes = core.translateToolCallFr('run_command', { CommandLine: 'echo ok' });
+    assert.ok(!emptyRes.text.startsWith('Exécute : '));
+  });
+
+  it('returns continuous chat_<rootConvId> first in resolveRunsForConversation while returning [] for non-FoxSwarm chats', () => {
+    const emptyConv = '33334444-5555-6666-7777-888899990001';
+    const emptyRes = core.resolveRunsForConversation(emptyConv);
+    assert.equal(emptyRes.length, 0, 'brand-new chat without /foxswarm must return [] for Swarm-style empty state');
+
+    const chatConv = '33334444-5555-6666-7777-888899990002';
+    const otherConv = '33334444-5555-6666-7777-888899990003';
+    const triggeredConv = '33334444-5555-6666-7777-888899990004';
+    const baseMs = Date.now() - 180000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+
+    const run1 = '20261216_221000_cont_launch_one';
+    const run1Dir = join(fakeRunsDir, run1);
+    mkdirSync(run1Dir, { recursive: true });
+    writeFileSync(
+      join(run1Dir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'Premier lancement continu' } },
+        { ts: iso(20), type: 'round_judged', data: { round: 1, min_score: 88, avg_score: 89, verdicts: [{ judge: 'R1 · Juge Technique', score: 88, blocking_issues: ['Detail A'], verdict: 'REVISE : detail A' }] } },
+        { ts: iso(25), type: 'run_finished', data: { best_min_score: 88 } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const afterOne = core.resolveRunsForConversation(chatConv);
+    assert.equal(afterOne.length, 2);
+    assert.equal(afterOne[0].run_id, `chat_${chatConv}`);
+    assert.equal(afterOne[0].is_continuous_chat, true);
+    assert.equal(afterOne[0].runs_count, 1);
+    assert.equal(afterOne[1].run_id, run1);
+
+    // Regular conversation without /foxswarm stays completely isolated and returns []
+    writeTranscript(otherConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(10), content: '<USER_REQUEST>Explain JavaScript closures</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(12), content: 'A closure captures its lexical scope.' },
+    ]);
+    const isolated = core.resolveRunsForConversation(otherConv);
+    assert.equal(isolated.length, 0, 'normal chat without /foxswarm must return []');
+
+    // Fresh chat where /foxswarm WAS invoked immediately returns live_<convId> at t=0s before live_events.jsonl exists
+    writeTranscript(triggeredConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(15), content: '<USER_REQUEST>/foxswarm Build a responsive navbar</USER_REQUEST>' },
+    ]);
+    const liveBoot = core.resolveRunsForConversation(triggeredConv);
+    assert.equal(liveBoot.length, 1);
+    assert.equal(liveBoot[0].run_id, `live_${triggeredConv}`);
+  });
+
+  it('merges multi-run agents, board_posts, experiment_log, artifacts and getAgentChat inside buildContinuousChatSnapshot', () => {
+    const chatConv = '44445555-6666-7777-8888-999900001111';
+    const oldAgentConv = '44445555-6666-7777-8888-999900002222';
+    const newAgentConv = '44445555-6666-7777-8888-999900003333';
+    const baseMs = Date.now() - 240000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+
+    writeTranscript(oldAgentConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(5), content: 'Explorer piste ancienne' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(12), content: 'Piste 1 terminee proprement.' },
+    ]);
+    writeTranscript(newAgentConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(95), content: 'Construire finition v2' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(105),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'node check.mjs', toolSummary: 'Inspect continuous stream rendering' } }],
+      },
+    ]);
+
+    const fakePng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const artPath = join(tmpRoot, 'proof_cont_v2.png');
+    writeFileSync(artPath, fakePng);
+
+    const run1 = '20261216_222000_merge_run_alpha';
+    const run1Dir = join(fakeRunsDir, run1);
+    mkdirSync(run1Dir, { recursive: true });
+    writeFileSync(
+      join(run1Dir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'Etape 1 : maquette initiale', active_studios: ['apps_web_ui'], target_score: 93 } },
+        { ts: iso(4), type: 'agent_started', data: { agent_key: 's1_dir', stage_id: 'coordinator', role: 'Directeur v1', detail_fr: 'Cadrage v1' } },
+        { ts: iso(15), type: 'agent_finished', data: { agent_key: 's1_dir', stage_id: 'coordinator', role: 'Directeur v1', ok: true, conversation_id: oldAgentConv, summary_fr: 'Brief v1 livre.' } },
+        { ts: iso(30), type: 'round_judged', data: { round: 1, min_score: 88, avg_score: 89, verdicts: [{ judge: 'R1 · Juge Technique', score: 88, blocking_issues: ['Ajuster police'], verdict: 'REVISE : ajuster la police.' }] } },
+        { ts: iso(35), type: 'run_finished', data: { best_min_score: 88 } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const run2 = '20261216_222500_merge_run_beta';
+    const run2Dir = join(fakeRunsDir, run2);
+    mkdirSync(run2Dir, { recursive: true });
+    writeFileSync(
+      join(run2Dir, 'live_events.jsonl'),
+      [
+        { ts: iso(90), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'Etape 2 : finition Swarm continue', active_studios: ['apps_web_ui', 'code_strategy'], target_score: 93 } },
+        { ts: iso(94), type: 'agent_started', data: { agent_key: 's1_dir', stage_id: 'coordinator', role: 'Directeur v2', detail_fr: 'Cadrage v2' } },
+        { ts: iso(110), type: 'agent_finished', data: { agent_key: 's1_dir', stage_id: 'coordinator', role: 'Directeur v2', ok: true, conversation_id: newAgentConv, summary_fr: 'Finition v2 livree.' } },
+        {
+          ts: iso(120),
+          type: 'round_judged',
+          data: {
+            round: 1,
+            min_score: 94,
+            avg_score: 95,
+            rendered_artifacts: [artPath],
+            verdicts: [
+              { judge: 'R2 · Juge Technique & Preuves', score: 96, blocking_issues: [], verdict: 'APPROVE : 100% tests verts.' },
+              { judge: 'R2 · Juge Benchmark Mondial', score: 94, blocking_issues: [], verdict: 'APPROVE : finition Apple/Linear.' },
+            ],
+          },
+        },
+        { ts: iso(125), type: 'run_finished', data: { best_min_score: 94 } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const listed = core.resolveRunsForConversation(chatConv);
+    assert.equal(listed.length, 3);
+    assert.equal(listed[0].run_id, `chat_${chatConv}`);
+    assert.equal(listed[0].is_continuous_chat, true);
+    assert.equal(listed[0].runs_count, 2);
+
+    const snap = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.ok(snap);
+    assert.equal(snap.is_continuous_chat, true);
+    assert.equal(snap.runs_count, 2);
+    assert.equal(snap.best_min_score, 94);
+    assert.ok(snap.goal_card.title.includes('finition Swarm continue'), 'goal_card must sync to latest run');
+
+    // Continuous Jury evolution across launches (Ronde 1 = 88 -> Ronde 2 = 94)
+    assert.equal(snap.experiment_log.length, 2);
+    assert.deepEqual(
+      snap.experiment_log.map((r) => [r.round, r.min_score]),
+      [
+        [1, 88],
+        [2, 94],
+      ]
+    );
+    assert.equal(snap.verdicts.length, 2);
+
+    // Continuous board_posts across both launches with strictly sequential 1..N numbering
+    assert.ok(snap.board_posts.some((p) => p.body_fr.includes('Brief v1')));
+    assert.ok(snap.board_posts.some((p) => p.body_fr.includes('Finition v2')));
+    assert.deepEqual(
+      snap.board_posts.map((p) => p.seq),
+      snap.board_posts.map((_, i) => i + 1)
+    );
+
+    // Older agents archived as historical/done without duplicate coordinators or duplicate conversation_ids
+    const liveCoords = snap.agents.filter((a) => !a.is_historical && a.raw_stage === 'coordinator');
+    assert.equal(liveCoords.length, 1);
+    const histOld = snap.agents.find((a) => a.conversation_id === oldAgentConv);
+    assert.ok(histOld, 'old run agent must remain accessible in INACTIFS');
+    assert.equal(histOld.is_historical, true);
+    assert.equal(histOld.status, 'done');
+    assert.notEqual(histOld.raw_stage, 'coordinator');
+
+    // getAgentChat & readSafeArtifact work seamlessly on chat_<rootConvId>
+    const oldChat = core.getAgentChat(`chat_${chatConv}`, histOld.id, '');
+    assert.equal(oldChat.exists, true);
+    assert.ok(oldChat.events.some((e) => String(e.text || '').includes('Piste 1 terminee')));
+
+    assert.ok(snap.artifacts.length >= 1);
+    const safeArt = core.readSafeArtifact(`chat_${chatConv}`, snap.artifacts[0].id);
+    assert.ok(safeArt && safeArt.mime === 'image/png' && safeArt.dataUri.startsWith('data:image/png;base64,'));
+  });
+
+  it('enforces v19 static CSS/JS/asset invariants (ClearType, fixed 13.5px tabs, Jury Option A, zero ResizeObserver)', () => {
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const backendMjs = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const bundleHtml = readFileSync(join(pluginRoot, 'ui', 'foxswarm.html'), 'utf8');
+    const logoSvg = readFileSync(join(pluginRoot, 'assets', 'logo.svg'), 'utf8');
+
+    assert.ok(!/background-clip\s*:\s*text/i.test(stylesCss), 'styles.css must never use background-clip: text');
+    assert.ok(!/background-clip\s*:\s*text/i.test(bundleHtml), 'bundle must never use background-clip: text');
+    assert.ok(!/renderJurySparkline|updateJuryCurveLive|ResizeObserver/.test(appJs), 'app.js must remove obsolete sparkline & ResizeObserver');
+    assert.ok(appJs.includes('renderJuryQualityCard'), 'app.js must implement Option A renderJuryQualityCard');
+    assert.ok(appJs.includes('activeTab.offsetLeft') && appJs.includes('activeTab.offsetWidth'), 'tab indicator must anchor via offsetLeft/offsetWidth');
+    assert.ok(!backendMjs.includes('Exécute : '), 'backend_core.mjs must not prepend Exécute : ');
+    assert.ok(/\.tabs\s*\{[^}]*overflow-x\s*:\s*auto/s.test(stylesCss), '.tabs must scroll horizontally');
+    assert.ok(/\.tab\s*\{[^}]*font-size\s*:\s*13\.5px/s.test(stylesCss), '.tab must use fixed 13.5px font');
+    assert.ok(!/@media\s*\(max-width:\s*380px\)[\s\S]*\.tab\s*\{[^}]*font-size\s*:\s*11\.5px/.test(stylesCss), 'must never shrink .tab font at <=380px');
+    assert.ok(logoSvg.includes('<svg'), 'assets/logo.svg must remain intact');
+  });
+});
+
+describe('Arena Studio UI - v20 static Swarm header & dropdown purge invariants', () => {
+  it('removes all thread-switcher dropdown markup, styles, and dead JS across sources and bundle while keeping continuous chat & drawer motion intact', () => {
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const bridgeMjs = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
+    const mcpMjs = readFileSync(join(pluginRoot, 'mcp', 'foxswarm_app_server.mjs'), 'utf8');
+    const sidecarMjs = readFileSync(sidecarMainPath, 'utf8');
+    const backendMjs = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const bundleHtml = readFileSync(join(pluginRoot, 'ui', 'foxswarm.html'), 'utf8');
+    const testSelf = readFileSync(join(pluginRoot, 'tests', 'backend_core.test.mjs'), 'utf8');
+    const logoSvg = readFileSync(join(pluginRoot, 'assets', 'logo.svg'), 'utf8');
+
+    // 1. Static semantic <h1 id="sessionTitle" class="session-title"> directly in .header-row
+    assert.ok(
+      shellHtml.includes('<h1 id="sessionTitle" class="session-title">'),
+      'shell.html must expose static <h1 id="sessionTitle" class="session-title">'
+    );
+    assert.ok(
+      bundleHtml.includes('<h1 id="sessionTitle" class="session-title">'),
+      'compiled bundle must expose static <h1 id="sessionTitle" class="session-title">'
+    );
+
+    // 2. Optical Swarm typography & 300px Flex truncation contract on .session-title
+    const titleRule = stylesCss.match(/\.session-title\s*\{([^}]*)\}/s);
+    assert.ok(titleRule, 'styles.css must define .session-title');
+    const titleBody = titleRule[1];
+    for (const prop of [
+      /margin\s*:\s*0\b/,
+      /flex\s*:\s*1\s+1\s+auto\b/,
+      /min-width\s*:\s*0\b/,
+      /font-size\s*:\s*14\.5px\b/,
+      /font-weight\s*:\s*600\b/,
+      /letter-spacing\s*:\s*-0\.02em\b/,
+      /line-height\s*:\s*1\.35\b/,
+      /color\s*:\s*var\(--ar-fg\)/,
+      /overflow\s*:\s*hidden\b/,
+      /text-overflow\s*:\s*ellipsis\b/,
+      /white-space\s*:\s*nowrap\b/,
+      /cursor\s*:\s*default\b/,
+    ]) {
+      assert.ok(prop.test(titleBody), `.session-title must satisfy ${prop}`);
+    }
+
+    // 3. Chesterton's Fence: --menu-spring MUST remain for .row-drawer / .tl-drawer animation
+    assert.ok(stylesCss.includes('--menu-spring:'), '--menu-spring token must stay defined for drawers');
+    assert.ok(
+      /drawer-reveal\s+200ms\s+var\(--menu-spring\)/.test(stylesCss),
+      '.row-drawer/.tl-drawer must keep using --menu-spring'
+    );
+
+    // 4. Single-stream monotonic convergence helper present in app.js
+    assert.ok(appJs.includes('function pickCanonicalRunId('), 'app.js must define pickCanonicalRunId');
+
+    // 5. Zero dead dropdown tokens across all production sources and compiled bundle
+    const forbiddenTokens = [
+      'sessionBtn',
+      'sessionChev',
+      'sessionMenu',
+      'session-picker',
+      'session-btn',
+      'session-chev',
+      'session-menu',
+      'session-opt',
+      'menu-pop',
+      'closeSessionMenu',
+      'manualRunPick',
+      'menuOpen',
+      'data-switch-run',
+      'aria-haspopup',
+    ];
+    const prodFiles = [
+      ['ui/shell.html', shellHtml],
+      ['ui/styles.css', stylesCss],
+      ['ui/app.js', appJs],
+      ['ui/graph.js', graphJs],
+      ['ui/bridge_entry.mjs', bridgeMjs],
+      ['mcp/foxswarm_app_server.mjs', mcpMjs],
+      [`sidecars/${sidecarName}/main.mjs`, sidecarMjs],
+      ['shared/backend_core.mjs', backendMjs],
+      ['ui/foxswarm.html', bundleHtml],
+    ];
+    for (const [label, content] of prodFiles) {
+      for (const tok of forbiddenTokens) {
+        assert.ok(!content.includes(tok), `${label} must not contain obsolete dropdown token "${tok}"`);
+      }
+      assert.ok(!/[\u2013\u2014]/.test(content), `${label} must contain zero em-dash or en-dash`);
+    }
+    assert.ok(!/[\u2013\u2014]/.test(testSelf), 'tests/backend_core.test.mjs must contain zero em-dash or en-dash');
+
+    // 6. Exact 34 mascot assets (23 WebP + 11 WebM) & assets/logo.svg preserved
+    const mascotFiles = readdirSync(join(pluginRoot, 'assets', 'mascots'));
+    const webpCount = mascotFiles.filter((f) => f.endsWith('.webp')).length;
+    const webmCount = mascotFiles.filter((f) => f.endsWith('.webm')).length;
+    assert.equal(mascotFiles.length, 34, `expected 34 mascot files, found ${mascotFiles.length}`);
+    assert.equal(webpCount, 23, `expected 23 WebP sprites, found ${webpCount}`);
+    assert.equal(webmCount, 11, `expected 11 WebM videos, found ${webmCount}`);
+    assert.ok(logoSvg.includes('<svg') && logoSvg.includes('</svg>'), 'assets/logo.svg must remain valid SVG');
+  });
+});
+
+describe('FoxSwarm v1.0 - rebrand, portability, overlaid requests, cancellation & real Jury sub-scores', () => {
+  it('(a) enforces 100% English FoxSwarm UI invariants, zero personal paths/names, portable node/bun, and zero long dashes', () => {
+    const pluginJson = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
+    const sidecarJson = JSON.parse(readFileSync(sidecarJsonPath, 'utf8'));
+    const mcpConfig = JSON.parse(readFileSync(join(pluginRoot, 'mcp_config.json'), 'utf8'));
+    const mcpMjs = readFileSync(join(pluginRoot, 'mcp', 'foxswarm_app_server.mjs'), 'utf8');
+    const backendMjs = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const buildMjs = readFileSync(join(pluginRoot, 'ui', 'build_ui.mjs'), 'utf8');
+    const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const bridgeMjs = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
+    const sidecarMjs = readFileSync(sidecarMainPath, 'utf8');
+    const bundleRaw = readFileSync(join(pluginRoot, 'ui', 'foxswarm.html'), 'utf8');
+    const bundleCode = bundleRaw.replace(/data:(?:image|video)\/[^"']+;base64,[A-Za-z0-9+/=]+/g, 'data:MEDIA_STRIPPED');
+
+    // Coherent FoxSwarm plugin, MCP, and display branding
+    assert.equal(pluginJson.name, 'foxswarm');
+    assert.equal(pluginJson.displayName, 'FoxSwarm');
+    assert.equal(pluginJson.logo, 'assets/logo.svg');
+    assert.equal(sidecarJson.command, 'node');
+    assert.equal(sidecarJson.display_name, 'FoxSwarm');
+    assert.equal(sidecarJson.ui_config.display_name, 'FoxSwarm');
+    assert.equal(sidecarJson.ui_config.views[0].title, 'FoxSwarm');
+    assert.equal(mcpConfig.mcpServers.foxswarm.command, 'node');
+    assert.ok(mcpMjs.includes("name: 'open_foxswarm'") && mcpMjs.includes("title: 'FoxSwarm'"));
+    assert.ok(mcpMjs.includes("name: 'foxswarm_list_runs'") && mcpMjs.includes("name: 'foxswarm_get_run'"));
+
+    // 100% crisp English FoxSwarm UI markers (without redundant Automatic backups or Team directory cards)
+    assert.ok(shellHtml.includes('<html lang="en">'));
+    assert.ok(shellHtml.includes('<title>FoxSwarm</title>'));
+    for (const label of ['Overview', 'Members', 'Graph', 'Jury', 'Steps', 'Network', 'Handoff', 'Revision loop', 'Active', 'Live']) {
+      assert.ok(shellHtml.includes(label), `shell.html must contain "${label}"`);
+    }
+    for (const label of ['Output quality', 'Engineering', 'Design', 'Polish', 'Open chat', 'Cancelled', '+ Follow-up:']) {
+      assert.ok(appJs.includes(label), `app.js must contain "${label}"`);
+    }
+    assert.equal(shellHtml.includes('id="backupCard"'), false, 'Automatic backups card must stay backend-only');
+    assert.equal(appJs.includes('Automatic backups'), false, 'Automatic backups list must not render in Jury UI');
+    assert.equal(appJs.includes('Team directory'), false, 'Redundant Team directory button must not render in Overview');
+    assert.ok(!appJs.includes('>Validated<') && !appJs.includes("'Validated'"), 'Jury Option A must have ZERO Validated pill');
+    for (const lane of ["label: 'Prep'", "label: 'Tracks'", "label: 'Champion'", "label: 'Jury'"]) {
+      assert.ok(graphJs.includes(lane), `graph.js must define ${lane}`);
+    }
+
+    // Zero hardcoded user path / personal name / long dash / Run: prefix anywhere in plugin
+    const filesToScan = [
+      ['plugin.json', readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')],
+      ['sidecar.json', readFileSync(sidecarJsonPath, 'utf8')],
+      ['mcp_config.json', readFileSync(join(pluginRoot, 'mcp_config.json'), 'utf8')],
+      ['mcp/foxswarm_app_server.mjs', mcpMjs],
+      ['shared/backend_core.mjs', backendMjs],
+      ['ui/build_ui.mjs', buildMjs],
+      ['ui/shell.html', shellHtml],
+      ['ui/styles.css', stylesCss],
+      ['ui/app.js', appJs],
+      ['ui/graph.js', graphJs],
+      ['ui/bridge_entry.mjs', bridgeMjs],
+      [`sidecars/${sidecarName}/main.mjs`, sidecarMjs],
+      ['ui/foxswarm.html (stripped)', bundleCode],
+    ];
+    const forbiddenUserToken = ['f', 'y', 'a', 'n', 'i'].join('');
+    const forbiddenPersonName = ['Y', 'a', 'n', 'i', 's'].join('');
+    const forbiddenPrefixFr = ['Ex', '\u00e9', 'cute : '].join('');
+    for (const [label, txt] of filesToScan) {
+      assert.ok(!new RegExp(forbiddenUserToken, 'i').test(txt), `${label} must contain zero hardcoded user paths`);
+      assert.ok(!new RegExp(`\\b${forbiddenPersonName}\\b`, 'i').test(txt), `${label} must contain zero personal name`);
+      assert.ok(!txt.includes('79a5f96e-7e2d-4e4e-a6a8-30e4021c2510'), `${label} must contain zero hardcoded brain UUID`);
+      assert.ok(!/[\u2013\u2014]/.test(txt), `${label} must contain zero em-dash or en-dash`);
+      assert.ok(!txt.includes(forbiddenPrefixFr), `${label} must not contain French Run prefix`);
+      assert.ok(!txt.includes("'Run : '") && !txt.includes('"Run : "'), `${label} must not prepend "Run : "`);
+    }
+
+    // run_command toolSummary stays clean English without "Run : " prefix
+    const cmdRes = core.translateToolCall('run_command', {
+      CommandLine: 'node build.mjs',
+      toolSummary: 'Build offline FoxSwarm bundle',
+    });
+    assert.equal(cmdRes.text, 'Build offline FoxSwarm bundle');
+  });
+
+  it('(b) preserves active incomplete update_steps on overlaid/queued USER_INPUT and stacks queued_requests live', () => {
+    const convId = 'bbbb1111-2222-3333-4444-555566667777';
+    const baseMs = Date.now() - 25000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+    const initialSteps = JSON.stringify([
+      { title: 'Audit current layout', status: 'done' },
+      { title: 'Implement Goal queue', status: 'in_progress' },
+      { title: 'Run headless Playwright QA', status: 'pending' },
+    ]);
+
+    // Turn 1 with active incomplete steps + overlaid mid-turn USER_INPUT
+    writeTranscript(convId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Upgrade FoxSwarm UI</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(3),
+        tool_calls: [
+          { name: 'update_focus', args: { focus: '"Wiring queued request preservation"' } },
+          { name: 'update_steps', args: { steps: initialSteps } },
+        ],
+      },
+      { step_index: 3, type: 'GENERIC', created_at: iso(4), content: 'OK' },
+      {
+        step_index: 4,
+        type: 'USER_INPUT',
+        created_at: iso(8),
+        content: '<USER_REQUEST>Also keep light theme contrast razor sharp</USER_REQUEST>',
+      },
+      {
+        step_index: 5,
+        type: 'USER_INPUT',
+        created_at: iso(11),
+        content: '<USER_REQUEST>And verify 300px pane width</USER_REQUEST>',
+      },
+    ]);
+
+    const snapOverlaid = core.buildLiveConversationSnapshot(convId);
+    assert.equal(snapOverlaid.status, 'running');
+    assert.equal(snapOverlaid.goal_card.title, 'Upgrade FoxSwarm UI', 'primary goal title must stay intact');
+    assert.equal(snapOverlaid.tasks.length, 3, 'active incomplete update_steps must NOT be wiped on mid-turn USER_INPUT');
+    assert.equal(snapOverlaid.tasks[0].status, 'done');
+    assert.equal(snapOverlaid.tasks[1].status, 'in_progress');
+    assert.equal(snapOverlaid.tasks[2].status, 'pending');
+    assert.deepEqual(snapOverlaid.goal_card.queued_requests, [
+      'Also keep light theme contrast razor sharp',
+      'And verify 300px pane width',
+    ]);
+
+    // New update_steps replaces the checklist cleanly while retaining queued_requests during the turn
+    const updatedSteps = JSON.stringify([
+      { title: 'Audit current layout', status: 'done' },
+      { title: 'Implement Goal queue', status: 'done' },
+      { title: 'Verify light theme & 300px pane', status: 'in_progress' },
+    ]);
+    writeTranscript(convId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Upgrade FoxSwarm UI</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(3), tool_calls: [{ name: 'update_steps', args: { steps: initialSteps } }] },
+      { step_index: 3, type: 'GENERIC', created_at: iso(4), content: 'OK' },
+      { step_index: 4, type: 'USER_INPUT', created_at: iso(8), content: '<USER_REQUEST>Also keep light theme contrast razor sharp</USER_REQUEST>' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', created_at: iso(12), tool_calls: [{ name: 'update_steps', args: { steps: updatedSteps } }] },
+    ]);
+    const snapReplaced = core.buildLiveConversationSnapshot(convId);
+    assert.equal(snapReplaced.tasks.length, 3);
+    assert.equal(snapReplaced.tasks[2].title, 'Verify light theme & 300px pane');
+    assert.equal(snapReplaced.tasks[2].status, 'in_progress');
+    assert.deepEqual(snapReplaced.goal_card.queued_requests, ['Also keep light theme contrast razor sharp']);
+    assert.notEqual(snapReplaced.etag, snapOverlaid.etag);
+
+    // Once ALL previous steps are done and a brand-new turn begins, stale tasks & queue clear cleanly
+    const allDoneSteps = JSON.stringify([
+      { title: 'Audit current layout', status: 'done' },
+      { title: 'Implement Goal queue', status: 'done' },
+    ]);
+    writeTranscript(convId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Upgrade FoxSwarm UI</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(3), tool_calls: [{ name: 'update_steps', args: { steps: allDoneSteps } }] },
+      { step_index: 3, type: 'GENERIC', created_at: iso(4), content: 'OK' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(6), content: 'All done.' },
+      { step_index: 5, type: 'USER_INPUT', created_at: iso(15), content: '<USER_REQUEST>Start a brand new task</USER_REQUEST>' },
+    ]);
+    const snapNewTurn = core.buildLiveConversationSnapshot(convId);
+    assert.equal(snapNewTurn.goal_card.title, 'Start a brand new task');
+    assert.equal(snapNewTurn.tasks.length, 0, 'completed tasks must clear when a brand-new turn begins');
+    assert.deepEqual(snapNewTurn.goal_card.queued_requests, []);
+
+    // Running tournament also surfaces overlaid parent USER_INPUT in goal_card.queued_requests via overlayLiveParentChat
+    const tourConvId = 'bbbb2222-3333-4444-5555-666677778888';
+    const tourRunId = '20261217_001000_running_overlay_queue_test';
+    const tourDir = join(fakeRunsDir, tourRunId);
+    mkdirSync(tourDir, { recursive: true });
+    writeFileSync(
+      join(tourDir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { parent_conversation_id: tourConvId, raw_task: 'Build dashboard', active_studios: ['apps_web_ui'] } },
+        { ts: iso(2), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'V1 · Architecture' } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+    writeTranscript(tourConvId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: 'Build dashboard' },
+      { step_index: 2, type: 'USER_INPUT', created_at: iso(10), content: 'Add keyboard shortcuts too' },
+    ]);
+    const tourSnap = core.getRunSnapshot(tourRunId);
+    assert.equal(tourSnap.status, 'running');
+    assert.deepEqual(tourSnap.goal_card.queued_requests, ['Add keyboard shortcuts too']);
+    assert.ok(tourSnap.agents.some((a) => a.id === 's2_c1' && a.status === 'running'), 'running tournament agent must remain intact');
+  });
+
+  it('(c) detects cancellation from both run artifacts and parent transcript, sleeping running agents while preserving completed chats', () => {
+    const baseMs = Date.now() - 30000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+    const doneConv = 'cccc1111-2222-3333-4444-555566667771';
+    writeTranscript(doneConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(1), content: 'Analyze architecture' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(5), content: 'Architecture spec complete.' },
+    ]);
+
+    // Source 1: live_events.jsonl run_finished { status: 'cancelled' }
+    const artRunId = '20261217_001100_cancel_artifact_test';
+    const artDir = join(fakeRunsDir, artRunId);
+    mkdirSync(artDir, { recursive: true });
+    writeFileSync(
+      join(artDir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { raw_task: 'Artifact cancel test', active_studios: ['code_strategy'] } },
+        { ts: iso(2), type: 'agent_started', data: { agent_key: 's1_dir', stage_id: 'stage_1_director', role: 'Creative Director' } },
+        { ts: iso(5), type: 'agent_finished', data: { agent_key: 's1_dir', stage_id: 'stage_1_director', role: 'Creative Director', ok: true, conversation_id: doneConv, summary_fr: 'Director finished cleanly.' } },
+        { ts: iso(6), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'V1 · Backend Track' } },
+        { ts: iso(9), type: 'run_finished', data: { status: 'cancelled' } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const artSnap = core.getRunSnapshot(artRunId);
+    assert.equal(artSnap.status, 'cancelled');
+    assert.equal(artSnap.live_bar.active_agents_count, 0);
+    assert.ok(!artSnap.agents.some((a) => a.status === 'running'), 'no agent may stay running after cancel');
+    assert.ok(!artSnap.agents.some((a) => a.is_planned), 'planned placeholders must be omitted on cancel');
+    const parked1 = artSnap.agents.find((a) => a.id === 's2_c1');
+    assert.equal(parked1.status, 'paused');
+    assert.equal(parked1.live_action_fr, '');
+    const kept1 = artSnap.agents.find((a) => a.id === 's1_dir');
+    assert.equal(kept1.status, 'done');
+    assert.equal(kept1.conversation_id, doneConv);
+
+    // Source 2: parent transcript Tool execution was canceled on matching run_workflow
+    const parentConv = 'cccc2222-3333-4444-5555-666677778882';
+    const parRunId = '20261217_001200_cancel_parent_test';
+    const parDir = join(fakeRunsDir, parRunId);
+    mkdirSync(parDir, { recursive: true });
+    writeFileSync(
+      join(parDir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { parent_conversation_id: parentConv, raw_task: 'Parent transcript cancel test', active_studios: ['apps_web_ui'] } },
+        { ts: iso(2), type: 'agent_started', data: { agent_key: 's1_dir', stage_id: 'stage_1_director', role: 'Creative Director' } },
+        { ts: iso(4), type: 'agent_finished', data: { agent_key: 's1_dir', stage_id: 'stage_1_director', role: 'Creative Director', ok: true, conversation_id: doneConv } },
+        { ts: iso(5), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'V1 · Design Track' } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    // First verify conversational mention of "Tool execution was canceled" in USER_INPUT / PLANNER_RESPONSE does NOT false-trigger!
+    writeTranscript(parentConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: 'Handle Tool execution was canceled cleanly' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(1), content: 'Checking GOAL_CANCELLED logic', tool_calls: [{ name: 'run_workflow', args: { ScriptPath: 'foxswarm/run.py', Description: 'FoxSwarm' } }] },
+    ]);
+    assert.equal(core.getRunSnapshot(parRunId).status, 'running', 'prose mention must not false-trigger cancellation');
+
+    // Now write actual GENERIC cancellation response
+    writeTranscript(parentConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: 'Run FoxSwarm' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(1), tool_calls: [{ name: 'run_workflow', args: { ScriptPath: 'foxswarm/run.py', Description: 'FoxSwarm' } }] },
+      { step_index: 3, type: 'GENERIC', created_at: iso(10), status: 'ERROR', content: 'Tool execution was canceled' },
+    ]);
+    const parSnap = core.getRunSnapshot(parRunId);
+    assert.equal(parSnap.status, 'cancelled');
+    assert.equal(parSnap.live_bar.active_agents_count, 0);
+    assert.equal(parSnap.agents.find((a) => a.id === 's2_c1').status, 'paused');
+    assert.equal(parSnap.agents.find((a) => a.id === 's1_dir').conversation_id, doneConv);
+
+    const listed = core.listRuns();
+    assert.equal(listed.find((r) => r.run_id === artRunId)?.status, 'cancelled');
+    assert.equal(listed.find((r) => r.run_id === parRunId)?.status, 'cancelled');
+  });
+
+  it('(d) averages real score_engineering, score_design, score_polish Jury sub-scores and degrades gracefully on legacy verdicts', () => {
+    const multiJudge = [
+      { judge: 'R2 · Technical & Proof Judge', score: 96, score_engineering: 98, score_design: 92, score_polish: 94, blocking_issues: [] },
+      { judge: "R2 · World Benchmark & Devil's Advocate", score: 92, score_engineering: 92, score_design: 96, score_polish: 90, blocking_issues: [] },
+    ];
+    const realPillars = core.computeJuryPillars(multiJudge, null, 92);
+    assert.deepEqual(realPillars, [
+      { key: 'engineering', label: 'Engineering', score: 95 },
+      { key: 'design', label: 'Design', score: 94 },
+      { key: 'polish', label: 'Polish', score: 92 },
+    ]);
+
+    // Partial sub-scores: real Engineering + Design, deterministic heuristic fallback for missing Polish
+    const partial = [
+      { judge: 'R1 · Technical Judge', score: 90, score_engineering: 93, score_design: 87, blocking_issues: ['One blocker'] },
+    ];
+    const partialPillars = core.computeJuryPillars(partial, null, 90);
+    assert.equal(partialPillars[0].score, 93);
+    assert.equal(partialPillars[1].score, 87);
+    assert.equal(partialPillars[2].score, 86); // 90 - 4 for 1 blocker
+
+    // Legacy run without any sub-score fields still produces deterministic non-null pillars
+    const legacy = [
+      { judge: 'R1 · Juge Technique & Preuves', score: 94, blocking_issues: [], verdict_fr: 'Tests verts.', points_forts_fr: ['Zero bug'] },
+      { judge: 'R1 · Benchmark Mondial', score: 90, blocking_issues: [], verdict_fr: 'Contraste propre.' },
+    ];
+    const legacyPillars = core.computeJuryPillars(legacy, null, 90);
+    assert.equal(legacyPillars[0].label, 'Engineering');
+    assert.equal(legacyPillars[0].score, 94);
+    assert.equal(legacyPillars[1].label, 'Design');
+    assert.equal(legacyPillars[1].score, 90);
+    assert.equal(legacyPillars[2].label, 'Polish');
+    assert.equal(legacyPillars[2].score, 92);
+
+    // Demo snapshot exposes real sub-scores + English verdict_summary + strengths
+    const demo = core.buildDemoRunSnapshot(40);
+    assert.ok(demo.verdicts.every((v) => typeof v.score_engineering === 'number' && typeof v.score_design === 'number' && typeof v.score_polish === 'number'));
+    assert.ok(demo.verdicts.every((v) => typeof v.verdict_summary === 'string' && v.verdict_summary.length > 10));
+    assert.ok(demo.verdicts.every((v) => Array.isArray(v.strengths) && v.strengths.length > 0));
+  });
+});
+
+describe('FoxSwarm Lot P0 - followup_injected steering, Jury parity & large-swarm invariants', () => {
+  it('surfaces followup_injected as User Steering board posts without breaking + Follow-up: GOAL stacking', () => {
+    const parentConv = 'dddd1111-2222-3333-4444-555566667777';
+    const runId = '20261217_005800_p0_steering_board_test';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const baseMs = Date.now() - 20000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+
+    writeTranscript(parentConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Build FoxSwarm P0</USER_REQUEST>' },
+      { step_index: 2, type: 'USER_INPUT', created_at: iso(9), content: '<USER_REQUEST>Keep small runs identical</USER_REQUEST>' },
+    ]);
+
+    const evFile = join(runDir, 'live_events.jsonl');
+    const events = [
+      {
+        ts: iso(0),
+        type: 'run_started',
+        data: { parent_conversation_id: parentConv, raw_task: 'Build FoxSwarm P0', active_studios: ['apps_web_ui'] },
+      },
+      {
+        ts: iso(3),
+        type: 'agent_started',
+        data: { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Synthesizer (Champion v1)' },
+      },
+      {
+        ts: iso(10),
+        type: 'followup_injected',
+        data: {
+          stage_id: 'stage_2_synth',
+          messages: [`Keep small runs identical ${String.fromCharCode(8212)} zero extra clutter`],
+          author_role: 'User',
+        },
+      },
+    ];
+    writeFileSync(evFile, events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    const snap1 = core.getRunSnapshot(runId);
+    assert.ok(snap1);
+    const steerPosts = snap1.board_posts.filter((p) => p.kind === 'steering');
+    assert.equal(steerPosts.length, 1);
+    assert.equal(steerPosts[0].author_role, 'User');
+    assert.equal(steerPosts[0].author_id, 'user_steering');
+    assert.ok(steerPosts[0].mentions.includes('@champion'));
+    assert.ok(!/[\u2013\u2014]/.test(steerPosts[0].body_fr), 'steering post must contain zero long dashes');
+    assert.deepEqual(
+      snap1.board_posts.map((p) => p.seq),
+      snap1.board_posts.map((_, i) => i + 1)
+    );
+    assert.deepEqual(snap1.goal_card.queued_requests, ['Keep small runs identical'], '+ Follow-up: GOAL stacking must remain intact');
+
+    // Second mid-run steering event before Improver invalidates ETag & routes to @champion + @jury
+    events.push({
+      ts: iso(14),
+      type: 'followup_injected',
+      data: {
+        stage_id: 'stage_3_r1_improve',
+        messages: ['Double check dark contrast at 420px'],
+      },
+    });
+    writeFileSync(evFile, events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    const snap2 = core.getRunSnapshot(runId);
+    const steer2 = snap2.board_posts.filter((p) => p.kind === 'steering');
+    assert.equal(steer2.length, 2);
+    assert.ok(steer2[1].mentions.includes('@champion') && steer2[1].mentions.includes('@jury'));
+    assert.notEqual(snap2.etag, snap1.etag);
+  });
+
+  it('enforces Lot P0 UI & compiled bundle invariants (Groups lane, cluster drawer, Jury parity, Steering label)', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const bundleHtml = readFileSync(join(pluginRoot, 'ui', 'foxswarm.html'), 'utf8');
+
+    assert.ok(appJs.includes("steering: 'Steering'"), 'BOARD_KIND_LABEL must map steering -> Steering');
+    assert.ok(appJs.includes('function verdictTone('), 'app.js must define canonical verdictTone()');
+    assert.ok(appJs.includes('rawScore - sc >= 4'), 'app.js must gate Score note on >= 4 pt delta');
+    assert.ok(appJs.includes('others.length >= 10'), 'Overview large-swarm mode must strictly gate at >= 10');
+    assert.ok(graphJs.includes("id: 'groups'") && graphJs.includes("label: 'Groups'"), 'graph.js must define Groups lane');
+    assert.ok(graphJs.includes('data-g-cluster'), 'graph.js must wire clickable cluster nodes');
+    assert.ok(graphJs.includes('renderClusterCard'), 'graph.js must render shared cluster peek drawer');
+    assert.ok(!/transition\s*:\s*all\b/i.test(stylesCss), 'styles.css must contain zero transition: all');
+    assert.ok(bundleHtml.includes('data-g-cluster') && bundleHtml.includes('wave-acc-head'), 'compiled bundle must reflect Lot P0 build');
+  });
+
+  it('implements Jury Option A pending state for new continuous-chat runs and zero-flicker in-place row patching', () => {
+    const chatConv = 'eeee1111-2222-3333-4444-555566667777';
+    const baseMs = Date.now() - 180000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+
+    const oldRun = '20261217_010000_prev_scored_run';
+    const oldDir = join(fakeRunsDir, oldRun);
+    mkdirSync(oldDir, { recursive: true });
+    writeFileSync(
+      join(oldDir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'Previous run', active_studios: ['apps_web_ui'], target_score: 93 } },
+        {
+          ts: iso(20),
+          type: 'round_judged',
+          data: {
+            round: 1,
+            min_score: 90,
+            avg_score: 90,
+            verdicts: [{ judge: 'R1 · Full Jury Judge', score: 90, blocking_issues: [], verdict: 'APPROVE' }],
+          },
+        },
+        { ts: iso(25), type: 'run_finished', data: { best_min_score: 90 } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const activeRun = '20261217_011500_new_running_run';
+    const activeDir = join(fakeRunsDir, activeRun);
+    mkdirSync(activeDir, { recursive: true });
+    writeFileSync(
+      join(activeDir, 'live_events.jsonl'),
+      [
+        { ts: iso(100), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'New active run', active_studios: ['apps_web_ui'], target_score: 93 } },
+        { ts: iso(105), type: 'agent_started', data: { agent_key: 's2_champ', stage_id: 'stage_2_synth', role: 'Lead Synthesizer (Champion v1)' } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const pendingSnap = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.ok(pendingSnap);
+    assert.equal(pendingSnap.status, 'running');
+    assert.equal(pendingSnap.jury_pending_new_run, true, 'must mark Jury pending while new run has not been judged');
+    assert.equal(pendingSnap.best_min_score, null, 'must clear stale score while new run is running');
+    assert.equal(pendingSnap.previous_jury_score, 90, 'must expose discreet Last: 90/100 reference');
+    assert.deepEqual(pendingSnap.verdicts, [], 'must NOT show stale previous-run judge verdicts');
+    assert.equal(pendingSnap.experiment_log.length, 1, 'must preserve historical rounds for Automatic backups');
+    assert.equal(pendingSnap.experiment_log[0].min_score, 90);
+
+    // Static guard for surgical anti-flicker DOM patching + Jury Option A rendering
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bundleHtml = readFileSync(join(pluginRoot, 'ui', 'foxswarm.html'), 'utf8');
+    assert.ok(appJs.includes('function patchAgentRowsInPlace('), 'app.js must define patchAgentRowsInPlace()');
+    assert.ok(appJs.includes('function renderJuryHistoryBubble('), 'v31: app.js renders prior scores inside bottom Previous jury runs bubble');
+    assert.equal(appJs.includes('Last: ${prevScore}/100'), false, 'v31: top Output quality header must not render stale Last: XX/100 pill');
+    assert.ok(bundleHtml.includes('patchAgentRowsInPlace') && bundleHtml.includes('jury_pending_new_run') && bundleHtml.includes('renderJuryHistoryBubble'), 'bundle must contain anti-flicker, Jury Option A & Jury history bubble');
+  });
+});
+
+describe('FoxSwarm Lot P1 - continuous-chat scoped current_run_rounds & Graph bundle invariants', () => {
+  it('scopes current_run_rounds strictly to the latest launch while keeping cumulative experiment_log for Automatic backups', () => {
+    const chatConv = 'f1112222-3333-4444-5555-666677778888';
+    const baseMs = Date.now() - 400000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+
+    const makeScoredRun = (runId, startOffset, roundScores) => {
+      const dir = join(fakeRunsDir, runId);
+      mkdirSync(dir, { recursive: true });
+      const evs = [
+        {
+          ts: iso(startOffset),
+          type: 'run_started',
+          data: { parent_conversation_id: chatConv, raw_task: `Task ${runId}`, active_studios: ['code_strategy'], target_score: 93 },
+        },
+      ];
+      roundScores.forEach((sc, idx) => {
+        evs.push({
+          ts: iso(startOffset + 10 + idx * 10),
+          type: 'round_judged',
+          data: {
+            round: idx + 1,
+            min_score: sc,
+            avg_score: sc,
+            decision: 'KEEP',
+            verdicts: [{ judge: `R${idx + 1} · Full Jury Judge`, score: sc, blocking_issues: [], verdict: 'APPROVE' }],
+          },
+        });
+      });
+      evs.push({ ts: iso(startOffset + 40), type: 'run_finished', data: { best_min_score: roundScores.at(-1) } });
+      writeFileSync(join(dir, 'live_events.jsonl'), evs.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    };
+
+    // 4 runs: 2 + 2 + 1 + 2 = 7 historical rounds, latest launch has 2 rounds
+    makeScoredRun('20261217_010100_p1_r1', 0, [84, 93]);
+    makeScoredRun('20261217_010200_p1_r2', 60, [86, 94]);
+    makeScoredRun('20261217_010300_p1_r3', 120, [95]);
+    const latestRunId = '20261217_010400_p1_r4';
+    makeScoredRun(latestRunId, 180, [88, 96]);
+
+    const chatSnap = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.ok(chatSnap);
+    assert.equal(chatSnap.experiment_log.length, 7, 'cumulative experiment_log must stay intact for Automatic backups');
+    assert.equal(chatSnap.current_run_rounds, 2, 'current_run_rounds must reflect ONLY the latest run (2, never 7)');
+    assert.equal(chatSnap.experiment_log.filter((r) => r.source_run_id === latestRunId).length, 2);
+
+    const singleSnap = core.getRunSnapshot(latestRunId);
+    assert.equal(singleSnap.current_run_rounds, 2);
+
+    // 5th active pending run: cumulative stays 7, current_run_rounds resets to 0
+    const pendingRunId = '20261217_010500_p1_r5_pending';
+    const pendingDir = join(fakeRunsDir, pendingRunId);
+    mkdirSync(pendingDir, { recursive: true });
+    writeFileSync(
+      join(pendingDir, 'live_events.jsonl'),
+      [
+        { ts: iso(260), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'Pending 5th launch', active_studios: ['code_strategy'], target_score: 93 } },
+        { ts: iso(265), type: 'agent_started', data: { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Synthesizer (Champion v1)' } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+    const pendingSnap = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(pendingSnap.experiment_log.length, 7);
+    assert.equal(pendingSnap.jury_pending_new_run, true);
+    assert.equal(pendingSnap.current_run_rounds, 0);
+    assert.notEqual(pendingSnap.etag, chatSnap.etag);
+  });
+
+  it('resets current_run_rounds to 0 on parentStartsNewJuryCycle and scopes single-round latest runs cleanly', () => {
+    const chatConv = 'f2223333-4444-5555-6666-777788889999';
+    const baseMs = Date.now() - 180000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+
+    for (const [rid, off, sc] of [
+      ['20261217_011000_single_r1', 0, 94],
+      ['20261217_011100_single_r2', 50, 95],
+    ]) {
+      const dir = join(fakeRunsDir, rid);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'live_events.jsonl'),
+        [
+          { ts: iso(off), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: `Run ${rid}`, active_studios: ['apps_web_ui'], target_score: 93 } },
+          { ts: iso(off + 15), type: 'round_judged', data: { round: 1, min_score: sc, avg_score: sc, verdicts: [{ judge: 'R1 · Judge', score: sc, blocking_issues: [] }] } },
+          { ts: iso(off + 20), type: 'run_finished', data: { best_min_score: sc } },
+        ]
+          .map((e) => JSON.stringify(e))
+          .join('\n') + '\n',
+        'utf8'
+      );
+    }
+
+    const baseSnap = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(baseSnap.experiment_log.length, 2);
+    assert.equal(baseSnap.current_run_rounds, 1, '1-round latest run must not report 2 rounds or draw a false revision arc');
+
+    // 1. Plain non-/foxswarm follow-up question in parent chat MUST preserve completed Jury verdicts & score!
+    const logDir = join(fakeBrainDir, chatConv, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    const nowIso1 = new Date(Date.now() - 4000).toISOString();
+    const nowIso2 = new Date(Date.now() - 2000).toISOString();
+    writeFileSync(
+      join(logDir, 'transcript.jsonl'),
+      [
+        { step_index: 1, type: 'USER_INPUT', created_at: nowIso1, content: 'Why did the Jury score 95?' },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          created_at: nowIso2,
+          tool_calls: [{ name: 'read_file', args: { Path: 'ui/app.js' } }],
+        },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+    const qaOverlay = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(qaOverlay.best_min_score, null, 'v31: new user turn clears top Jury score');
+    assert.equal(qaOverlay.verdicts.length, 0, 'v31: new user turn clears top Jury verdicts');
+    assert.equal(qaOverlay.current_run_jury_done, false);
+    assert.equal(qaOverlay.hide_overview_score, true);
+    assert.equal(qaOverlay.jury_pending_new_run, false);
+    assert.equal(qaOverlay.current_run_rounds, 0);
+    assert.equal(qaOverlay.previous_jury_score, 95);
+    assert.ok(Array.isArray(qaOverlay.previous_jury_runs) && qaOverlay.previous_jury_runs.length >= 1);
+    assert.equal(qaOverlay.previous_jury_runs[0].min_score, 95);
+    assert.equal(qaOverlay.previous_jury_runs[0].verdicts.length, 1);
+
+    // 2. Explicit new /foxswarm launch after finished run triggers parentStartsNewJuryCycle -> Option A pending
+    const nowIso3 = new Date(Date.now() - 1000).toISOString();
+    const nowIso4 = new Date(Date.now() - 500).toISOString();
+    writeFileSync(
+      join(logDir, 'transcript.jsonl'),
+      [
+        { step_index: 1, type: 'USER_INPUT', created_at: nowIso3, content: '/foxswarm Please refine the footer alignment now' },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          created_at: nowIso4,
+          tool_calls: [{ name: 'read_file', args: { Path: 'ui/app.js' } }],
+        },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const overlaid = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(overlaid.jury_pending_new_run, true);
+    assert.equal(overlaid.previous_jury_score, 95);
+    assert.equal(overlaid.verdicts.length, 0);
+    assert.equal(overlaid.current_run_rounds, 0);
+    assert.equal(overlaid.experiment_log.length, 2);
+    assert.notEqual(overlaid.etag, baseSnap.etag);
+
+    // Demo & live snapshots also expose current_run_rounds
+    assert.equal(core.getRunSnapshot('demo_live_studio', { demoStep: 40 }).current_run_rounds, 2);
+    assert.equal(core.getRunSnapshot('demo_live_studio', { demoStep: 10 }).current_run_rounds, 1);
+    assert.equal(core.buildLiveConversationSnapshot(chatConv).current_run_rounds, 0);
+  });
+
+  it('enforces Graph currentRunRoundsCount, memoization keys, rebuilt bundle, and zero long dashes', () => {
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const backendJs = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const bundleHtml = readFileSync(join(pluginRoot, 'ui', 'foxswarm.html'), 'utf8');
+
+    assert.ok(graphJs.includes('function currentRunRoundsCount(snap)'), 'graph.js must define currentRunRoundsCount(snap)');
+    const calls = graphJs.match(/currentRunRoundsCount\(snap\)/g) || [];
+    assert.ok(calls.length >= 5, `expected >= 5 currentRunRoundsCount(snap) usages, found ${calls.length}`);
+    assert.equal(
+      /\(\s*snap\??\.experiment_log\s*\|\|\s*\[\]\s*\)\.length/.test(graphJs),
+      false,
+      'graph.js must not read (snap.experiment_log || []).length directly'
+    );
+    assert.ok(bundleHtml.includes('currentRunRoundsCount') && bundleHtml.includes('data-rounds='), 'compiled bundle must include scoped revision counter');
+    assert.equal(
+      /\(\s*snap\??\.experiment_log\s*\|\|\s*\[\]\s*\)\.length/.test(bundleHtml),
+      false,
+      'compiled bundle must not contain stale direct experiment_log.length reads'
+    );
+    assert.equal(/[\u2013\u2014]/.test(graphJs), false, 'graph.js must contain zero long dashes');
+    assert.equal(/[\u2013\u2014]/.test(backendJs), false, 'backend_core.mjs must contain zero long dashes');
+  });
+
+  it('enforces 4-tab Swarm layout (Overview, Members, Graph, Jury), zero ghost planned agents, and progressive Live scrubber', () => {
+    const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bundleHtml = readFileSync(join(pluginRoot, 'ui', 'foxswarm.html'), 'utf8');
+
+    // Exact 4 Swarm-native tabs, zero Board tab
+    assert.ok(shellHtml.includes('id="tab-overview"') && shellHtml.includes('id="tab-members"') && shellHtml.includes('id="tab-graph"') && shellHtml.includes('id="tab-jury"'));
+    assert.equal(shellHtml.includes('id="tab-board"'), false, 'Option 1 must remove tab-board');
+    assert.equal(bundleHtml.includes('id="tab-board"'), false, 'compiled bundle must remove tab-board');
+    assert.ok(appJs.includes('function renderMembersTab('), 'app.js must define renderMembersTab()');
+    assert.ok(graphJs.includes('const timelineSteps = startedSteps.length > 0 ? startedSteps : allSteps'), 'graph.js must bind Live scrubber to reached steps only');
+
+    // Running tournament emits ZERO fake is_planned Track/Champion/Judge placeholders
+    const runId = '20261217_015500_no_ghost_planned_test';
+    const dir = join(fakeRunsDir, runId);
+    mkdirSync(dir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(dir, 'live_events.jsonl'),
+      [
+        { ts: nowIso, type: 'run_started', data: { raw_task: 'Progressive roster check', active_studios: ['code_strategy'], competitors_requested: 6, judges_count: 2 } },
+        { ts: nowIso, type: 'agent_started', data: { agent_key: 's1_dir', stage_id: 'stage_1_director', role: 'Creative Director (Reframe + Sharpen)' } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+    const snap = core.getRunSnapshot(runId);
+    assert.equal(snap.status, 'running');
+    assert.equal(snap.agents.some((a) => a.is_planned), false, 'must emit ZERO fake is_planned ghost agents');
+    assert.equal(snap.agents.length, 2, 'only Studio Router + Creative Director should exist until real tracks launch');
+  });
+
+  it('matches trailing [ARENA_TAG] after Markdown headers and enforces unified P2 plugin hygiene', () => {
+    const runId = '20261217_023000_markdown_trailing_tag';
+    const dir = join(fakeRunsDir, runId);
+    mkdirSync(dir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(dir, 'live_events.jsonl'),
+      [
+        { ts: nowIso, type: 'run_started', data: { raw_task: 'Markdown brief linking test', active_studios: ['code_strategy'] } },
+        { ts: nowIso, type: 'agent_started', data: { agent_key: 'stage_2_compete_9', stage_id: 'stage_2_compete', role: 'W1 · Markdown Brief Track' } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const subConv = 'a9999999-8888-7777-6666-424242424242';
+    const filler = 'Detailed spec bullet.\n'.repeat(650); // > 13 KB before trailing tag
+    writeTranscript(subConv, [
+      {
+        type: 'USER_INPUT',
+        created_at: nowIso,
+        content: `# Specialist: Markdown Brief Track\n\n## Ownership & Mission\n${filler}\n---\n[ARENA_TAG run=${runId} agent=stage_2_compete_9]`,
+      },
+    ]);
+
+    const snap = core.getRunSnapshot(runId);
+    const ag = snap.agents.find((a) => a.id === 'stage_2_compete_9');
+    assert.ok(ag, 'specialist agent must exist in snapshot');
+    assert.equal(ag.conversation_id, subConv, 'trailing [ARENA_TAG] past 12 KB must still link deterministically');
+
+    // Trailing ARENA_TAG is cleanly stripped from titles
+    const cleanedTitle = core.simplifyGoalTitle('Polish navigation bar\n\n---\n[ARENA_TAG run=r1 agent=a1]');
+    assert.equal(cleanedTitle.includes('ARENA_TAG'), false);
+
+    // Unified plugin P2 hygiene assertions
+    const pj = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
+    assert.equal(pj.displayName, 'FoxSwarm');
+    assert.equal('disabled' in pj, false, 'plugin.json must not include disabled: true');
+    assert.equal(pj.description.includes('Apple and Swarm-inspired'), false);
+    assert.equal(pj.description.toLowerCase().includes('visual proofs'), false);
+
+    const sidecarJson = JSON.parse(readFileSync(sidecarJsonPath, 'utf8'));
+    assert.equal(sidecarJson.description.includes('Apple and Swarm-inspired'), false);
+
+    const mcpSrc = readFileSync(join(pluginRoot, 'mcp', 'foxswarm_app_server.mjs'), 'utf8');
+    assert.equal(mcpSrc.includes('Apple and Swarm-inspired'), false);
+    assert.equal(mcpSrc.toLowerCase().includes('visual proofs'), false);
+
+    const skillMd = readFileSync(join(pluginRoot, 'skills', 'foxswarm', 'SKILL.md'), 'utf8');
+    assert.ok(skillMd.includes('name: foxswarm'));
+    assert.equal(/[\u2013\u2014]/.test(skillMd), false);
+    assert.ok(skillMd.trimEnd().split(/\r?\n/).length < 95, 'SKILL.md must stay < 95 lines');
+    assert.ok(/\[Open FoxSwarm\]\(sidecar:\/\/[a-z0-9-]+\/[a-z0-9_]+\/\)/.test(skillMd));
+    if (sidecarName === 'foxswarm') assert.ok(skillMd.includes('[Open FoxSwarm](sidecar://foxswarm/foxswarm/)'));
+    assert.ok(readFileSync(join(pluginRoot, 'README.md'), 'utf8').includes('# FoxSwarm'));
+    assert.ok(readFileSync(join(pluginRoot, 'LICENSE'), 'utf8').includes('MIT License'));
+  });
+});
+
+const childEnv = () => ({
+  ...process.env,
+  FOXSWARM_BRAIN_DIR: fakeBrainDir,
+  FOXSWARM_RUNS_DIR: fakeRunsDir,
+  FOXSWARM_PREFS_FILE: fakePrefsFile,
+});
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const s = createNetServer();
+    s.unref();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address()?.port || 0;
+      s.close((e) => (e ? reject(e) : resolve(p)));
+    });
+  });
+}
+
+async function stopChild(child) {
+  if (!child) return;
+  try {
+    child.stdin?.end();
+  } catch {
+    // ignore
+  }
+  if (child.exitCode === null && !child.killed) {
+    try {
+      child.kill();
+    } catch {
+      // ignore
+    }
+    await Promise.race([
+      once(child, 'exit').catch(() => {}),
+      new Promise((r) => setTimeout(r, 1500).unref?.()),
+    ]);
+  }
+  try {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+  } catch {
+    // ignore
+  }
+}
+
+function createJsonRpcClient(child) {
+  let buf = Buffer.alloc(0);
+  let stderr = '';
+  const queued = [];
+  const waiters = [];
+  child.stderr.on('data', (c) => {
+    stderr += c.toString('utf8');
+  });
+  child.stdout.on('data', (c) => {
+    buf = Buffer.concat([buf, c]);
+    for (let nl = buf.indexOf(0x0a); nl !== -1; nl = buf.indexOf(0x0a)) {
+      const line = buf.subarray(0, nl > 0 && buf[nl - 1] === 0x0d ? nl - 1 : nl);
+      buf = buf.subarray(nl + 1);
+      if (!line.length) continue;
+      const entry = { rawBytes: line.length, text: line.toString('utf8') };
+      if (waiters.length) waiters.shift().resolve(entry);
+      else queued.push(entry);
+    }
+  });
+  const failAll = (m) => {
+    while (waiters.length) waiters.shift().reject(new Error(`${m} stderr=${stderr}`));
+  };
+  child.once('error', (e) => failAll(`MCP error: ${e.message}`));
+  child.once('exit', (c, s) => failAll(`MCP exited (${c}/${s})`));
+  return {
+    send: (m) => child.stdin.write(`${JSON.stringify(m)}\n`),
+    next: (ms = 10000) =>
+      queued.length
+        ? Promise.resolve(queued.shift())
+        : new Promise((resolve, reject) => {
+            const onOk = (v) => {
+              clearTimeout(t);
+              resolve(v);
+            };
+            const onErr = (e) => {
+              clearTimeout(t);
+              reject(e);
+            };
+            const t = setTimeout(() => {
+              const i = waiters.findIndex((w) => w.reject === onErr);
+              if (i !== -1) waiters.splice(i, 1);
+              reject(new Error(`MCP timeout (${ms}ms) stderr=${stderr}`));
+            }, ms);
+            t.unref?.();
+            waiters.push({ resolve: onOk, reject: onErr });
+          }),
+  };
+}
+
+function waitForSidecar(child, port, getErr) {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const t = setTimeout(() => reject(new Error(`Sidecar timeout:${port} ${getErr()}`)), 10000);
+    t.unref?.();
+    const onExit = (c, s) => {
+      clearTimeout(t);
+      reject(new Error(`Sidecar exit(${c}/${s}) ${getErr()}`));
+    };
+    const onErr = (e) => {
+      clearTimeout(t);
+      reject(e);
+    };
+    child.once('exit', onExit);
+    child.once('error', onErr);
+    child.stdout.on('data', (c) => {
+      out += c.toString('utf8');
+      if (/standalone listening on http:\/\/127\.0\.0\.1:\d+/i.test(out)) {
+        clearTimeout(t);
+        child.off('exit', onExit);
+        child.off('error', onErr);
+        resolve();
+      }
+    });
+  });
+}
+
+describe('FoxSwarm v21 - bundle budget, new-launch epoch, MCP stdio & Sidecar HTTP probes', () => {
+  const MAX_MCP = 10 * 1024 * 1024;
+  const MAX_TARGET = 4 * 1024 * 1024;
+
+  it('(a) keeps ui/foxswarm.html < 4 MiB (< 10 MiB), 23 WebP sprites, 0 WebM payloads', () => {
+    const bytes = statSync(bundleHtmlPath).size;
+    const html = readFileSync(bundleHtmlPath, 'utf8');
+    const buildMjs = readFileSync(join(pluginRoot, 'ui', 'build_ui.mjs'), 'utf8');
+    assert.ok(bytes < MAX_MCP && bytes < MAX_TARGET, `bundle ${bytes} B must be < 4 MiB`);
+    assert.equal((html.match(/data:image\/webp;base64,/g) || []).length, 23);
+    assert.equal((html.match(/data:video\/webm/g) || []).length, 0);
+    assert.ok(/window\.ARENA_MASCOT_VIDEOS\s*=\s*\{\s*\}\s*;/.test(html));
+    assert.equal(buildMjs.includes('data:video/webm;base64,'), false);
+  });
+
+  it('(b) scopes continuous-chat Graph epoch on parentStartsNewJuryCycle === true', () => {
+    const chatConv = 'f3334444-5555-6666-7777-888899990001';
+    const prevRunId = '20261217_024000_prev_epoch_run';
+    const prevDir = join(fakeRunsDir, prevRunId);
+    mkdirSync(prevDir, { recursive: true });
+    const iso = (s) => new Date(Date.now() - 120000 + s * 1000).toISOString();
+    const evs = [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'Prev sprint', active_studios: ['code_strategy'], target_score: 93 } },
+      ...[['s1_dir', 'coordinator', 'Director', 3], ['s2_c1', 'stage_2_compete_1', 'V1 · Track', 10], ['s2_synth', 'stage_2_synth', 'Synthesizer', 20]].flatMap(([k, st, r, t]) => [
+        { ts: iso(t), type: 'agent_started', data: { agent_key: k, stage_id: st, role: r } },
+        { ts: iso(t + 5), type: 'agent_finished', data: { agent_key: k, stage_id: st, role: r, ok: true } },
+      ]),
+      { ts: iso(35), type: 'round_judged', data: { round: 1, min_score: 94, avg_score: 94, verdicts: [{ judge: 'R1 · Tech', score: 94, blocking_issues: [] }] } },
+      { ts: iso(40), type: 'run_finished', data: { best_min_score: 94 } },
+    ];
+    writeFileSync(join(prevDir, 'live_events.jsonl'), evs.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    const before = core.getRunSnapshot(`chat_${chatConv}`);
+
+    writeTranscript(chatConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: new Date(Date.now() - 4000).toISOString(), content: 'Explain result' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: new Date(Date.now() - 3000).toISOString(), tool_calls: [{ name: 'read_file', args: { Path: 'ui/graph.js' } }] },
+    ]);
+    const qa = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(qa.jury_pending_new_run, false);
+    assert.equal(qa.current_run_jury_done, false);
+    assert.equal(qa.best_min_score, null);
+    assert.equal(qa.agents.find((a) => a.id === 's2_c1')?.is_historical, true, 'v31: plain follow-up marks prior run agents Inactive/historical');
+    assert.equal(qa.previous_jury_runs?.[0]?.min_score, 94);
+
+    writeTranscript(chatConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: new Date(Date.now() - 1500).toISOString(), content: '/foxswarm Add Hide inactive' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: new Date(Date.now() - 800).toISOString(), tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Graph Builder', TypeName: 'self', Prompt: 'Wire #gHideInactive' } }] },
+    ]);
+    for (const rid of [`chat_${chatConv}`, prevRunId]) {
+      const snap = core.getRunSnapshot(rid);
+      assert.equal(snap.status, 'running');
+      assert.equal(snap.jury_pending_new_run, true, `${rid} must set jury_pending_new_run`);
+      assert.equal(snap.best_min_score, null);
+      assert.equal(snap.current_run_rounds, 0);
+      assert.notEqual(snap.etag, before.etag);
+
+      const s1Dir = snap.agents.find((a) => a.id === 's1_dir');
+      const s2C1 = snap.agents.find((a) => a.id === 's2_c1');
+      const s2Synth = snap.agents.find((a) => a.id === 's2_synth');
+      assert.equal(s1Dir?.is_historical, true, `${rid} s1_dir must be historical`);
+      assert.equal(s1Dir?.raw_stage, 'historical_coordinator');
+      assert.equal(s2C1?.is_historical, true, `${rid} s2_c1 must be historical`);
+      assert.equal(s2Synth?.is_historical, true, `${rid} s2_synth must be historical`);
+
+      const freshWave = snap.agents.filter((a) => !a.is_historical && !a.is_planned);
+      assert.ok(freshWave.some((a) => a.id === 'live_lead' && a.status === 'running'), `${rid} fresh wave must include running live_lead`);
+      assert.equal(freshWave.some((a) => a.id === 's2_c1'), false, `${rid} fresh wave must exclude prior-run agents`);
+    }
+    assert.ok(!before.agents.find((a) => a.id === 's2_c1')?.is_historical, 'cached baseSnap must remain unmutated');
+  });
+
+  it('(c) passes silent MCP App stdio JSON-RPC probe (initialize -> tools/list -> resources/read < 10 MiB)', async (t) => {
+    if (!hasMcpSdk()) {
+      if (process.env.FOXSWARM_MCP_TEST_REQUIRE_LIVE === '1') {
+        assert.fail('@modelcontextprotocol/sdk missing while FOXSWARM_MCP_TEST_REQUIRE_LIVE=1');
+      }
+      t.skip('MCP SDK not installed in source-only public export');
+      return;
+    }
+    const child = spawn(process.execPath, [mcpServerPath], {
+      cwd: pluginRoot,
+      env: childEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const rpc = createJsonRpcClient(child);
+    try {
+      rpc.send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'foxswarm-test', version: '1.0.0' } },
+      });
+      assert.equal(JSON.parse((await rpc.next()).text).result?.serverInfo?.name, 'foxswarm');
+
+      rpc.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      rpc.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+      const openTool = (JSON.parse((await rpc.next()).text).result?.tools || []).find((x) => x.name === 'open_foxswarm');
+      assert.ok(openTool && openTool._meta?.ui?.resourceUri === 'ui://foxswarm/app.html');
+
+      rpc.send({ jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'ui://foxswarm/app.html' } });
+      const raw = await rpc.next();
+      assert.ok(raw.rawBytes < MAX_MCP, `JSON-RPC frame ${raw.rawBytes} B must be < 10 MiB`);
+      const item = JSON.parse(raw.text).result?.contents?.[0];
+      assert.equal(item?.uri, 'ui://foxswarm/app.html');
+      assert.equal(item?.mimeType, 'text/html;profile=mcp-app');
+      const html = String(item?.text || '');
+      const htmlBytes = Buffer.byteLength(html, 'utf8');
+      assert.ok(html.includes('<!DOCTYPE html>') && html.includes('id="gHideInactive"') && html.includes('</html>'));
+      assert.ok(htmlBytes < MAX_MCP && htmlBytes < MAX_TARGET, `resource HTML ${htmlBytes} B must be < 4 MiB`);
+      assert.equal((html.match(/data:video\/webm/g) || []).length, 0);
+
+      rpc.send({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://foxswarm/does-not-exist.html' } });
+      assert.ok(JSON.parse((await rpc.next()).text).error);
+    } finally {
+      await stopChild(child);
+    }
+  });
+
+  it('(d) passes silent Sidecar HTTP probe (/api/health, /api/runs, demo /api/run, px_directeur.webm)', async () => {
+    const port = await findFreePort();
+    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], {
+      cwd: pluginRoot,
+      env: childEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    child.stderr.on('data', (c) => {
+      stderr += c.toString('utf8');
+    });
+    const getJson = async (url, expected = 200) => {
+      const r = await fetch(url);
+      assert.equal(r.status, expected);
+      return r.json();
+    };
+    try {
+      await waitForSidecar(child, port, () => stderr);
+      const base = `http://127.0.0.1:${port}`;
+
+      assert.deepEqual(await getJson(`${base}/api/health`), { ok: true, service: 'foxswarm' });
+      const runs = await getJson(`${base}/api/runs`);
+      assert.ok(Array.isArray(runs.runs) && typeof runs.uiPrefs?.hideInactive === 'boolean');
+
+      const dj = await getJson(`${base}/api/run?runId=demo_live_studio&demoStep=40`);
+      assert.equal(dj.run_id, 'demo_live_studio');
+      assert.equal(dj.current_run_rounds, 2);
+      assert.ok(Array.isArray(dj.agents) && dj.agents.length > 0 && dj.etag);
+      assert.deepEqual(await getJson(`${base}/api/run?runId=demo_live_studio&demoStep=40&etag=${encodeURIComponent(dj.etag)}`), { unchanged: true });
+      assert.deepEqual(await getJson(`${base}/api/run?runId=nonexistent_probe_run`, 404), { error: 'run_not_found' });
+
+      const vid = await fetch(`${base}/mascots/px_directeur.webm`);
+      assert.equal(vid.status, 200);
+      assert.ok((vid.headers.get('content-type') || '').toLowerCase().includes('video/webm'));
+      const buf = Buffer.from(await vid.arrayBuffer());
+      assert.ok(buf.byteLength > 1000);
+      assert.deepEqual([...buf.subarray(0, 4)], [0x1a, 0x45, 0xdf, 0xa3]);
+
+      const rootHtml = await (await fetch(`${base}/`)).text();
+      assert.ok(rootHtml.includes('__ARENA_VIDEO_MASCOTS__') && rootHtml.includes('"directeur"'));
+    } finally {
+      await stopChild(child);
+    }
+  });
+
+  it('(e) preserves fractional-DPI (125%) tab-indicator geometry and detects clean plain-text Role subagent prompts', () => {
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bundleHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    // Tab indicator must use width: 100px base (never 1px which loses 20% width at 1.25x Windows DPI scaling)
+    assert.ok(/\.tab-indicator\s*\{[^}]*width\s*:\s*100px/s.test(stylesCss), '.tab-indicator must use width: 100px');
+    assert.ok(!/\.tab-indicator\s*\{[^}]*width\s*:\s*1px/s.test(stylesCss), '.tab-indicator must not regress to width: 1px');
+    assert.ok(appJs.includes('scaleX(${(w / 100).toFixed(4)})'), 'app.js must scale tab indicator by w / 100');
+    assert.ok(appJs.includes('document.fonts.ready'), 'app.js must re-sync tab indicator on document.fonts.ready');
+    assert.ok(bundleHtml.includes('width: 100px') && bundleHtml.includes('(w / 100).toFixed(4)'), 'bundle must include 125% DPI indicator fix');
+
+    // Clean plain-text Role: subagent transcript with trailing [ARENA_TAG] links deterministically
+    const runId = '20261217_031000_plaintext_brief_test';
+    const subId = 'd1d2d3d4-1111-2222-3333-444455556666';
+    const ts = new Date().toISOString();
+    writeTranscript(subId, [
+      {
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: ts,
+        content: `<USER_REQUEST>Role: Parallel Module Builder · Tab Indicator\n\nAssignment\n- Track: Tab Indicator\n\n[ARENA_TAG run=${runId} agent=stage_2_compete_1]</USER_REQUEST>`,
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: ts,
+        content: 'Updated tab indicator geometry cleanly.',
+      },
+    ]);
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, 'live_events.jsonl'),
+      [
+        { ts, type: 'run_started', data: { raw_task: 'Tab indicator test', active_studios: ['apps_web_ui'] } },
+        { ts, type: 'agent_started', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Tab Indicator' } },
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf8'
+    );
+    const snap = core.getRunSnapshot(runId);
+    const ag = snap.agents.find((a) => a.id === 'stage_2_compete_1');
+    assert.ok(ag, 'agent must exist in snapshot');
+    assert.equal(ag.conversation_id, subId, 'plain-text Role: prompt with trailing ARENA_TAG must link conversation_id');
+  });
+});
+
+describe('FoxSwarm v22 - goal projection, precedence & circular spinner/badge', () => {
+  it('(a) projects run_workflow Args/Description at t=0.01s and resets on newer primary USER_INPUT or post-cancel turn', () => {
+    const convId = 'e1e2e3e4-1111-2222-3333-444455556661';
+    const iso = (s) => new Date(Date.now() - 20000 + s * 1000).toISOString();
+    const call = (i, s, args) => ({ step_index: i, type: 'PLANNER_RESPONSE', created_at: iso(s), tool_calls: [{ name: 'run_workflow', args }] });
+    const usr = (i, s, content) => ({ step_index: i, type: 'USER_INPUT', created_at: iso(s), content });
+
+    writeTranscript(convId, [
+      usr(1, 0, '<USER_REQUEST>/foxswarm Raw messy prompt</USER_REQUEST>'),
+      call(2, 1, { Description: 'FoxSwarm: Fallback', Args: { goal_title: 'Upgrade Swarm Goal & Spinners', goal_subtitle: '3 parallel tracks · instant visual QA' } }),
+    ]);
+    const sObj = core.buildLiveConversationSnapshot(convId);
+    assert.equal(sObj.goal_card.title, 'Upgrade Swarm Goal & Spinners');
+    assert.equal(sObj.goal_card.subtitle, '3 parallel tracks · instant visual QA');
+
+    writeTranscript(convId, [
+      usr(1, 0, '<USER_REQUEST>/foxswarm Raw prompt</USER_REQUEST>'),
+      call(2, 1, { Args: JSON.stringify({ goal_title: `Fast-Start ${String.fromCharCode(8212)} Zero Wait`, goal_subtitle: `Instant dispatch ${String.fromCharCode(8211)} silent QA` }) }),
+      usr(3, 4, '<USER_REQUEST>Keep light theme sharp too</USER_REQUEST>'),
+    ]);
+    const sStr = core.buildLiveConversationSnapshot(convId);
+    assert.equal(sStr.goal_card.title, 'Fast-Start - Zero Wait');
+    assert.equal(sStr.goal_card.subtitle, 'Instant dispatch - silent QA');
+    assert.deepEqual(sStr.goal_card.queued_requests, ['Keep light theme sharp too']);
+
+    const dTel = core.extractLiveTranscriptTelemetry([usr(1, 0, 'Raw'), call(2, 1, { Description: 'FoxSwarm: Refine sidebar layout', Args: {} })]);
+    assert.equal(dTel.workflowGoalTitle, 'Refine sidebar layout');
+    assert.equal(dTel.workflowGoalSubtitle, '');
+
+    const bTel = core.extractLiveTranscriptTelemetry([usr(1, 0, 'Real objective'), call(2, 1, { Description: 'FoxSwarm', Args: {} })]);
+    assert.equal(bTel.workflowGoalTitle, '');
+
+    writeTranscript(convId, [
+      usr(1, 0, '<USER_REQUEST>Old task</USER_REQUEST>'),
+      call(2, 1, { Args: { goal_title: 'Stale Turn 1 Goal', goal_subtitle: 'Stale Turn 1 Sub' } }),
+      { step_index: 3, type: 'GENERIC', created_at: iso(3), content: 'Workflow finished.' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(4), content: 'Done with turn 1.', tool_calls: [] },
+      usr(5, 8, '<USER_REQUEST>Start fresh turn two</USER_REQUEST>'),
+    ]);
+    const sReset = core.buildLiveConversationSnapshot(convId);
+    assert.equal(sReset.goal_card.title, 'Start fresh turn two');
+    assert.notEqual(sReset.goal_card.subtitle, 'Stale Turn 1 Sub');
+
+    writeTranscript(convId, [
+      usr(1, 0, '<USER_REQUEST>Aborted task</USER_REQUEST>'),
+      call(2, 1, { Args: { goal_title: 'Cancelled Goal', goal_subtitle: 'Cancelled Sub' } }),
+      { step_index: 3, type: 'GOAL_CANCELLED', created_at: iso(3), content: 'Cancelled' },
+      usr(4, 7, '<USER_REQUEST>Fresh task after cancel</USER_REQUEST>'),
+    ]);
+    const sPostCancel = core.buildLiveConversationSnapshot(convId);
+    assert.equal(sPostCancel.goal_card.title, 'Fresh task after cancel');
+    assert.notEqual(sPostCancel.goal_card.subtitle, 'Cancelled Sub');
+  });
+
+  it('(b) enforces strict goal precedence (goal_updated -> startEv -> director_pack -> legacy) while keeping queued_requests & ETag', () => {
+    const parentConv = 'e1e2e3e4-1111-2222-3333-444455556662';
+    const iso = (s) => new Date(Date.now() - 15000 + s * 1000).toISOString();
+    const putEvs = (dir, list) =>
+      writeFileSync(join(dir, 'live_events.jsonl'), list.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    writeTranscript(parentConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(-2), content: '<USER_REQUEST>/foxswarm Raw tournament prompt</USER_REQUEST>' },
+      { step_index: 2, type: 'USER_INPUT', created_at: iso(4), content: '<USER_REQUEST>Also inspect dark theme</USER_REQUEST>' },
+    ]);
+
+    const rLegacy = '20261217_100000_goal_prec_legacy';
+    const dLegacy = join(fakeRunsDir, rLegacy);
+    mkdirSync(dLegacy, { recursive: true });
+    putEvs(dLegacy, [
+      { ts: iso(0), type: 'run_started', data: { raw_task: '/foxswarm Polish task card layout', active_studios: ['apps_web_ui'] } },
+      { ts: iso(1), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · UI' } },
+    ]);
+    const snapLegacy = core.getRunSnapshot(rLegacy);
+    assert.equal(snapLegacy.goal_card.title, 'Polish task card layout');
+    assert.ok(snapLegacy.goal_card.subtitle.includes('Apps & UI'));
+
+    const rPack = '20261217_100100_goal_prec_pack';
+    const dPack = join(fakeRunsDir, rPack);
+    mkdirSync(dPack, { recursive: true });
+    writeFileSync(join(dPack, 'arena_state.json'), JSON.stringify({ director_pack: { goal_title: 'Director Pack Goal', goal_subtitle: 'Director pack subtitle' } }), 'utf8');
+    putEvs(dPack, [
+      { ts: iso(0), type: 'run_started', data: { raw_task: 'Raw fallback prompt', active_studios: ['code_strategy'] } },
+    ]);
+    const snapPack = core.getRunSnapshot(rPack);
+    assert.equal(snapPack.goal_card.title, 'Director Pack Goal');
+    assert.equal(snapPack.goal_card.subtitle, 'Director pack subtitle');
+
+    const rPrec = '20261217_100200_goal_prec_ev';
+    const dPrec = join(fakeRunsDir, rPrec);
+    mkdirSync(dPrec, { recursive: true });
+    writeFileSync(join(dPrec, 'arena_state.json'), JSON.stringify({ director_pack: { goal_title: 'Pack Title', goal_subtitle: 'Pack Sub' } }), 'utf8');
+    const evs = [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: parentConv, raw_task: 'Raw tournament prompt', goal_title: 'Start Event Goal', goal_subtitle: 'Start event subtitle', active_studios: ['apps_web_ui'] } },
+      { ts: iso(2), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · UI Track' } },
+    ];
+    putEvs(dPrec, evs);
+    const snapStart = core.getRunSnapshot(rPrec);
+    assert.equal(snapStart.goal_card.title, 'Start Event Goal');
+    assert.equal(snapStart.goal_card.subtitle, 'Start event subtitle');
+    assert.deepEqual(snapStart.goal_card.queued_requests, ['Also inspect dark theme']);
+
+    evs.push({ ts: iso(5), type: 'goal_updated', data: { goal_title: `Refined Goal ${String.fromCharCode(8212)} S1`, goal_subtitle: `Sharpened ${String.fromCharCode(8211)} 2 tracks` } });
+    putEvs(dPrec, evs);
+    const snapUpd = core.getRunSnapshot(rPrec);
+    assert.equal(snapUpd.goal_card.title, 'Refined Goal - S1');
+    assert.equal(snapUpd.goal_card.subtitle, 'Sharpened - 2 tracks');
+    assert.deepEqual(snapUpd.goal_card.queued_requests, ['Also inspect dark theme']);
+    assert.notEqual(snapUpd.etag, snapStart.etag);
+
+    evs.push({ ts: iso(7), type: 'goal_updated', data: { goal_title: 'Final Refined Goal', goal_subtitle: '' } });
+    putEvs(dPrec, evs);
+    const snapUpd2 = core.getRunSnapshot(rPrec);
+    assert.equal(snapUpd2.goal_card.title, 'Final Refined Goal');
+    assert.equal(snapUpd2.goal_card.subtitle, 'Start event subtitle');
+    assert.notEqual(snapUpd2.etag, snapUpd.etag);
+  });
+
+  it('(c) verifies circular SVG spinner, taskRingSpin keyframes, reduced-motion half-arc, done badge & bundle', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const bundleHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    for (const s of ['class="task-spinner-svg"', 'class="task-spinner-arc"', 'stroke-opacity="0.22"', 'stroke-linecap="round"', 'stroke="currentColor"', 'return taskSpinnerSvg(16);', 'class="tasks-badge-done"', 'class="tasks-spinner-ico"', 'class="tasks-idle-ico"', '${doneCount} of ${tasks.length} ${esc(taskWord)}<span class="tasks-done-word"> done</span>']) {
+      assert.ok(appJs.includes(s), `app.js missing ${s}`);
+    }
+    assert.ok(/@keyframes\s+taskRingSpin\s*\{\s*to\s*\{\s*transform:\s*rotate\(360deg\);?\s*\}\s*\}/s.test(stylesCss));
+    assert.ok(/\.task-spinner-svg\s*\{[^}]*animation:\s*taskRingSpin\s+0\.9s\s+linear\s+infinite/s.test(stylesCss));
+    assert.ok(/\.tasks-badge-done\s*\{[^}]*width:\s*18px[^}]*height:\s*18px[^}]*var\(--ok\)[^}]*var\(--ok-text\)/s.test(stylesCss));
+    assert.ok(/:root\[data-theme="light"\]\s+\.tasks-badge-done\s*\{[^}]*var\(--ok-soft\)/s.test(stylesCss));
+    const reducedCss = (stylesCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/g) || []).join('\n');
+    assert.ok(/\.task-spinner-svg\s*\{[^}]*animation:\s*none\s*!important/s.test(reducedCss) && /\.task-spinner-arc\s*\{[^}]*stroke-dasharray:\s*18\s+19/s.test(reducedCss));
+    assert.ok(/@container\s+goalcard\s*\(max-width:\s*315px\)\s*\{[^}]*\.tasks-done-word\s*\{\s*display:\s*none;?\s*\}/s.test(stylesCss));
+    assert.equal(/transition\s*:\s*all\b/i.test(stylesCss), false);
+
+    assert.ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024);
+    assert.equal((bundleHtml.match(/data:image\/webp;base64,/g) || []).length, 23);
+    assert.equal((bundleHtml.match(/data:video\/webm/g) || []).length, 0);
+    for (const m of ['task-spinner-svg', 'task-spinner-arc', 'tasks-badge-done', 'tasks-spinner-ico', 'taskRingSpin', '<span class="tasks-done-word"> done</span>']) {
+      assert.ok(bundleHtml.includes(m), `ui/foxswarm.html missing ${m}`);
+    }
+    assert.equal(/[\u2013\u2014]/.test(bundleHtml), false);
+  });
+});
+
+describe('FoxSwarm v23 - lean downstream prompts, track handoffs & SKILL.md execution_mode parity', () => {
+  it('enforces SKILL.md execution_mode=auto + tracks/track_X.md and workflow zero-truncation wiring', () => {
+    const skillPath = join(pluginRoot, 'skills', 'foxswarm', 'SKILL.md');
+    const wfPath = join(pluginRoot, 'skills', 'foxswarm', 'scripts', 'foxswarm_workflow.py');
+    const corePath = join(pluginRoot, 'skills', 'foxswarm', 'scripts', 'foxswarm_core.py');
+    const skillRaw = readFileSync(skillPath);
+    const wfRaw = readFileSync(wfPath);
+    const coreRaw = readFileSync(corePath);
+    assert.equal(skillRaw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, 'SKILL.md must have no BOM');
+    assert.equal(wfRaw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, 'foxswarm_workflow.py must have no BOM');
+    assert.equal(coreRaw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, 'foxswarm_core.py must have no BOM');
+
+    const skillMd = skillRaw.toString('utf8');
+    const wfSrc = wfRaw.toString('utf8');
+    const coreSrc = coreRaw.toString('utf8');
+    assert.ok(skillMd.trimEnd().split(/\r?\n/).length < 95, 'SKILL.md must stay < 95 lines');
+    assert.equal(/[\u2013\u2014]/.test(skillMd), false);
+    assert.equal(/[\u2013\u2014]/.test(wfSrc), false);
+    assert.equal(/[\u2013\u2014]/.test(coreSrc), false);
+    const expectedUri = sidecarName === 'foxswarm' ? 'sidecar://foxswarm/foxswarm/' : 'sidecar://arena-studio-ui/arena_board/';
+    assert.ok(skillMd.includes(`[Open FoxSwarm](${expectedUri})`), `SKILL.md missing ${expectedUri}`);
+    assert.match(skillMd, /execution_mode.*auto/i);
+    assert.match(skillMd, /never force ["']?compete["']?/i);
+    assert.ok(skillMd.includes('tracks/track_X.md'));
+
+    for (const tok of [
+      'write_all_track_files',
+      'format_track_index_for_prompt',
+      'write_champion_deliverable_file',
+      'truncate_clean_boundary',
+      'keyframes_first=is_video_studio',
+      'Vision-First Mandate',
+      'Isolation:',
+      '-1 pt each, max -3',
+      'invisible internal code comments',
+    ]) {
+      assert.ok(wfSrc.includes(tok), `foxswarm_workflow.py missing ${tok}`);
+    }
+    for (const tok of [
+      'def truncate_clean_boundary(',
+      'def write_track_output_file(',
+      'def write_all_track_files(',
+      'def format_track_index_for_prompt(',
+      'def write_champion_deliverable_file(',
+      'keyframes_first=False',
+    ]) {
+      assert.ok(coreSrc.includes(tok), `foxswarm_core.py missing ${tok}`);
+    }
+    for (const banned of [
+      'compact_candidates_for_synthesis',
+      'format_candidates_markdown',
+      'conversation_context[:',
+      'look_dev_plain[:',
+      'task_plain[:',
+      '## ',
+      '### ',
+    ]) {
+      assert.equal(wfSrc.includes(banned), false, `foxswarm_workflow.py must not contain ${banned}`);
+    }
+  });
+});
+
+describe('FoxSwarm v24 - strict per-conversation isolation & Swarm-style empty state', () => {
+  it('(a) never leaks other conversations on strict=1 with empty or non-FoxSwarm convId over live Sidecar HTTP', async () => {
+    const activeConv = 'f4445555-1111-2222-3333-444455556601';
+    const freshNoToolConv = 'f4445555-1111-2222-3333-444455556602';
+    const runId = '20261217_120000_other_chat_active_run';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(runDir, 'live_events.jsonl'),
+      [
+        { ts: nowIso, type: 'run_started', data: { parent_conversation_id: activeConv, raw_task: 'Other chat run', goal_title: 'Other Chat Run' } },
+        { ts: nowIso, type: 'agent_started', data: { agent_key: 's2_1', stage_id: 'stage_2_compete', role: 'W1 · Track' } },
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf8'
+    );
+    writeTranscript(freshNoToolConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Hello without any slash command</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: nowIso, content: 'Hi! How can I help?' },
+    ]);
+
+    const port = await findFreePort();
+    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], {
+      cwd: pluginRoot,
+      env: childEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    try {
+      await waitForSidecar(child, port, () => stderr);
+      const base = `http://127.0.0.1:${port}`;
+
+      // 1. Brand-new unsent chat (strict=1&convId= empty) MUST return [] and NEVER leak other chat runs
+      const rEmpty = await (await fetch(`${base}/api/runs?strict=1&convId=`)).json();
+      assert.equal(rEmpty.scoped, true);
+      assert.deepEqual(rEmpty.runs, [], 'empty convId under strict=1 must return []');
+
+      // 2. Normal conversation without /foxswarm MUST return []
+      const rNoTool = await (await fetch(`${base}/api/runs?strict=1&convId=${freshNoToolConv}`)).json();
+      assert.equal(rNoTool.scoped, true);
+      assert.deepEqual(rNoTool.runs, [], 'conversation without /foxswarm must return []');
+
+      // 3. Active FoxSwarm conversation DOES return its scoped continuous run
+      const rActive = await (await fetch(`${base}/api/runs?strict=1&convId=${activeConv}`)).json();
+      assert.equal(rActive.scoped, true);
+      assert.ok(rActive.runs.length >= 1 && rActive.runs[0].run_id === `chat_${activeConv}`);
+    } finally {
+      await stopChild(child);
+    }
+  });
+
+  it('(b) verifies strict client empty-convId wiring, Swarm empty state copy, and non-worker Orchestrator filtering', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bridgeJs = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
+    const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const bundleHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    assert.ok(appJs.includes('function isStrictConversationScope('), 'app.js missing isStrictConversationScope');
+    assert.ok(appJs.includes("p.set('strict', '1');"), 'app.js must send strict=1 even when convId is empty');
+    assert.ok(bridgeJs.includes("p.set('strict', '1');"), 'bridge_entry must send strict=1 even when convId is empty');
+    assert.ok(appJs.includes('const isTrackWorker ='), 'pickLeadAgents must exclude track workers like W1 · Core_RootOrchestrator');
+    assert.ok(shellHtml.includes('No FoxSwarm run in this conversation'), 'shell.html missing Swarm-style empty title');
+    assert.ok(shellHtml.includes('Watching for a FoxSwarm run'), 'shell.html missing Watching status line');
+    assert.ok(bundleHtml.includes('No FoxSwarm run in this conversation') && bundleHtml.includes('Watching for a FoxSwarm run'));
+  });
+});
+
+describe('FoxSwarm v25 - clean live goal reformulation engine (zero raw conversational echo)', () => {
+  it('(a) detects FR/EN conversational prompts while keeping crisp imperative titles intact', () => {
+    assert.equal(typeof core.isConversationalPrompt, 'function');
+    assert.equal(typeof core.resolveLiveGoalCard, 'function');
+    const chatty = [
+      "il y a un probleme avec l'outil c'est que je ne sais pas vraiment si ca prend bien en compte le chat actuel",
+      "pour l'objectif goal ca ne met pas un vrai titre",
+      '<USER_REQUEST>/foxswarm je veux corriger la barre live</USER_REQUEST>',
+      'j\u2019ai un souci sur le graphe',
+      "c'est pas le bon titre",
+      'est-ce que le cache se vide',
+      'peux-tu regarder le bug',
+      'ok fais la suite',
+      'et pour le mode clair',
+      'I have a bug in the goal card',
+      'There is a problem with polling',
+      'Can you fix the sidebar layout',
+      'Please update the goal card',
+      'Why does the title truncate',
+      'Refactor authentication middleware and token refresh flow',
+      'Fix header. Also inspect footer',
+      'Sidebar contrast ok?',
+    ];
+    for (const s of chatty) assert.equal(core.isConversationalPrompt(s), true, s);
+    const crisp = [
+      'Refonte complète de la barre Live et du Graphe Réseau',
+      'Fresh task after cancel',
+      'Start fresh turn two',
+      'Upgrade Swarm Goal & Spinners',
+      'Refactor authentication middleware and token refresh now',
+      'Comment out unused helper',
+      'Non-blocking queue fix',
+      'Hi-DPI tab indicator fix',
+      'FoxSwarm Session',
+      '',
+      null,
+      undefined,
+    ];
+    for (const s of crisp) assert.equal(core.isConversationalPrompt(s), false, String(s));
+  });
+
+  it('(b) enforces 4-tier resolveLiveGoalCard precedence, subtitle deduplication & idle/cancel fallbacks', () => {
+    const rawFr = "il y a un probleme avec l'outil c'est que je ne sais pas vraiment si ca prend bien en compte le chat actuel";
+    const r = (o) => core.resolveLiveGoalCard(o);
+
+    const t1 = r({ rawTask: rawFr, workflowGoalTitle: 'Instant Live Goal Engine', workflowGoalSubtitle: '4-tier precedence · zero raw echo', latestFocusFr: 'Auditing backend', steps: [{ title: 'Inspect', status: 'in_progress' }], effectiveRunning: true });
+    assert.deepEqual([t1.title, t1.subtitle], ['Instant Live Goal Engine', '4-tier precedence · zero raw echo']);
+
+    const t1d = r({ rawTask: rawFr, workflowGoalTitle: 'Auditing backend', latestFocusFr: 'Auditing backend', latestActivityFr: 'Reading backend_core.mjs', effectiveRunning: true });
+    assert.deepEqual([t1d.title, t1d.subtitle], ['Auditing backend', 'Reading backend_core.mjs']);
+
+    const t2a = r({ rawTask: rawFr, latestFocusFr: 'Auditing chat scope', latestActivityFr: 'Auditing chat scope', activeSubagent: { role: 'Researcher', live_action_fr: 'Reading backend_core.mjs' }, effectiveRunning: true });
+    assert.deepEqual([t2a.title, t2a.subtitle], ['Auditing chat scope', 'Researcher: Reading backend_core.mjs']);
+
+    const t2b = r({ rawTask: rawFr, latestFocusFr: 'Auditing chat scope', latestActivityFr: 'Auditing chat scope', effectiveRunning: true });
+    assert.deepEqual([t2b.title, t2b.subtitle], ['Auditing chat scope', 'Live coordination']);
+
+    const t2c = r({ rawTask: "pour l'objectif goal ca ne met pas un vrai titre", steps: [{ title: 'Inspect', status: 'done' }, { title: 'Implement resolver', status: 'in_progress' }, { title: 'Add Node tests', status: 'pending' }], effectiveRunning: true });
+    assert.deepEqual([t2c.title, t2c.subtitle], ['Implement resolver', 'Next: Add Node tests']);
+
+    const t2p = r({ rawTask: rawFr, steps: [{ title: `Audit header ${String.fromCharCode(8212)} C:\\Users\\dev\\app.js`, status: 'pending' }, { title: 'Run tests', status: 'pending' }], effectiveRunning: true });
+    assert.deepEqual([t2p.title, t2p.subtitle], ['Audit header', 'Next: Run tests']);
+
+    const t3r = r({ rawTask: rawFr, effectiveRunning: true, latestActivityFr: 'Reading backend_core.mjs' });
+    assert.deepEqual([t3r.title, t3r.subtitle], ['Defining goal for your request', 'Analyzing instructions and scoping next steps...']);
+    assert.equal(r({ rawTask: rawFr, chatTitle: 'Live Goal Reformulation', effectiveRunning: false }).title, 'Live Goal Reformulation');
+    assert.equal(r({ rawTask: rawFr, chatTitle: "il y a un probleme avec l'outil...", effectiveRunning: false }).title, 'FoxSwarm Session');
+    const t3c = r({ rawTask: rawFr, effectiveRunning: false, isCancelled: true });
+    assert.deepEqual([t3c.title, t3c.subtitle], ['FoxSwarm Session', 'Cancelled by user']);
+
+    const t4 = r({ rawTask: 'Refonte complète de la barre Live et du Graphe Réseau', latestFocusFr: 'Construction du graphe radial', effectiveRunning: true });
+    assert.deepEqual([t4.title, t4.subtitle], ['Refonte complète de la barre Live et du Graphe Réseau', 'Construction du graphe radial']);
+  });
+
+  it('(c) eliminates raw chat echoes end-to-end in buildLiveConversationSnapshot & overlayLiveParentChat', () => {
+    const cFr = 'f5556666-1111-2222-3333-444455556601';
+    const cSt = 'f5556666-1111-2222-3333-444455556602';
+    const cEn = 'f5556666-1111-2222-3333-444455556603';
+    const iso = (s) => new Date(Date.now() - 15000 + s * 1000).toISOString();
+    const usr = (i, s, content) => ({ step_index: i, type: 'USER_INPUT', created_at: iso(s), content });
+    const plan = (i, s, tool_calls, content = '') => ({ step_index: i, type: 'PLANNER_RESPONSE', created_at: iso(s), tool_calls, ...(content ? { content } : {}) });
+    const realFr = "<USER_REQUEST>/foxswarm il y a un probleme avec l'outil c'est que je ne sais pas vraiment si ca prend bien en compte le chat actuel</USER_REQUEST>";
+
+    writeTranscript(cFr, [usr(1, 0, realFr)]);
+    const s0 = core.buildLiveConversationSnapshot(cFr);
+    assert.deepEqual([s0.status, s0.goal_card.title, s0.goal_card.subtitle], ['running', 'Defining goal for your request', 'Analyzing instructions and scoping next steps...']);
+
+    writeTranscript(cFr, [usr(1, 0, realFr), plan(2, 2, [{ name: 'update_focus', args: { focus: '"Auditing active chat scoping"' } }, { name: 'read_file', args: { Path: 'shared/backend_core.mjs' } }])]);
+    const s1 = core.buildLiveConversationSnapshot(cFr);
+    assert.equal(s1.goal_card.title, 'Auditing active chat scoping');
+    assert.notEqual(s1.goal_card.subtitle, s1.goal_card.title);
+    assert.ok(s1.goal_card.subtitle.includes('backend_core.mjs'));
+    assert.notEqual(s1.etag, s0.etag);
+
+    writeTranscript(cFr, [
+      usr(1, 0, realFr),
+      plan(2, 2, [{ name: 'update_focus', args: { focus: '"Auditing active chat scoping"' } }]),
+      plan(3, 4, [{ name: 'run_workflow', args: { Description: 'FoxSwarm: Fallback', Args: { goal_title: 'Instant Reformulated Goal Engine', goal_subtitle: '2 parallel tracks · silent QA' } } }]),
+    ]);
+    const s2 = core.buildLiveConversationSnapshot(cFr);
+    assert.deepEqual([s2.goal_card.title, s2.goal_card.subtitle], ['Instant Reformulated Goal Engine', '2 parallel tracks · silent QA']);
+    assert.notEqual(s2.etag, s1.etag);
+
+    const stepsJson = JSON.stringify([{ title: 'Detect chat', status: 'done' }, { title: 'Promote step title', status: 'in_progress' }, { title: 'Verify tests', status: 'pending' }]);
+    writeTranscript(cSt, [usr(1, 0, "<USER_REQUEST>pour l'objectif goal ca ne met pas un vrai titre</USER_REQUEST>"), plan(2, 2, [{ name: 'update_steps', args: { steps: stepsJson } }])]);
+    const sSt = core.buildLiveConversationSnapshot(cSt);
+    assert.deepEqual([sSt.goal_card.title, sSt.goal_card.subtitle], ['Promote step title', 'Next: Verify tests']);
+
+    const enQ = '<USER_REQUEST>Can you check why the live goal card echoes chat text?</USER_REQUEST>';
+    writeTranscript(cEn, [usr(1, 0, enQ)]);
+    assert.equal(core.buildLiveConversationSnapshot(cEn).goal_card.title, 'Defining goal for your request');
+    writeTranscript(cEn, [usr(1, 0, enQ), plan(2, 3, [], 'Fixed.')]);
+    const sIdle = core.buildLiveConversationSnapshot(cEn);
+    assert.deepEqual([sIdle.status, sIdle.goal_card.title], ['paused', 'FoxSwarm Session']);
+
+    const runDir = join(fakeRunsDir, '20261217_120500_v25_overlay_goal_test');
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, 'live_events.jsonl'), [{ ts: iso(-30), type: 'run_started', data: { parent_conversation_id: cEn, raw_task: 'Initial run', goal_title: 'Initial Goal' } }, { ts: iso(-10), type: 'run_finished', data: { best_min_score: 95 } }].map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    writeTranscript(cEn, [usr(1, 5, realFr)]);
+    const ov = core.getRunSnapshot(`chat_${cEn}`);
+    assert.deepEqual([ov.status, ov.goal_card.title, ov.goal_card.subtitle], ['running', 'Defining goal for your request', 'Analyzing instructions and scoping next steps...']);
+  });
+});
+
+describe('FoxSwarm v26 - adaptive unpacking graph, Mascot-Stack avatars, orbital rings & morph CSS', () => {
+  function loadGraphLayoutHelpers(graphJs) {
+    const closeMatch = /\}\s*\)\s*\(\s*\)\s*;?\s*$/.exec(graphJs);
+    assert.ok(closeMatch, 'ui/graph.js must close its IIFE cleanly');
+    const closeIdx = closeMatch.index;
+    const exposeSnippet =
+      '\nwindow.__foxV26Helpers = {' +
+      ' computeStepsTrackLayout: typeof computeStepsTrackLayout === "function" ? computeStepsTrackLayout : null,' +
+      ' computeNetworkRingLayout: typeof computeNetworkRingLayout === "function" ? computeNetworkRingLayout : null' +
+      ' };\n';
+    let src = graphJs.slice(0, closeIdx) + exposeSnippet + graphJs.slice(closeIdx);
+    src = src.replace(
+      /return\s*\{\s*\r?\n(\s*)update\s*\(\s*snap\s*\)/,
+      (_m, indent) =>
+        'if (typeof computeStepsTrackLayout === "function") window.__foxV26Helpers = Object.assign(window.__foxV26Helpers || {}, { computeStepsTrackLayout });\n' +
+        indent +
+        'if (typeof computeNetworkRingLayout === "function") window.__foxV26Helpers = Object.assign(window.__foxV26Helpers || {}, { computeNetworkRingLayout });\n' +
+        indent +
+        'return {\n' +
+        indent +
+        'update(snap)'
+    );
+    const sandbox = { window: {}, document: {}, console };
+    sandbox.globalThis = sandbox.window;
+    runInNewContext(src, sandbox, { filename: 'ui/graph.js' });
+    const api = sandbox.window.ArenaGraph || {};
+    const h = sandbox.window.__foxV26Helpers || {};
+    if ((!api.computeStepsTrackLayout && !h.computeStepsTrackLayout) || (!api.computeNetworkRingLayout && !h.computeNetworkRingLayout)) {
+      if (typeof api.create === 'function') {
+        api.create({
+          getMascot: () => ({ src: '', tile: '', shortRole: '' }),
+          shortName: (s) => String(s || ''),
+        });
+      }
+    }
+    const h2 = sandbox.window.__foxV26Helpers || {};
+    return {
+      computeStepsTrackLayout: api.computeStepsTrackLayout || h2.computeStepsTrackLayout,
+      computeNetworkRingLayout: api.computeNetworkRingLayout || h2.computeNetworkRingLayout,
+    };
+  }
+
+  it('(a) verifies computeStepsTrackLayout small-run preservation, responsive unpacking & stacked fallback', () => {
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const { computeStepsTrackLayout } = loadGraphLayoutHelpers(graphJs);
+    assert.equal(typeof computeStepsTrackLayout, 'function', 'ui/graph.js must define computeStepsTrackLayout(trackCount, W, colCount)');
+
+    const checkShape = (res, ctx) => {
+      assert.ok(res && typeof res === 'object', ctx + ' must return an object');
+      assert.ok(['single', 'grid', 'stacked'].includes(res.mode), ctx + ' invalid mode: ' + res.mode);
+      assert.ok(Number.isInteger(res.cols) && res.cols >= 1, ctx + ' invalid cols: ' + res.cols);
+      assert.ok(typeof res.cellW === 'number' && Number.isFinite(res.cellW) && res.cellW >= 0, ctx + ' invalid cellW');
+      assert.ok(typeof res.cellH === 'number' && Number.isFinite(res.cellH) && res.cellH >= 0, ctx + ' invalid cellH');
+      assert.equal(typeof res.showLabels, 'boolean', ctx + ' showLabels must be boolean');
+      assert.ok(typeof res.laneWeight === 'number' && Number.isFinite(res.laneWeight) && res.laneWeight >= 1, ctx + ' invalid laneWeight');
+    };
+
+    // Small runs (<= 8 tracks) stay strictly single across every pane width
+    for (const n of [0, 1, 4, 8]) {
+      for (const w of [320, 420, 760, 1440]) {
+        for (const c of [4, 5]) {
+          const r = computeStepsTrackLayout(n, w, c);
+          checkShape(r, 'steps(' + n + ',' + w + ',' + c + ')');
+          assert.equal(r.mode, 'single', 'trackCount=' + n + ' at W=' + w + ' must stay single');
+          assert.equal(r.cols, 1);
+          assert.equal(r.laneWeight, 1);
+        }
+      }
+    }
+
+    // Narrow W < 540px: up to 12 tracks unpack in compact grid; 18 and 50 fold into stacked Mascot-Stack cards
+    for (const n of [10, 12]) {
+      const r = computeStepsTrackLayout(n, 420, 4);
+      checkShape(r, 'steps(' + n + ',420,4)');
+      assert.equal(r.mode, 'grid', n + ' tracks at W=420 must unpack into compact grid');
+      assert.ok(r.cols >= 2 && r.cols <= 6 && r.cellW > 0 && r.cellH > 0);
+    }
+    for (const [n, c] of [[18, 4], [18, 5], [50, 4], [50, 5], [120, 5]]) {
+      const r = computeStepsTrackLayout(n, 420, c);
+      checkShape(r, 'steps(' + n + ',420,' + c + ')');
+      assert.equal(r.mode, 'stacked', n + ' tracks at W=420 (cols=' + c + ') must fold to stacked');
+    }
+
+    // Automatic multi-column unpacking as W widens: 18 at W >= 560px, 50 at W >= 1080px
+    for (const [n, w] of [[18, 560], [18, 760], [18, 1440], [50, 1080], [50, 1440]]) {
+      for (const c of [4, 5]) {
+        const r = computeStepsTrackLayout(n, w, c);
+        checkShape(r, 'steps(' + n + ',' + w + ',' + c + ')');
+        assert.equal(r.mode, 'grid', n + ' tracks at W=' + w + ' (cols=' + c + ') must unpack to grid');
+        assert.ok(r.cols >= 2 && r.cols <= 6, 'cols must stay in 2..6, got ' + r.cols);
+        assert.ok(r.cellW > 0 && r.cellH > 0, 'grid cellW/cellH must be > 0');
+        assert.ok(r.laneWeight > 1, 'unpacked Tracks grid must expand laneWeight > 1');
+      }
+    }
+    assert.ok(computeStepsTrackLayout(18, 1440, 4).cols >= computeStepsTrackLayout(18, 560, 4).cols);
+    assert.ok(computeStepsTrackLayout(50, 1440, 5).cols >= computeStepsTrackLayout(50, 1080, 5).cols);
+  });
+
+  it('(b) verifies computeNetworkRingLayout single ring, narrow stacked fallback & wide dual-ring orbital unpacking', () => {
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const { computeNetworkRingLayout } = loadGraphLayoutHelpers(graphJs);
+    assert.equal(typeof computeNetworkRingLayout, 'function', 'ui/graph.js must define computeNetworkRingLayout(rawSpokes, W)');
+
+    const checkShape = (res, ctx) => {
+      assert.ok(res && typeof res === 'object', ctx + ' must return an object');
+      assert.ok(['single', 'dual_ring', 'stacked'].includes(res.mode), ctx + ' invalid mode: ' + res.mode);
+      assert.ok(typeof res.innerCap === 'number' && Number.isFinite(res.innerCap) && res.innerCap >= 0, ctx + ' invalid innerCap');
+      assert.ok(typeof res.outerCap === 'number' && Number.isFinite(res.outerCap) && res.outerCap >= 0, ctx + ' invalid outerCap');
+    };
+
+    // Small runs (<= 10 spokes) remain strictly single ring
+    for (const n of [0, 1, 6, 10]) {
+      for (const w of [320, 420, 660, 920, 1440]) {
+        const r = computeNetworkRingLayout(n, w);
+        checkShape(r, 'net(' + n + ',' + w + ')');
+        assert.equal(r.mode, 'single', 'rawSpokes=' + n + ' at W=' + w + ' must stay single');
+      }
+    }
+
+    // Narrow 420px folds large swarms into stacked Mascot-Stack Hub-and-Spoke
+    for (const n of [18, 50, 120]) {
+      const r = computeNetworkRingLayout(n, 420);
+      checkShape(r, 'net(' + n + ',420)');
+      assert.equal(r.mode, 'stacked', 'rawSpokes=' + n + ' at W=420 must stack cleanly');
+    }
+
+    // Wide panes unpack into collision-free Concentric Dual-Ring Orbital Constellation
+    const r18_660 = computeNetworkRingLayout(18, 660);
+    const r18_920 = computeNetworkRingLayout(18, 920);
+    const r50_1100 = computeNetworkRingLayout(50, 1100);
+    const r50_1440 = computeNetworkRingLayout(50, 1440);
+    for (const [r, n, w] of [[r18_660, 18, 660], [r18_920, 18, 920], [r50_1100, 50, 1100], [r50_1440, 50, 1440]]) {
+      checkShape(r, 'net(' + n + ',' + w + ')');
+      assert.equal(r.mode, 'dual_ring', 'rawSpokes=' + n + ' at W=' + w + ' must unpack to dual_ring');
+      assert.ok(r.innerCap > 0 && r.outerCap > 0, 'dual_ring must provide positive innerCap and outerCap');
+      assert.ok(r.innerCap + r.outerCap >= n, 'dual_ring capacity must hold all ' + n + ' spokes');
+    }
+    assert.ok(r50_1100.outerCap >= r18_660.outerCap, 'outer orbital ring capacity must grow with width');
+  });
+
+  it('(c) enforces Mascot-Stack CSS, wide graph column, orbital guides, GPU morph + reduced-motion guard, legend hint, bundle < 4 MiB & zero long dashes', () => {
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const bundleHtml = readFileSync(bundleHtmlPath, 'utf8');
+    const testSelf = readFileSync(join(pluginRoot, 'tests', 'backend_core.test.mjs'), 'utf8');
+
+    // 1. Monochrome Apple/Swarm styles + wide graph canvas breakout (dark + light token-driven, zero transition: all)
+    assert.ok(/\.main:has\(#panel-graph\.is-active\)\s*\{[^}]*--col:\s*1380px[^}]*--inline:/s.test(stylesCss), 'styles.css must widen .main when #panel-graph is active so 50 agents unpack on wide viewports');
+    assert.ok(/\.g-cluster-av-ring\s*\{[^}]*stroke:\s*var\(--g-node-bg\)[^}]*stroke-width:\s*1\.5/s.test(stylesCss), 'styles.css missing .g-cluster-av-ring 1.5px ring');
+    assert.ok(/\.g-cluster-more-bg\s*\{[^}]*var\(--ar-card\)[^}]*stroke:\s*var\(--ar-border-strong\)/s.test(stylesCss), 'styles.css missing .g-cluster-more-bg');
+    assert.ok(/\.g-cluster-more-txt\s*\{[^}]*fill:\s*var\(--ar-fg-2\)[^}]*font-variant-numeric:\s*tabular-nums/s.test(stylesCss), 'styles.css missing .g-cluster-more-txt');
+    assert.ok(/\.g-grid-bus\s*\{[^}]*fill:\s*none[^}]*stroke:\s*var\(--g-edge\)/s.test(stylesCss), 'styles.css missing .g-grid-bus');
+    assert.ok(/\.g-orbital-ring\s*\{[^}]*fill:\s*none[^}]*var\(--ar-fg\)[^}]*pointer-events:\s*none/s.test(stylesCss), 'styles.css missing .g-orbital-ring');
+    assert.ok(/\.g-legend-hint\s*\{[^}]*color:\s*var\(--ar-muted\)/s.test(stylesCss), 'styles.css missing .g-legend-hint');
+    assert.equal(/transition\s*:\s*all\b/i.test(stylesCss), false, 'styles.css must contain zero transition: all');
+
+    // 2. GPU morph animation (@keyframes graphMorphIn + .graph-svg.is-morphing + reduced-motion guard)
+    const morphKf = stylesCss.match(/@keyframes\s+graphMorphIn\s*\{([\s\S]*?)\r?\n\}/);
+    assert.ok(morphKf, 'styles.css must define @keyframes graphMorphIn');
+    assert.ok(/\bopacity\b/.test(morphKf[1]) && /\btransform\b/.test(morphKf[1]), '@keyframes graphMorphIn must animate opacity and transform');
+    assert.equal(/\b(?:width|height|top|left|margin|padding)\s*:/i.test(morphKf[1]), false, '@keyframes graphMorphIn must animate GPU properties only');
+    assert.ok(
+      /\.graph-svg\.is-morphing\s*\{[^}]*animation:\s*graphMorphIn\s+220ms\s+cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\)/s.test(stylesCss),
+      'styles.css must define .graph-svg.is-morphing at 220ms cubic-bezier(0.22, 1, 0.36, 1)'
+    );
+    const reducedCss = (stylesCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\r?\n\}/g) || []).join('\n');
+    assert.ok(
+      /\.graph-svg\.is-morphing[^{]*\{[^}]*animation:\s*none\s*!important/s.test(reducedCss),
+      'prefers-reduced-motion must disable .graph-svg.is-morphing'
+    );
+
+    // 3. Mascot-Stack SVG classes, dual-ring orbital guides, legend hint & preserved invariants in ui/graph.js
+    for (const tok of [
+      'g-cluster-node',
+      'g-cluster-av-ring',
+      'g-cluster-more-bg',
+      'g-cluster-more-txt',
+      'g-grid-bus',
+      'g-orbital-ring',
+      'g-legend-hint',
+      'is-morphing',
+      "id: 'groups'",
+      "label: 'Groups'",
+      'data-g-cluster',
+      'renderClusterCard',
+      'currentRunRoundsCount(snap)',
+      '!a.is_historical',
+      'timelineSteps',
+      'svgEl.dataset.delegated',
+    ]) {
+      assert.ok(graphJs.includes(tok), 'ui/graph.js missing required token: ' + tok);
+    }
+    assert.ok(/isLive\s*&&\s*gState\.hideInactive/.test(graphJs), 'ui/graph.js must preserve replay bypass');
+
+    // 4. Compiled bundle < 4 MiB, 23 WebP sprites, 0 base64 webm & v26 markers present
+    assert.ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'ui/foxswarm.html must stay strictly < 4 MiB');
+    assert.equal((bundleHtml.match(/data:image\/webp;base64,/g) || []).length, 23);
+    assert.equal((bundleHtml.match(/data:video\/webm/g) || []).length, 0);
+    for (const tok of [
+      'computeStepsTrackLayout',
+      'computeNetworkRingLayout',
+      'g-cluster-av-ring',
+      'g-cluster-more-bg',
+      'g-cluster-more-txt',
+      'g-grid-bus',
+      'g-orbital-ring',
+      'g-legend-hint',
+      'graphMorphIn',
+      'is-morphing',
+    ]) {
+      assert.ok(bundleHtml.includes(tok), 'ui/foxswarm.html missing compiled v26 token: ' + tok);
+    }
+
+    // 5. Zero em-dashes or en-dashes across v26 sources, bundle & test file
+    for (const [name, txt] of [
+      ['ui/styles.css', stylesCss],
+      ['ui/graph.js', graphJs],
+      ['ui/foxswarm.html', bundleHtml],
+      ['tests/backend_core.test.mjs', testSelf],
+    ]) {
+      assert.equal(/[\u2013\u2014]/.test(txt), false, name + ' must contain zero em-dashes or en-dashes');
+    }
+  });
+});
+
+describe('FoxSwarm v27 - Overview score hiding on new request & per-run Jury evolution scoping', () => {
+  function extractAppJuryHelpers(appJs) {
+    const scopeMatch = appJs.match(/function\s+scopeJuryRoundsForRun\s*\([\s\S]*?\r?\n  \}/);
+    const evoMatch = appJs.match(/function\s+formatJuryEvolution\s*\([\s\S]*?\r?\n  \}/);
+    assert.ok(scopeMatch, 'ui/app.js must define scopeJuryRoundsForRun');
+    assert.ok(evoMatch, 'ui/app.js must define formatJuryEvolution');
+    const sandbox = {};
+    runInNewContext(
+      `${scopeMatch[0]}\n${evoMatch[0]}\nthis.scopeJuryRoundsForRun = scopeJuryRoundsForRun;\nthis.formatJuryEvolution = formatJuryEvolution;\n`,
+      sandbox,
+      { filename: 'ui/app.js#jury-evolution' }
+    );
+    return sandbox;
+  }
+
+  it('(a) hides stale Overview score immediately on any newer user request while preserving Jury score', () => {
+    const chatConv = 'f7778888-1111-2222-3333-444455550001';
+    const baseMs = Date.now() - 90000;
+    const iso = (s) => new Date(baseMs + s * 1000).toISOString();
+
+    const run1Id = '20261217_121000_v27_overview_score_run1';
+    const run1Dir = join(fakeRunsDir, run1Id);
+    mkdirSync(run1Dir, { recursive: true });
+    writeFileSync(
+      join(run1Dir, 'live_events.jsonl'),
+      [
+        { ts: iso(0), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'Initial build', active_studios: ['apps_web_ui'], target_score: 93 } },
+        { ts: iso(15), type: 'round_judged', data: { round: 1, min_score: 99, avg_score: 99, verdicts: [{ judge: 'R1 · Tech', score: 99, blocking_issues: [] }] } },
+        { ts: iso(20), type: 'run_finished', data: { best_min_score: 99 } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    // 1. Original prompt happened BEFORE run_finished -> Overview MUST show 99/100
+    writeTranscript(chatConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(-5), content: '/foxswarm Initial build' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(21), content: 'Completed with 99/100.' },
+    ]);
+    const freshDone = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(freshDone.best_min_score, 99);
+    assert.equal(Boolean(freshDone.hide_overview_score), false, 'current run score must remain visible in Overview');
+    assert.equal(freshDone.verdicts.length, 1);
+
+    // 2. Plain non-/foxswarm follow-up request starts -> hide in Overview, clear top Jury, archive prior run into previous_jury_runs
+    writeTranscript(chatConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(-5), content: '/foxswarm Initial build' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(21), content: 'Completed with 99/100.' },
+      { step_index: 3, type: 'USER_INPUT', created_at: iso(40), content: 'Adjust the graph cluster layout' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(42), tool_calls: [{ name: 'read_file', args: { Path: 'ui/graph.js' } }] },
+    ]);
+    const activeFollowup = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(activeFollowup.status, 'running');
+    assert.equal(activeFollowup.hide_overview_score, true, 'Overview must hide previous-request score immediately');
+    assert.equal(activeFollowup.current_run_jury_done, false);
+    assert.equal(activeFollowup.best_min_score, null, 'v31: top Jury card must clear old score on new request');
+    assert.equal(activeFollowup.verdicts.length, 0, 'v31: top Jury timeline must clear old verdicts on new request');
+    assert.equal(activeFollowup.previous_jury_runs.length, 1);
+    assert.equal(activeFollowup.previous_jury_runs[0].min_score, 99);
+    assert.equal(activeFollowup.previous_jury_runs[0].verdicts.length, 1);
+    assert.equal(activeFollowup.jury_pending_new_run, false);
+    assert.notEqual(activeFollowup.etag, freshDone.etag);
+
+    // 3. Even after direct non-Jury follow-up completes, stale old score stays hidden in Overview & archived in previous_jury_runs
+    writeTranscript(chatConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(-5), content: '/foxswarm Initial build' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(21), content: 'Completed with 99/100.' },
+      { step_index: 3, type: 'USER_INPUT', created_at: iso(40), content: 'Adjust the graph cluster layout' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(46), content: 'Updated cleanly.' },
+    ]);
+    const doneFollowup = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(doneFollowup.hide_overview_score, true, 'stale score from previous request must stay hidden in Overview after unjudged follow-up');
+    assert.equal(doneFollowup.current_run_jury_done, false);
+    assert.equal(doneFollowup.best_min_score, null, 'v31: unjudged follow-up keeps top Jury score null');
+    assert.equal(doneFollowup.verdicts.length, 0);
+    assert.equal(doneFollowup.previous_jury_runs.length, 1);
+    assert.equal(doneFollowup.previous_jury_runs[0].min_score, 99);
+
+    // 4. New FoxSwarm run completes AFTER that user message -> Overview cleanly shows new 96/100
+    const run2Id = '20261217_121200_v27_overview_score_run2';
+    const run2Dir = join(fakeRunsDir, run2Id);
+    mkdirSync(run2Dir, { recursive: true });
+    writeFileSync(
+      join(run2Dir, 'live_events.jsonl'),
+      [
+        { ts: iso(48), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: 'Graph upgrade', active_studios: ['apps_web_ui'], target_score: 93 } },
+        { ts: iso(60), type: 'round_judged', data: { round: 1, min_score: 96, avg_score: 96, verdicts: [{ judge: 'R1 · Tech', score: 96, blocking_issues: [] }] } },
+        { ts: iso(65), type: 'run_finished', data: { best_min_score: 96 } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+    const newRunDone = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(newRunDone.best_min_score, 96);
+    assert.equal(Boolean(newRunDone.hide_overview_score), false, 'fresh score from current run must show in Overview');
+  });
+
+  it('(b) scopes Jury evolution strictly to latest_run_id (Round 1 on first-pass approval, delta only on same-run revision)', () => {
+    const chatConv = 'f7778888-1111-2222-3333-444455550002';
+    const baseMs = Date.now() - 180000;
+    const iso = (s) => new Date(baseMs + s * 1000).toISOString();
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const { scopeJuryRoundsForRun, formatJuryEvolution } = extractAppJuryHelpers(appJs);
+
+    const writeRun = (rid, startOff, rounds) => {
+      const dir = join(fakeRunsDir, rid);
+      mkdirSync(dir, { recursive: true });
+      const evs = [
+        { ts: iso(startOff), type: 'run_started', data: { parent_conversation_id: chatConv, raw_task: `Run ${rid}`, active_studios: ['apps_web_ui'], target_score: 93 } },
+      ];
+      rounds.forEach((sc, idx) => {
+        evs.push({
+          ts: iso(startOff + (idx + 1) * 10),
+          type: 'round_judged',
+          data: { round: idx + 1, min_score: sc, avg_score: sc, verdicts: [{ judge: `R${idx + 1} · Tech`, score: sc, blocking_issues: sc < 93 ? ['Fix polish'] : [] }] },
+        });
+      });
+      evs.push({ ts: iso(startOff + rounds.length * 10 + 5), type: 'run_finished', data: { best_min_score: rounds.at(-1) } });
+      writeFileSync(join(dir, 'live_events.jsonl'), evs.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    };
+
+    // Run 1 (1 round: 88) + Run 2 (1 round: 95, approved on first pass)
+    const run1 = '20261217_120100_v27_evo_r1';
+    const run2 = '20261217_120200_v27_evo_r2';
+    writeRun(run1, 0, [88]);
+    writeRun(run2, 40, [95]);
+
+    const snap2 = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(snap2.latest_run_id, run2);
+    assert.equal(snap2.experiment_log.length, 2, 'cumulative experiment_log stays intact');
+    assert.deepEqual(
+      snap2.experiment_log.map((r) => [r.source_run_id, r.round, r.run_round, r.min_score]),
+      [
+        [run1, 1, 1, 88],
+        [run2, 2, 1, 95],
+      ]
+    );
+    const scoped2 = scopeJuryRoundsForRun(snap2.experiment_log, snap2.latest_run_id);
+    assert.equal(scoped2.length, 1);
+    assert.equal(scoped2[0].source_run_id, run2);
+    const evo2 = formatJuryEvolution(snap2.experiment_log, snap2.verdicts, snap2.latest_run_id);
+    assert.ok(evo2.includes('Round 1'), `first-pass approval in continuous chat must show Round 1, got: ${evo2}`);
+    assert.equal(evo2.includes('88'), false, 'must never compare against first launch of chat');
+    assert.equal(evo2.includes('Round 2'), false, 'must not display cumulative round index');
+
+    // Run 3 genuinely triggers a revision: Round 1 (86) -> Round 2 (94)
+    const run3 = '20261217_120300_v27_evo_r3';
+    writeRun(run3, 80, [86, 94]);
+    const snap3 = core.getRunSnapshot(`chat_${chatConv}`);
+    assert.equal(snap3.latest_run_id, run3);
+    const evo3 = formatJuryEvolution(snap3.experiment_log, snap3.verdicts, snap3.latest_run_id);
+    assert.ok(evo3.includes('86 → 94') && evo3.includes('(+8)'), `same-run revision must show 86 -> 94 (+8), got: ${evo3}`);
+    assert.equal(evo3.includes('88'), false, 'must not compare against older run1 score 88');
+
+    // Standalone run without source_run_id continues to work identically
+    const singleEvo = formatJuryEvolution([{ round: 1, min_score: 94 }], [{ score: 94 }], null);
+    assert.ok(singleEvo.includes('Round 1'), `standalone 1-round run must show Round 1, got: ${singleEvo}`);
+    const multiEvo = formatJuryEvolution([{ round: 1, min_score: 84 }, { round: 2, min_score: 95 }], [{ score: 95 }], null);
+    assert.ok(multiEvo.includes('84 → 95') && multiEvo.includes('(+11)'), `standalone 2-round run must show 84 -> 95 (+11), got: ${multiEvo}`);
+  });
+
+  it('(c) verifies compiled bundle & sources include v27 fixes with zero long dashes', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const backendMjs = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const bundleHtml = readFileSync(bundleHtmlPath, 'utf8');
+    const testSelf = readFileSync(join(pluginRoot, 'tests', 'backend_core.test.mjs'), 'utf8');
+
+    assert.ok(appJs.includes('hide_overview_score') && appJs.includes('scopeJuryRoundsForRun') && appJs.includes('latestRunId'));
+    assert.ok(backendMjs.includes('hide_overview_score') && backendMjs.includes('hasNewUserTurnAfter') && backendMjs.includes('run_round'));
+    assert.ok(bundleHtml.includes('hide_overview_score') && bundleHtml.includes('scopeJuryRoundsForRun') && bundleHtml.includes('latestRunId'));
+    assert.ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024);
+    assert.equal((bundleHtml.match(/data:image\/webp;base64,/g) || []).length, 23);
+    assert.equal((bundleHtml.match(/data:video\/webm/g) || []).length, 0);
+
+    for (const [name, txt] of [
+      ['shared/backend_core.mjs', backendMjs],
+      ['ui/app.js', appJs],
+      ['ui/foxswarm.html', bundleHtml],
+      ['tests/backend_core.test.mjs', testSelf],
+    ]) {
+      assert.equal(/[\u2013\u2014]/.test(txt), false, name + ' must contain zero em-dashes or en-dashes');
+    }
+  });
+});
+
+describe('FoxSwarm v28 - Scope, solo, scale & bundle', () => {
+  const { equal: eq, notEqual: neq, deepEqual: deq, ok } = assert;
+  const DIR = 'stage_1_director', TRK = 'stage_2_compete_1', CO = 'coordinator', RN = 'running', OR = { role: 'Orchestrator' };
+  const PFX = 'f8889999-1111-2222-3333-44445555000', no = () => {}, one = () => 1;
+  const graphSrc = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+  const iso = (s) => new Date(Date.now() - 2400000 + s * 1000).toISOString();
+  const times = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+  const inR = (v, lo, hi) => v >= lo && v <= hi;
+  const ag = (id, raw_stage, source_run_id = 'run_1', status = 'done', x) => ({ id, raw_stage, role: id, status, source_run_id, ...x });
+  const sn = (run_id, agents, x) => ({ run_id, etag: run_id, status: 'done', runs_count: 1, experiment_log: [], current_run_rounds: 0, agents, ...x });
+  const byId = (s, id) => s.agents.find((a) => a.id === id);
+
+  function createGraphVm() {
+    const hit = (n, s) => (s[0] === '[' ? n._a.has(s.slice(1, -1)) : n.classList.contains(s.slice(1)));
+    const mkEl = (id = '') => {
+      const cs = new Set(), _a = new Map(), _e = new Map();
+      return {
+        id, dataset: {}, _a, _e, children: [], innerHTML: '', style: { setProperty: no }, getBoundingClientRect: () => ({}), focus: no, remove: no,
+        classList: { add: (...x) => x.forEach((c) => cs.add(c)), remove: (...x) => x.forEach((c) => cs.delete(c)), contains: (c) => cs.has(c), toggle: (c, f = !cs.has(c)) => (f ? cs.add(c) : cs.delete(c), !!f) },
+        setAttribute(k, v) { _a.set(k, `${v}`); if (k === 'data-graph-scope') this.dataset.graphScope = `${v}`; if (/^(src|value|max)$/.test(k)) this[k] = `${v}`; },
+        getAttribute(k) { return (k === 'src' && this.src) || _a.get(k) || null; },
+        appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+        querySelectorAll(s) { return this.children.filter((c) => hit(c, s)); }, querySelector(s) { return this.children.find((c) => hit(c, s)) || null; },
+        addEventListener(t, f) { (_e.get(t) || _e.set(t, []).get(t)).push(f); },
+        click() { for (let c = this; c; c = c.parentElement) (c._e.get('click') || []).forEach((f) => f({ type: 'click', target: this, preventDefault: no, stopPropagation: no })); },
+        closest(s) { for (let c = this; c; c = c.parentElement) if (hit(c, s)) return c; return null; },
+      };
+    };
+    const els = {}, E = (id) => (els[id] ||= mkEl(id)), clk = (id) => E(id).click(), hid = (id) => E(id).classList.contains('hidden');
+    [['panel-graph', 'panel', 'is-active'], ['gScopeControl', 'seg-control', 'graph-scope-seg', 'hidden'], ['graphEmptyNote', 'hidden'], ['graphMessageCard', 'hidden']].forEach(([k, ...c]) => E(k).classList.add(...c));
+    E('graphStage').clientWidth = 436; E('graphStage').appendChild(E('arenaGraphSvg'));
+    [['gScopeCurrent', 'current', 'true'], ['gScopeHistory', 'history', 'false']].forEach(([k, v, p]) => { const b = E(k); b.setAttribute('data-graph-scope', v); b.setAttribute('aria-pressed', p); E('gScopeControl').appendChild(b); });
+    const intervals = [], win = { ARENA_MASCOTS: { repos: 'r' }, matchMedia: () => ({ matches: false }) };
+    runInNewContext(graphSrc, { window: win, globalThis: win, console, getComputedStyle: () => ({ paddingLeft: 8, paddingRight: 8 }), document: { activeElement: null, getElementById: E, createElement: mkEl }, requestAnimationFrame: one, setTimeout: one, cancelAnimationFrame: no, clearTimeout: no, clearInterval: no, setInterval: (_f, ms) => intervals.push(ms) }, { filename: 'ui/graph.js' });
+    const api = win.ArenaGraph || {}, ctrl = api.create({ getMascot: (a) => ({ key: a?.id, src: 'd', tile: '#000', shortRole: 'A' }), shortName: String, isSleeping: (a) => a?.status !== RN, explainMessage: () => '' });
+    const svgInfo = () => { const html = E('arenaGraphSvg').innerHTML; return { html, h: +E('arenaGraphSvg').getAttribute('height'), geo: parseSvg(html) }; };
+    return { api, ctrl, E, clk, hid, intervals, svgInfo };
+  }
+
+  function parseSvg(svg) {
+    const cols = [...svg.matchAll(/data-g-col-title="([^"]+)"[^>]*\bx="([-\d.]+)"/g)].map(([, lane, x]) => ({ lane, cx: +x }));
+    const nodes = [...svg.matchAll(/<g\b([^>]*\bclass="([^"]*\bg-node\b[^"]*)"[^>]*)>([\s\S]*?)<\/g>/g)].flatMap(([, a, cls, body]) => {
+      const b = /\bg-node-box\b[^"]*"[^>]*\bx="([-\d.]+)"[^>]*\by="([-\d.]+)"[^>]*\bwidth="([-\d.]+)"[^>]*\bheight="([-\d.]+)"/.exec(body);
+      if (!b) return [];
+      const [x, y, w, h] = b.slice(1, 5).map(Number), cx = x + w / 2, cid = /data-g-cluster="([^"]+)"/.exec(a)?.[1] || null;
+      return [{ id: /data-g-agent="([^"]+)"/.exec(a)?.[1] || null, cid, isC: !!cid, hub: /\bis-hub\b/.test(cls), act: /\bis-active\b/.test(cls), x, y, w, h, lane: cols.length ? cols.reduce((p, c) => (Math.abs(cx - c.cx) < Math.abs(cx - p.cx) ? c : p)).lane : null }];
+    });
+    return { cols, nodes, curEdges: (svg.match(/<path\b[^>]*class="[^"]*\bg-edge\b[^"]*\bis-cur\b/g) || []).length };
+  }
+
+  function partLane(fn, items, laneId) {
+    const r = /lane/i.test(`${fn}`.match(/\(\s*([^,)=]+)/)?.[1] || '') ? fn(laneId, items) : fn(items, laneId), a = Array.isArray(r) ? r : r?.items;
+    return a ? { pinned: a.filter((x) => !x?.is_cluster), clusters: a.filter((x) => x?.is_cluster) } : { pinned: r?.pinned || [], clusters: r?.clusters || r?.groups || r?.stacks || [] };
+  }
+
+  function writeRun(rid, conv, off, specs, sc) {
+    const ev = (dt, type, data) => JSON.stringify({ ts: iso(off + dt), type, data });
+    mkdirSync(join(fakeRunsDir, rid), { recursive: true });
+    const out = [ev(0, 'run_started', { parent_conversation_id: conv, raw_task: rid })];
+    specs.forEach(([agent_key, stage_id, run], i) => { const d = { agent_key, stage_id, role: agent_key }; out.push(ev(i * 2 + 2, 'agent_started', d)); if (!run) out.push(ev(i * 2 + 4, 'agent_finished', { ...d, ok: true })); });
+    if (sc != null) out.push(ev(22, 'round_judged', { round: 1, min_score: sc, avg_score: sc, verdicts: [{ judge: 'R1', score: sc }] }), ev(25, 'run_finished', { best_min_score: sc }));
+    writeFileSync(join(fakeRunsDir, rid, 'live_events.jsonl'), `${out.join('\n')}\n`, 'utf8');
+  }
+
+  it('(a) backend solo, follow-up & run_order_map', () => {
+    const conv = `${PFX}1`, child = `${PFX}2`, snap = () => core.getRunSnapshot(`chat_${conv}`), rd = (Path) => [{ name: 'read_file', args: { Path } }];
+    const q = (c, s, content, tool_calls, ex = []) => writeTranscript(c, [{ step_index: 1, type: 'USER_INPUT', created_at: iso(s), content }, { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(s + 2), tool_calls }, ...ex]);
+    const rids = [1, 2, 3].map((i) => `20261217_130${i}00_v28_r${i}`);
+    rids.forEach((id, i) => writeRun(id, conv, i * 40, [['s1_dir', CO], ['s2_c1', TRK]], [88, 92, 95][i]));
+    const base = snap(), order = { [rids[0]]: 1, [rids[1]]: 2, [rids[2]]: 3 };
+    deq([base.runs_count, base.run_order_map, !!base.is_solo_turn], [3, order, false]);
+
+    q(conv, 130, 'Fix spacing', rd('ui/styles.css'));
+    const solo = snap(), sL = byId(solo, 'live_lead');
+    deq([solo.status, solo.is_solo_turn, sL?.source_run_id, sL?.is_solo_turn, solo.run_order_map, !!byId(solo, 's2_c1')?.is_historical, solo.jury_pending_new_run, solo.current_run_jury_done, solo.hide_overview_score, solo.best_min_score, solo.verdicts.length, solo.previous_jury_runs.length, solo.previous_jury_runs[0]?.min_score], [RN, true, '__solo_live__', true, order, true, false, false, true, null, 0, 3, 95]);
+    neq(solo.etag, base.etag);
+
+    q(child, 142, 'Audit', rd('ui/styles.css'));
+    q(conv, 138, 'Fix spacing', [{ name: 'invoke_subagent', args: { Role: 'Auditor' } }], [{ step_index: 3, type: 'GENERIC', created_at: iso(141), content: `Created the following subagent: {"conversationId": "${child}"}` }]);
+    const fu = snap(), fL = byId(fu, 'live_lead');
+    deq([fu.is_solo_turn, fL?.source_run_id, !!fL?.is_solo_turn, fu.agents.find((a) => a.conversation_id === child)?.source_run_id, !!byId(fu, 's2_c1')?.is_historical], [false, '__live_followup__', false, '__live_followup__', true]);
+    neq(fu.etag, solo.etag);
+
+    q(conv, 170, '/foxswarm Toolbar', rd('ui/shell.html'));
+    const cyc = snap();
+    deq([cyc.jury_pending_new_run, cyc.best_min_score, cyc.current_run_rounds, byId(cyc, 's2_c1')?.is_historical], [true, null, 0, true]);
+  });
+
+  it('(b) VM scope, solo copy, Run X/Y, edges, Play & Hide inactive', () => {
+    const { api, ctrl, E, clk, hid, intervals, svgInfo } = createGraphVm();
+    const curE = () => svgInfo().geo.curEdges, has = (t) => E('graphMessageCard').innerHTML.includes(t), H = { is_historical: true };
+    const cont = (runs_count, run_order_map, x) => ({ status: RN, is_continuous_chat: true, runs_count, run_order_map, ...x });
+    ['computeStepsTrackLayout', 'computeNetworkRingLayout', 'partitionLaneForSteps', 'computePlayIntervalMs', 'canConnectCrossRun', 'scopeGraphAgents'].forEach((fn) => eq(typeof api[fn], 'function', fn));
+    ok([1, 30].every((n) => api.computePlayIntervalMs(n) > 350) && [31, 200].every((n) => inR(api.computePlayIntervalMs(n), 250, 350)));
+
+    const [sL, fL, fS, r1P, r1T, r2T] = [['live_lead', CO, '__solo_live__', RN, { is_solo_turn: true, ...OR }], ['live_lead', CO, '__live_followup__', RN, OR], ['sub_1', 'subagent', '__live_followup__', RN], ['r1_p', DIR, 'run_1', 'done', H], ['r1_t', TRK, 'run_1', 'done', H], ['r2_t', TRK, 'run_2', RN]].map((a) => ag(...a));
+    deq([[r1P, r1T], [r1P, r2T], [sL, r1T], [sL, { id: 'old' }], [fL, fS], [fL, r1T], [{ id: 'a' }, { id: 'b' }]].map(([a, b]) => api.canConnectCrossRun(a, b)), [true, false, false, false, true, false, true]);
+
+    const ids = (s, m) => { const r = api.scopeGraphAgents(s, m); return Array.from(Array.isArray(r) ? r : r?.agents || [], (a) => a.id); };
+    const multi = sn('chat_vm', [sL, ag('r3_t', TRK, 'run_3'), ag('r2_t', TRK, 'run_2', 'done', H), r1P, r1T, ag('ghost', 'stage_2_compete_2', 'run_3', 'pending', { is_planned: true })], cont(3, { run_1: 1, run_2: 2, run_3: 3 }, { is_solo_turn: true }));
+    deq([ids(multi, 'current'), ids(multi, 'history'), ids({ ...multi, is_solo_turn: false, agents: [fL, fS, r1P, r1T] }, 'current')], [['live_lead'], ['r1_p', 'r1_t', 'r2_t', 'r3_t', 'live_lead'], ['live_lead', 'sub_1']]);
+
+    ctrl.update(sn('single_1', [ag('p1', DIR, 'single_1'), ag('t1', TRK, 'single_1')], { run_order_map: { single_1: 1 } }));
+    ok(hid('gScopeControl'));
+    ctrl.update(multi);
+    deq([hid('gScopeControl'), svgInfo().geo.nodes.filter((n) => n.id).map((n) => n.id), curE()], [false, ['live_lead'], 0]);
+    ok(has('Direct action · No sub-agents') && has('Stage: Prep · Direct turn'));
+
+    clk('gScopeHistory'); ok(E('gScopeHistory').getAttribute('aria-pressed') === 'true' && !curE());
+    [['gStart', 'Run 1/3'], ['gNext'], ['gNext', 'Run 2/3'], ['gNext', 'Run 3/3'], ['gLive']].forEach(([b, t]) => { clk(b); if (t) ok(has(t)); });
+
+    ctrl.update(sn('chat_x', [r1P, r2T], cont(2, { run_1: 1, run_2: 2 })));
+    clk('gScopeHistory'); ok(!curE()); clk('gViewNetwork'); ok(!curE()); clk('gViewSteps');
+    ctrl.update(sn('chat_s', [ag('r2_p', DIR, 'run_2'), r2T], cont(1, { run_2: 1 })));
+    ok(curE() >= 1);
+
+    const mkN = (id, n) => sn(id, times(n, (i) => ag(`a${i}`, i ? TRK : DIR, id)));
+    ctrl.update(mkN('p6', 6)); clk('gHideInactive'); ok(hid('arenaGraphSvg') && !hid('graphEmptyNote'));
+    clk('gStart'); ok(!hid('arenaGraphSvg') && hid('graphEmptyNote'));
+    clk('gLive'); ok(hid('arenaGraphSvg')); clk('gHideInactive');
+    clk('gPlay'); ok(intervals.at(-1) > 350); clk('gPlay'); clk('gLive');
+    ctrl.update(mkN('p35', 35)); clk('gPlay'); ok(inR(intervals.at(-1), 250, 350));
+    ctrl.destroy();
+  });
+
+  it('(c) 200-agent / 25-run stacks & Network cap', () => {
+    const conv = `${PFX}3`, runIds = times(25, (i) => {
+      const r = i + 1, p = `${r}`.padStart(2, '0'), rid = `20261217_1320${p}_v28_ld_${p}`, L = r === 25;
+      writeRun(rid, conv, r * 60, [[`p${r}`, L ? CO : DIR, L], ...times(4, (j) => [`t${r}_${j}`, `stage_2_compete_${j + 1}`, L && j === 3]), [`g${r}`, 'stage_2_semi_1', L], [`c${r}`, 'stage_2_synth', L], [`j${r}`, 'stage_3_judge_1', L]], L ? null : 94);
+      return rid;
+    });
+    const loadSnap = core.getRunSnapshot(`chat_${conv}`);
+    ok(loadSnap && loadSnap.runs_count === 25 && loadSnap.run_order_map && loadSnap.agents.length >= 200 && runIds.every((rid, i) => loadSnap.run_order_map[rid] === i + 1));
+
+    const { api, ctrl, E, clk, intervals, svgInfo } = createGraphVm(), mkS = (n, p) => times(n, (i) => ag(`${p}${i}`, DIR));
+    eq(api.computeNetworkRingLayout(200, 1440).mode, 'stacked');
+    eq(partLane(api.partitionLaneForSteps, mkS(4, 's'), 'prep').clusters.length, 0);
+    const part = partLane(api.partitionLaneForSteps, [...mkS(24, 'b'), ag('live_lead', CO, 'run_1', 'paused', OR)], 'prep');
+    ok(inR(part.clusters.length, 1, 6) && part.pinned.some((a) => a.id === 'live_lead'));
+    eq(part.clusters.reduce((s, c) => s + (c.members?.length ?? c.length), part.pinned.length), 25);
+
+    ctrl.update(loadSnap); clk('gScopeHistory');
+    for (const sw of [436, 1456]) {
+      E('graphStage').clientWidth = sw; clk('gViewSteps'); ctrl.update({ ...loadSnap, etag: `ld_${sw}` });
+      const st = svgInfo();
+      ok(!/\bNaN\b|Infinity/.test(st.html) && inR(st.h, 101, 850) && st.geo.cols.length === 5, `Steps ${sw}`);
+      for (const lid of ['prep', 'tracks', 'groups', 'champion', 'jury']) {
+        const ln = st.geo.nodes.filter((n) => n.lane === lid).sort((a, b) => a.y - b.y), cls = ln.filter((n) => n.isC);
+        ok(inR(cls.length, 1, 6) && (lid === 'tracks' ? ln.some((n) => n.act) : !ln[0].isC && ln[0].act), `Steps ${sw} ${lid}`);
+        for (let i = 1; i < ln.length; i++) ok(ln[i - 1].y + ln[i - 1].h + (ln[i - 1].isC ? 2.5 : 0) <= ln[i].y, `overlap ${lid}`);
+      }
+      clk('gViewNetwork');
+      const net = svgInfo(), outer = net.geo.nodes.filter((n) => !n.hub), trk = outer.filter((n) => n.isC && /tracks/i.test(n.cid || ''));
+      ok(!/\bNaN\b|Infinity/.test(net.html) && inR(net.h, 101, 950) && net.geo.nodes.filter((n) => n.hub).length === 1 && inR(outer.length, 1, 10) && inR(trk.length, 1, 6), `Net ${sw}`);
+    }
+    clk('gPlay'); ok(inR(intervals.at(-1), 250, 350));
+    ctrl.destroy();
+  });
+
+  it('(d) bundle, WebP, DOM/CSS & 0 long dashes', () => {
+    const hasAll = (s, ks) => ks.every((k) => s.includes(k));
+    const files = [['shared', 'backend_core.mjs'], ['ui', 'shell.html'], ['ui', 'styles.css'], ['ui', 'graph.js'], ['ui', 'app.js'], ['ui', 'foxswarm.html'], ['tests', 'backend_core.test.mjs']].map((p) => [p.at(-1), readFileSync(join(pluginRoot, ...p), 'utf8')]);
+    const [bJs, sh, css, gJs, , bun] = files.map((f) => f[1]);
+    ok(statSync(bundleHtmlPath).size < 4194304 && (bun.match(/data:image\/webp;base64,/g) || []).length === 23 && !bun.includes('data:video/webm'));
+    ok([sh, bun].every((h) => hasAll(h, ['id="gScopeControl"', 'graph-scope-seg', 'id="gScopeCurrent"', 'data-graph-scope="current"', 'id="gScopeHistory"', 'data-graph-scope="history"'])));
+    ok(css.includes('.graph-scope-seg') && !/transition\s*:\s*all\b/i.test(css));
+    ok(hasAll(bJs, ['is_solo_turn', '__solo_live__', '__live_followup__', 'run_order_map']));
+    ok([gJs, bun].every((s) => hasAll(s, ['partitionLaneForSteps', 'computePlayIntervalMs', 'canConnectCrossRun', 'scopeGraphAgents', 'Direct action · No sub-agents', 'Direct turn']) && /Math\.max\(\s*10\s*,\s*Math\.ceil\(/.test(s)));
+    files.forEach(([l, txt]) => eq(/[\u2013\u2014]/.test(txt), false, `${l} dash`));
+  });
+});
+
+describe('FoxSwarm v29 - 8 lifecycles, cancel->relaunch recovery & 300px viewport invariants', () => {
+  const { equal: eq, notEqual: neq, deepEqual: deq, ok } = assert;
+  const PFX = 'f9990000-1111-2222-3333-44445555000', DIR = 'stage_1_director', TRK = 'stage_2_compete_1', CO = 'coordinator', RN = 'running';
+  const iso = (s) => new Date(Date.now() - 1800000 + s * 1000).toISOString();
+  const times = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+  const ag = (id, raw_stage, source_run_id = 'run_1', status = 'done', x) => ({ id, raw_stage, role: id, status, source_run_id, ...x });
+  const sn = (run_id, agents, x) => ({ run_id, etag: run_id, status: 'done', runs_count: 1, experiment_log: [], current_run_rounds: 0, agents, ...x });
+  const putEv = (rid, rows) => { mkdirSync(join(fakeRunsDir, rid), { recursive: true }); writeFileSync(join(fakeRunsDir, rid, 'live_events.jsonl'), rows.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8'); };
+
+  function makeVm() {
+    const no = () => {}, one = () => 1, hit = (n, s) => (s[0] === '[' ? n._a.has(s.slice(1, -1)) : n.classList.contains(s.slice(1)));
+    const mkEl = (id = '') => {
+      const cs = new Set(), _a = new Map(), _e = new Map();
+      return {
+        id, dataset: {}, _a, _e, children: [], innerHTML: '', disabled: false, style: { setProperty: no }, getBoundingClientRect: () => ({}), focus: no, remove: no,
+        classList: { add: (...x) => x.forEach((c) => cs.add(c)), remove: (...x) => x.forEach((c) => cs.delete(c)), contains: (c) => cs.has(c), toggle: (c, f = !cs.has(c)) => (f ? cs.add(c) : cs.delete(c), !!f) },
+        setAttribute(k, v) { _a.set(k, `${v}`); if (k === 'data-graph-scope') this.dataset.graphScope = `${v}`; if (/^(src|value|max)$/.test(k)) this[k] = `${v}`; },
+        getAttribute(k) { return (k === 'src' && this.src) || _a.get(k) || null; },
+        appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+        querySelectorAll(s) { return this.children.filter((c) => hit(c, s)); }, querySelector(s) { return this.children.find((c) => hit(c, s)) || null; },
+        addEventListener(t, f) { (_e.get(t) || _e.set(t, []).get(t)).push(f); },
+        click() { for (let c = this; c; c = c.parentElement) (c._e.get('click') || []).forEach((f) => f({ type: 'click', target: this, preventDefault: no, stopPropagation: no })); },
+        closest(s) { for (let c = this; c; c = c.parentElement) if (hit(c, s)) return c; return null; },
+      };
+    };
+    const els = {}, E = (id) => (els[id] ||= mkEl(id)), clk = (id) => E(id).click(), hid = (id) => E(id).classList.contains('hidden');
+    [['panel-graph', 'panel', 'is-active'], ['gScopeControl', 'seg-control', 'graph-scope-seg', 'hidden'], ['graphEmptyNote', 'hidden'], ['graphMessageCard', 'hidden']].forEach(([k, ...c]) => E(k).classList.add(...c));
+    E('graphStage').clientWidth = 436; E('graphStage').appendChild(E('arenaGraphSvg'));
+    [['gScopeCurrent', 'current', 'true'], ['gScopeHistory', 'history', 'false']].forEach(([k, v, p]) => { const b = E(k); b.setAttribute('data-graph-scope', v); b.setAttribute('aria-pressed', p); E('gScopeControl').appendChild(b); });
+    let cleared = 0, tid = 1; const intervals = [], win = { ARENA_MASCOTS: { repos: 'r', directeur_sleep: 'ds' }, matchMedia: () => ({ matches: false }) };
+    runInNewContext(readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8'), {
+      window: win, globalThis: win, console, getComputedStyle: () => ({ paddingLeft: 8, paddingRight: 8 }),
+      document: { activeElement: null, getElementById: E, createElement: mkEl }, requestAnimationFrame: one, setTimeout: one, cancelAnimationFrame: no, clearTimeout: no,
+      setInterval: (_f, ms) => { intervals.push(ms); return tid++; }, clearInterval: () => { cleared += 1; },
+    }, { filename: 'ui/graph.js' });
+    const ctrl = win.ArenaGraph.create({ getMascot: (a, slp) => ({ key: `${a?.id || 'm'}${slp ? '_s' : ''}`, src: slp ? 's.webp' : 'a.webp', tile: '#111', shortRole: 'A' }), shortName: (s) => String(s || 'A'), isSleeping: (a, s) => s?.status === 'cancelled' || a?.status !== RN, explainMessage: (a) => a?.detail_fr || 'Work' });
+    const parseBoxes = () => {
+      const html = E('arenaGraphSvg').innerHTML, w = +E('arenaGraphSvg').getAttribute('width');
+      const cols = [...html.matchAll(/data-g-col-title="([^"]+)"[^>]*\bx="([-\d.]+)"/g)].map(([, lane, x]) => ({ lane, cx: +x }));
+      const nodes = [...html.matchAll(/<g\b([^>]*\bclass="([^"]*\bg-node\b[^"]*)"[^>]*)>([\s\S]*?)<\/g>/g)].flatMap(([, a, cls, body]) => {
+        const b = /\bg-node-box\b[^"]*"[^>]*\bx="([-\d.]+)"[^>]*\by="([-\d.]+)"[^>]*\bwidth="([-\d.]+)"[^>]*\bheight="([-\d.]+)"/.exec(body);
+        if (!b) return [];
+        const [x, y, bw, bh] = b.slice(1, 5).map(Number), cx = x + bw / 2, cid = /data-g-cluster="([^"]+)"/.exec(a)?.[1] || null;
+        return [{ id: /data-g-agent="([^"]+)"/.exec(a)?.[1] || null, cid, isC: !!cid, act: /\bis-active\b/.test(cls), x, y, w: bw, h: bh, imgs: (body.match(/<image\b/g) || []).length, tight: body.includes('is-tight'), lane: cols.length ? cols.reduce((p, c) => (Math.abs(cx - c.cx) < Math.abs(cx - p.cx) ? c : p)).lane : null }];
+      });
+      return { html, w, cols, nodes };
+    };
+    return { ctrl, E, clk, hid, intervals, getCleared: () => cleared, parseBoxes };
+  }
+
+  function stripHoverBlocks(css) {
+    let out = '', last = 0, m; const re = /@media\s*\(\s*hover\s*:\s*hover\s*\)\s*\{/g;
+    while ((m = re.exec(css))) {
+      out += css.slice(last, m.index);
+      let i = re.lastIndex, d = 1;
+      while (i < css.length && d > 0) { if (css[i] === '{') d++; else if (css[i] === '}') d--; i++; }
+      last = re.lastIndex = i;
+    }
+    return out + css.slice(last);
+  }
+
+  it('(a) backend lifecycles: empty isolation, active launch, follow-up, solo turn, cancel -> re-launch recovery', () => {
+    const [cEmpty, cLive, cFlow, cChild, cCan] = [1, 2, 3, 4, 5].map((i) => `${PFX}${i}`);
+    deq(core.resolveRunsForConversation(cEmpty), []);
+    writeTranscript(cEmpty, [{ step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: 'Plain chat' }]);
+    deq(core.resolveRunsForConversation(cEmpty), []);
+
+    writeTranscript(cLive, [{ step_index: 1, type: 'USER_INPUT', created_at: iso(5), content: '/foxswarm Audit viewports' }]);
+    eq(core.resolveRunsForConversation(cLive)[0]?.run_id, `live_${cLive}`);
+    eq(core.buildLiveConversationSnapshot(cLive).status, RN);
+
+    putEv('20261217_140100_v29_base', [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: cFlow, raw_task: 'Base UI', target_score: 93 } },
+      { ts: iso(5), type: 'agent_started', data: { agent_key: 's2_1', stage_id: TRK, role: 'W1 · UI' } },
+      { ts: iso(10), type: 'agent_finished', data: { agent_key: 's2_1', stage_id: TRK, role: 'W1 · UI', ok: true } },
+      { ts: iso(15), type: 'round_judged', data: { round: 1, min_score: 96, avg_score: 96, verdicts: [{ judge: 'R1 · Tech', score: 96, blocking_issues: [] }] } },
+      { ts: iso(20), type: 'run_finished', data: { best_min_score: 96 } },
+    ]);
+    writeTranscript(cFlow, [{ step_index: 1, type: 'USER_INPUT', created_at: iso(40), content: 'Fix 300px' }, { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(42), tool_calls: [{ name: 'read_file', args: { Path: 'ui/styles.css' } }] }]);
+    const solo = core.getRunSnapshot(`chat_${cFlow}`);
+    deq([solo.status, solo.is_solo_turn, solo.hide_overview_score, solo.best_min_score, solo.previous_jury_runs?.[0]?.min_score], [RN, true, true, null, 96]);
+
+    writeTranscript(cChild, [{ step_index: 1, type: 'USER_INPUT', created_at: iso(52), content: 'Audit' }, { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(54), tool_calls: [{ name: 'read_file', args: { Path: 'ui/app.js' } }] }]);
+    writeTranscript(cFlow, [{ step_index: 1, type: 'USER_INPUT', created_at: iso(50), content: 'Delegate' }, { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(51), tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Auditor' } }] }, { step_index: 3, type: 'GENERIC', created_at: iso(52), content: `Created the following subagent: {"conversationId": "${cChild}"}` }]);
+    const fu = core.getRunSnapshot(`chat_${cFlow}`);
+    deq([fu.is_solo_turn, fu.agents.some((a) => a.source_run_id === '__live_followup__')], [false, true]);
+
+    putEv('20261217_140200_v29_cancel', [{ ts: iso(0), type: 'run_started', data: { parent_conversation_id: cCan, raw_task: 'Cancel test' } }, { ts: iso(3), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: TRK, role: 'W1 · Cancel' } }, { ts: iso(8), type: 'run_finished', data: { status: 'cancelled' } }]);
+    const cSnap = core.getRunSnapshot(`chat_${cCan}`);
+    deq([cSnap.status, cSnap.live_bar.active_agents_count, cSnap.agents.some((a) => a.status === RN)], ['cancelled', 0, false]);
+
+    const r2 = '20261217_140300_v29_relaunch';
+    putEv(r2, [{ ts: iso(30), type: 'run_started', data: { parent_conversation_id: cCan, raw_task: 'Relaunch' } }, { ts: iso(33), type: 'agent_started', data: { agent_key: 's2_r2', stage_id: TRK, role: 'W1 · Fresh' } }]);
+    const rec = core.getRunSnapshot(`chat_${cCan}`);
+    deq([rec.status, rec.latest_run_id, rec.runs_count, rec.agents.find((a) => a.id === 's2_r2')?.status, rec.agents.find((a) => a.id === 's2_c1')?.is_historical], [RN, r2, 2, RN, true]);
+    neq(rec.etag, cSnap.etag);
+  });
+
+  it('(b) VM cancel cleanup, re-launch Live recovery, solo replay guard, idle replay & app helpers', () => {
+    const { ctrl, E, clk, hid, intervals, getCleared, parseBoxes } = makeVm();
+    const cont = { is_continuous_chat: true, runs_count: 2, run_order_map: { r1: 1, r2: 2 } };
+    ctrl.update(sn('chat_v29', [ag('p1', DIR, 'r1', 'done'), ag('t1', TRK, 'r1', RN)], { ...cont, status: 'cancelled', latest_run_id: 'r1', etag: 'e1' }));
+    deq([parseBoxes().nodes.filter((n) => n.act).length, E('gLive').classList.contains('is-active-live'), E('graphMessageCard').innerHTML.includes('is-shimmer')], [0, false, false]);
+
+    clk('gHideInactive'); ok(hid('arenaGraphSvg') && !hid('graphEmptyNote'));
+    clk('gStart'); ok(!hid('arenaGraphSvg') && hid('graphEmptyNote') && E('gLive').getAttribute('aria-pressed') === 'false');
+    clk('gHideInactive');
+    ctrl.update(sn('chat_v29', [ag('p1', DIR, 'r1', 'done', { is_historical: true }), ag('p2', DIR, 'r2', 'done'), ag('t2', TRK, 'r2', RN)], { ...cont, status: RN, latest_run_id: 'r2', jury_pending_new_run: true, etag: 'e2' }));
+    ok(E('gLive').getAttribute('aria-pressed') === 'true' && E('gLive').classList.contains('is-active-live') && parseBoxes().nodes.some((n) => n.id === 't2' && n.act));
+
+    clk('gStart');
+    ctrl.update(sn('chat_v29', [ag('live_lead', CO, '__solo_live__', RN, { is_solo_turn: true, role: 'Orchestrator' }), ag('t2', TRK, 'r2', 'done')], { ...cont, status: RN, latest_run_id: 'r2', is_solo_turn: true, etag: 'e3' }));
+    deq([E('gLive').getAttribute('aria-pressed'), E('gSlider').disabled, E('graphMessageCard').innerHTML.includes('Direct action · No sub-agents')], ['true', true, true]);
+
+    ctrl.update(sn('idle_run', times(6, (i) => ag(`n${i}`, i ? TRK : DIR, 'idle_run', 'done')), { status: 'paused', etag: 'e4' }));
+    clk('gPlay'); const c0 = getCleared(); ctrl.reset();
+    ok(intervals.length >= 1 && getCleared() > c0 && hid('gScopeControl'));
+    ctrl.destroy();
+
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const pick = (name) => appJs.match(new RegExp(`function\\s+${name}\\s*\\([\\s\\S]*?\\r?\\n  \\}`))?.[0];
+    const sb = {};
+    runInNewContext(`${pick('isAgentActivelyRunning')}\n${pick('isAgentSleeping')}\n${pick('isNewLaunchTransition')}\n${pick('effectiveTaskStatus')}\nObject.assign(this,{isAgentActivelyRunning,isAgentSleeping,isNewLaunchTransition,effectiveTaskStatus});`, sb);
+    deq([sb.isAgentActivelyRunning({ status: RN }, { status: 'cancelled' }), sb.isAgentSleeping({ status: RN }, { status: 'cancelled' }), sb.effectiveTaskStatus('in_progress', { status: 'cancelled' }), sb.effectiveTaskStatus('in_progress', { status: 'paused' }), sb.effectiveTaskStatus('in_progress', { status: RN }), sb.effectiveTaskStatus('done', { status: 'cancelled' })], [false, true, 'pending', 'pending', 'in_progress', 'done']);
+    deq([sb.isNewLaunchTransition({ run_id: 'chat_a', status: 'cancelled', latest_run_id: 'r1' }, { run_id: 'chat_a', status: RN, latest_run_id: 'r1' }), sb.isNewLaunchTransition({ run_id: 'chat_a', status: 'done', latest_run_id: 'r1' }, { run_id: 'chat_a', status: RN, latest_run_id: 'r2' }), sb.isNewLaunchTransition({ run_id: 'chat_a', status: RN, latest_run_id: 'r1' }, { run_id: 'chat_a', status: RN, latest_run_id: 'r1' })], [true, true, false]);
+  });
+
+  it('(c) 300px ultra-narrow through 1440px SVG geometry on 200-agent History (zero clipping/overlap)', () => {
+    const { ctrl, E, clk, parseBoxes } = makeVm(), runOrder = {}, bigAgents = [];
+    for (let r = 1; r <= 25; r++) {
+      const rid = `run_${r}`, L = r === 25, h = !L; runOrder[rid] = r;
+      bigAgents.push(ag(`p_${r}`, L ? CO : DIR, rid, L ? RN : 'done', { is_historical: h }), ...times(4, (j) => ag(`t_${r}_${j}`, `stage_2_compete_${j + 1}`, rid, L && j === 3 ? RN : 'done', { is_historical: h })), ag(`g_${r}`, 'stage_2_semi_1', rid, L ? RN : 'done', { is_historical: h }), ag(`c_${r}`, 'stage_2_synth', rid, L ? RN : 'done', { is_historical: h }), ag(`j_${r}`, 'stage_3_judge_1', rid, L ? RN : 'done', { is_historical: h }));
+    }
+    const bigSnap = sn('chat_200', bigAgents, { status: RN, is_continuous_chat: true, runs_count: 25, run_order_map: runOrder });
+    ctrl.update(bigSnap); clk('gScopeHistory');
+    for (const sw of [255, 270, 340, 390, 736, 992, 1380]) {
+      E('graphStage').clientWidth = sw; clk('gViewSteps'); ctrl.update({ ...bigSnap, etag: `st_${sw}` });
+      const st = parseBoxes();
+      ok(!/\bNaN\b|Infinity/.test(st.html) && st.cols.length === 5, `Steps ${sw}`);
+      for (const n of st.nodes) {
+        ok(n.x >= -0.5 && n.x + n.w + (n.isC ? 2.5 : 0) <= st.w + 0.5, `Steps ${sw} clip ${n.cid || n.id}`);
+        if (n.isC && n.w < 54) ok(n.imgs <= 2 && n.tight, `Steps ${sw} ultra-narrow cluster`);
+      }
+      const bnd = ['prep', 'tracks', 'groups', 'champion', 'jury'].map((l) => { const a = st.nodes.filter((n) => n.lane === l); return [Math.min(...a.map((n) => n.x)), Math.max(...a.map((n) => n.x + n.w + (n.isC ? 2.5 : 0)))]; });
+      for (let i = 1; i < bnd.length; i++) ok(bnd[i - 1][1] <= bnd[i][0], `Steps ${sw} lane overlap`);
+      clk('gViewNetwork');
+      const net = parseBoxes();
+      ok(!/\bNaN\b|Infinity/.test(net.html), `Net ${sw}`);
+      for (const n of net.nodes) ok(n.x >= -0.5 && n.x + n.w + (n.isC ? 2.5 : 0) <= net.w + 0.5, `Net ${sw} clip ${n.cid || n.id}`);
+    }
+    ctrl.destroy();
+  });
+
+  it('(d) 300px narrow-toolbar CSS, zero unguarded :hover, focus-visible, reduced-motion, bundle & 0 long dashes', () => {
+    const [css, appJs, graphJs, bun, self] = [['ui', 'styles.css'], ['ui', 'app.js'], ['ui', 'graph.js'], ['ui', 'foxswarm.html'], ['tests', 'backend_core.test.mjs']].map((p) => readFileSync(join(pluginRoot, ...p), 'utf8'));
+    const bunCss = (bun.match(/<style>([\s\S]*?)<\/style>/i) || ['', ''])[1];
+    eq(/:hover\b/.test(stripHoverBlocks(css)), false, 'styles.css unguarded :hover');
+    eq(/:hover\b/.test(stripHoverBlocks(bunCss)), false, 'bundle unguarded :hover');
+    eq(/transition\s*:\s*all\b/i.test(css), false, 'zero transition: all');
+    ok(/\.player-row\.sub\s*\{[^}]*flex-wrap\s*:\s*nowrap/s.test(css));
+    ok(/@media\s*\(max-width:\s*360px\)[\s\S]*\.player-row\.sub:has\(#gScopeControl:not\(\.hidden\)\)\s+\.graph-sub-controls\s*\{[^}]*display:\s*grid/s.test(css));
+    ok(/@media\s*\(max-width:\s*360px\)[\s\S]*\.tabs[\s\S]*gap:\s*14px/s.test(css));
+    ok(/@container\s+jurycard\s*\(max-width:\s*255px\)/s.test(css));
+    ok(/\.hero-card[\s\S]*:focus-visible/s.test(css) && /\.overview-members-link[\s\S]*:focus-visible/s.test(css));
+    ok(css.includes('.g-cluster-stat.is-tight') && /@media\s*\(prefers-reduced-motion:\s*reduce\)/.test(css));
+    ['isAgentActivelyRunning', 'isNewLaunchTransition', 'effectiveTaskStatus'].forEach((t) => ok(appJs.includes(t) && bun.includes(t), t));
+    ['maxSafeRx', 'isUltraNarrow', 'newLaunchInChat', 'reset()'].forEach((t) => ok(graphJs.includes(t) && bun.includes(t), t));
+    ok(statSync(bundleHtmlPath).size < 4194304 && (bun.match(/data:image\/webp;base64,/g) || []).length === 23 && !bun.includes('data:video/webm'));
+    [['styles.css', css], ['app.js', appJs], ['graph.js', graphJs], ['backend_core.test.mjs', self], ['foxswarm.html', bun]].forEach(([l, txt]) => eq(/[\u2013\u2014]/.test(txt), false, `${l} dash`));
+  });
+});
+
+describe('FoxSwarm v30 - Recovered badge, Jury wall-clock phase timings & Goal motion reveal', () => {
+  const { equal: eq, notEqual: neq, deepEqual: deq, ok } = assert;
+  const PFX = 'faaa0030-1111-2222-3333-44445555000';
+  const iso = (s) => new Date(Date.now() - 1200000 + s * 1000).toISOString();
+  const putEv = (rid, rows) => {
+    mkdirSync(join(fakeRunsDir, rid), { recursive: true });
+    writeFileSync(join(fakeRunsDir, rid, 'live_events.jsonl'), rows.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  };
+
+  it('(a) parses agent_stalled / agent_finished recovery telemetry, preserves across mergeContinuousAgents & invalidates ETag', () => {
+    const conv = `${PFX}1`;
+    const run1 = '20261217_161000_v30_recovery_run1';
+    const baseEvs = [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Recovery check', goal_title: 'Recovery Telemetry', goal_subtitle: 'Stall and restart handling', active_studios: ['code_strategy'] } },
+      { ts: iso(5), type: 'agent_started', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · HealthyWorker' } },
+      { ts: iso(5), type: 'agent_started', data: { agent_key: 'stage_2_compete_2', stage_id: 'stage_2_compete', role: 'W1 · RecoveredWorker' } },
+      { ts: iso(5), type: 'agent_started', data: { agent_key: 'stage_2_compete_3', stage_id: 'stage_2_compete', role: 'W1 · HungWorker' } },
+    ];
+    putEv(run1, baseEvs);
+    const s0 = core.getRunSnapshot(run1);
+    const w2Start = s0.agents.find((a) => a.id === 'stage_2_compete_2');
+    deq([w2Start.stalled_count, w2Start.recovered_from_stall, w2Start.stalled], [0, false, false]);
+
+    // Mid-run stall triggers recovery attempt while remaining running
+    const midEvs = [
+      ...baseEvs,
+      { ts: iso(45), type: 'agent_stalled', data: { agent_key: 'stage_2_compete_2', stage_id: 'stage_2_compete', role: 'W1 · RecoveredWorker', kind: 'stall', recovery_attempt: 1 } },
+      { ts: iso(45), type: 'agent_stalled', data: { agent_key: 'stage_2_compete_3', stage_id: 'stage_2_compete', role: 'W1 · HungWorker', kind: 'hard_timeout', recovery_attempt: 1 } },
+    ];
+    putEv(run1, midEvs);
+    const s1 = core.getRunSnapshot(run1);
+    neq(s1.etag, s0.etag);
+    const w2Mid = s1.agents.find((a) => a.id === 'stage_2_compete_2');
+    deq([w2Mid.status, w2Mid.stalled_count, w2Mid.recovered_from_stall, w2Mid.stalled], ['running', 1, false, false]);
+    ok(w2Mid.detail_fr.includes('Recovering after stall (attempt 1)'));
+
+    // Completion sets recovered_from_stall on W2, stalled on W3, clean defaults on W1
+    const doneEvs = [
+      ...midEvs,
+      { ts: iso(60), type: 'agent_finished', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · HealthyWorker', ok: true, duration_s: 55, summary_fr: 'Healthy build done.' } },
+      { ts: iso(95), type: 'agent_finished', data: { agent_key: 'stage_2_compete_2', stage_id: 'stage_2_compete', role: 'W1 · RecoveredWorker', ok: true, duration_s: 42, recovered_from_stall: true, stall_recovery_attempts: 1, summary_fr: 'Recovered module built cleanly.' } },
+      { ts: iso(96), type: 'agent_stalled', data: { agent_key: 'stage_2_compete_3', stage_id: 'stage_2_compete', role: 'W1 · HungWorker', kind: 'hard_timeout', recovery_attempt: 0 } },
+      { ts: iso(97), type: 'agent_finished', data: { agent_key: 'stage_2_compete_3', stage_id: 'stage_2_compete', role: 'W1 · HungWorker', ok: false, stalled: true, duration_s: 0, error: 'Timed out' } },
+      { ts: iso(110), type: 'round_judged', data: { round: 1, min_score: 95, avg_score: 95, verdicts: [{ judge: 'R1 · Full Jury Judge', score: 95, blocking_issues: [] }] } },
+      { ts: iso(115), type: 'run_finished', data: { best_min_score: 95 } },
+    ];
+    putEv(run1, doneEvs);
+    const sDone = core.getRunSnapshot(run1);
+    neq(sDone.etag, s1.etag);
+    const w1 = sDone.agents.find((a) => a.id === 'stage_2_compete_1');
+    const w2 = sDone.agents.find((a) => a.id === 'stage_2_compete_2');
+    const w3 = sDone.agents.find((a) => a.id === 'stage_2_compete_3');
+    deq([w1.stalled_count, w1.recovered_from_stall, w1.stalled], [0, false, false]);
+    deq([w2.status, w2.stalled_count, w2.recovered_from_stall, w2.stalled], ['done', 1, true, false]);
+    eq(w2.detail_fr.startsWith('Recovering after'), false, 'transient recovery copy must clear on completion');
+    deq([w3.status, w3.stalled_count, w3.recovered_from_stall, w3.stalled], ['error', 2, false, true]);
+
+    // Continuous chat preserves recovery flags on historical agents after a second launch
+    const run2 = '20261217_161500_v30_recovery_run2';
+    putEv(run2, [
+      { ts: iso(200), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Second run', goal_title: 'Second Run', active_studios: ['code_strategy'] } },
+      { ts: iso(205), type: 'agent_started', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · FreshWorker' } },
+      { ts: iso(240), type: 'agent_finished', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · FreshWorker', ok: true, duration_s: 35 } },
+      { ts: iso(260), type: 'round_judged', data: { round: 1, min_score: 96, avg_score: 96, verdicts: [{ judge: 'R1 · Full Jury Judge', score: 96, blocking_issues: [] }] } },
+      { ts: iso(265), type: 'run_finished', data: { best_min_score: 96 } },
+    ]);
+    const cont = core.getRunSnapshot(`chat_${conv}`);
+    const histRec = cont.agents.find((a) => a.is_historical && a.role === 'W1 · RecoveredWorker');
+    const histStl = cont.agents.find((a) => a.is_historical && a.role === 'W1 · HungWorker');
+    ok(histRec && histStl, 'historical recovered and stalled agents must exist in continuous chat');
+    deq([histRec.stalled_count, histRec.recovered_from_stall, histRec.stalled], [1, true, false]);
+    deq([histStl.stalled_count, histStl.recovered_from_stall, histStl.stalled], [2, false, true]);
+  });
+
+  it('(b) computes true wall-clock computePhaseTimings() without summing parallel workers and scopes strictly to latest_run_id', () => {
+    eq(typeof core.computePhaseTimings, 'function');
+    const timings = core.computePhaseTimings([
+      { id: 'stage_0_core', raw_stage: 'stage_0', stage_id: 's0_init', role: 'Studio & RAM Router', status: 'done', duration_s: 0.1, started_at: iso(0), finished_at: iso(0) },
+      { id: 'live_lead', raw_stage: 'coordinator', stage_id: 's1_director', role: 'Orchestrator', status: 'running', duration_s: 99, started_at: iso(0), finished_at: iso(99) },
+      { id: 'hist_old', raw_stage: 'stage_2_compete', role: 'W1 · Old', status: 'done', is_historical: true, duration_s: 500, started_at: iso(0), finished_at: iso(500) },
+      { id: 's1_dir', raw_stage: 'stage_1_director', role: 'Creative Director', status: 'done', started_at: iso(10), finished_at: iso(35), duration_s: 25 },
+      { id: 's1_grd', raw_stage: 'stage_1_grounding', role: 'Grounding', status: 'done', started_at: iso(12), finished_at: iso(30), duration_s: 18 },
+      // Parallel builders overlapping 40..280 (wall span 240s, NOT 180+240=420s), including "Jury" in track title
+      { id: 's2_1', raw_stage: 'stage_2_compete', role: 'W1 · JuryTimingsBuilder', status: 'done', started_at: iso(40), finished_at: iso(220), duration_s: 180 },
+      { id: 's2_2', raw_stage: 'stage_2_compete', role: 'W1 · ImproverBadgeBuilder', status: 'done', started_at: iso(40), finished_at: iso(280), duration_s: 240 },
+      { id: 's2_g1', raw_stage: 'stage_2_semi', role: 'Group Integrator G1', status: 'done', started_at: iso(285), finished_at: iso(345), duration_s: 60 },
+      { id: 's2_syn', raw_stage: 'stage_2_synth', role: 'Lead Integrator', status: 'done', started_at: iso(350), finished_at: iso(470), duration_s: 120 },
+      { id: 's3_j1', raw_stage: 'stage_3_r1_judge', role: 'R1 · Technical Judge', status: 'done', started_at: iso(475), finished_at: iso(535), duration_s: 60 },
+      { id: 's3_j2', raw_stage: 'stage_3_r1_judge', role: 'R1 · World Benchmark Judge', status: 'done', started_at: iso(477), finished_at: iso(520), duration_s: 43 },
+      { id: 's3_imp', raw_stage: 'stage_3_r1_improve', role: 'R1 · Surgical Improver', status: 'done', started_at: iso(540), finished_at: iso(625), duration_s: 85 },
+      { id: 'planned_x', raw_stage: 'stage_2_compete', role: 'Planned', status: 'pending', is_planned: true, duration_s: 99 },
+    ]);
+    deq(timings, [
+      { id: 'prep', label: 'Prep', duration_s: 25 },
+      { id: 'builders', label: 'Builders', duration_s: 240 },
+      { id: 'groups', label: 'Groups', duration_s: 60 },
+      { id: 'integrator', label: 'Integrator', duration_s: 120 },
+      { id: 'jury', label: 'Jury', duration_s: 60 },
+      { id: 'improver', label: 'Improver', duration_s: 85 },
+    ]);
+
+    // Fallback to max(duration_s) when timestamps are absent or identical
+    const fallbackTimings = core.computePhaseTimings([
+      { id: 'b1', raw_stage: 'stage_2_compete', status: 'done', duration_s: 42 },
+      { id: 'b2', raw_stage: 'stage_2_compete', status: 'done', duration_s: 190 },
+      { id: 'j1', raw_stage: 'stage_3_r1_judge', status: 'done', started_at: iso(10), finished_at: iso(10), duration_s: 37 },
+    ]);
+    deq(fallbackTimings, [
+      { id: 'builders', label: 'Builders', duration_s: 190 },
+      { id: 'jury', label: 'Jury', duration_s: 37 },
+    ]);
+
+    // Continuous chat scoping: latest_run_id only + cleared on juryPendingNewRun & parentStartsNewJuryCycle
+    const conv = `${PFX}2`;
+    const rOld = '20261217_162000_v30_timings_old';
+    const rNew = '20261217_162500_v30_timings_new';
+    putEv(rOld, [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Old run', goal_title: 'Old Run', active_studios: ['code_strategy'] } },
+      { ts: iso(5), type: 'agent_started', data: { agent_key: 'stage_1_director_1', stage_id: 'stage_1_director', role: 'Director' } },
+      { ts: iso(65), type: 'agent_finished', data: { agent_key: 'stage_1_director_1', stage_id: 'stage_1_director', role: 'Director', ok: true, duration_s: 60 } },
+      { ts: iso(70), type: 'round_judged', data: { round: 1, min_score: 94, avg_score: 94, verdicts: [{ judge: 'R1', score: 94 }] } },
+      { ts: iso(75), type: 'run_finished', data: { best_min_score: 94 } },
+    ]);
+    putEv(rNew, [
+      { ts: iso(100), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'New run', goal_title: 'New Run', active_studios: ['code_strategy'] } },
+      { ts: iso(102), type: 'agent_started', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Builder' } },
+      { ts: iso(150), type: 'agent_finished', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Builder', ok: true, duration_s: 48 } },
+    ]);
+    const snapPending = core.getRunSnapshot(`chat_${conv}`);
+    eq(snapPending.jury_pending_new_run, true);
+    deq(snapPending.phase_timings, [], 'phase_timings must clear to [] while juryPendingNewRun is true');
+
+    // Finish rNew -> exposes ONLY rNew timings (Builders 48s, Jury 20s), NOT rOld Prep 60s
+    putEv(rNew, [
+      { ts: iso(100), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'New run', goal_title: 'New Run', active_studios: ['code_strategy'] } },
+      { ts: iso(102), type: 'agent_started', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Builder' } },
+      { ts: iso(150), type: 'agent_finished', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Builder', ok: true, duration_s: 48 } },
+      { ts: iso(155), type: 'agent_started', data: { agent_key: 'stage_3_r1_judge_1', stage_id: 'stage_3_r1_judge', role: 'R1 · Judge' } },
+      { ts: iso(175), type: 'agent_finished', data: { agent_key: 'stage_3_r1_judge_1', stage_id: 'stage_3_r1_judge', role: 'R1 · Judge', ok: true, duration_s: 20 } },
+      { ts: iso(176), type: 'round_judged', data: { round: 1, min_score: 96, avg_score: 96, verdicts: [{ judge: 'R1 · Judge', score: 96 }] } },
+      { ts: iso(180), type: 'run_finished', data: { best_min_score: 96 } },
+    ]);
+    const snapDone = core.getRunSnapshot(`chat_${conv}`);
+    deq(snapDone.phase_timings, [
+      { id: 'builders', label: 'Builders', duration_s: 48 },
+      { id: 'jury', label: 'Jury', duration_s: 20 },
+    ]);
+
+    // Brand-new /foxswarm launch in parent chat clears phase_timings immediately via overlayLiveParentChat
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(210), content: '/foxswarm Start cycle 3' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(212), tool_calls: [{ name: 'read_file', args: { Path: 'ui/app.js' } }] },
+    ]);
+    const snapCycle3 = core.getRunSnapshot(`chat_${conv}`);
+    eq(snapCycle3.jury_pending_new_run, true);
+    deq(snapCycle3.phase_timings, [], 'parentStartsNewJuryCycle must clear phase_timings to []');
+
+    // Demo snapshot also populates valid phase_timings
+    const demo = core.buildDemoRunSnapshot(40);
+    ok(Array.isArray(demo.phase_timings) && demo.phase_timings.length >= 3);
+  });
+
+  it('(c) sets goal_card.is_pending until real goal is ready and validates UI helpers + Graph footer + motion reveal CSS', () => {
+    const rawChat = "peux-tu regarder pourquoi le goal n'est pas encore ecrit";
+    const pendingGoal = core.resolveLiveGoalCard({ rawTask: rawChat, effectiveRunning: true });
+    deq([pendingGoal.title, pendingGoal.is_pending], ['Defining goal for your request', true]);
+    const readyFocus = core.resolveLiveGoalCard({ rawTask: rawChat, latestFocusFr: 'Auditing goal transition', effectiveRunning: true });
+    deq([readyFocus.title, readyFocus.is_pending], ['Auditing goal transition', false]);
+    const readyWf = core.resolveLiveGoalCard({ rawTask: rawChat, workflowGoalTitle: 'Goal Motion Reveal', workflowGoalSubtitle: 'Smooth spring entrance once ready', effectiveRunning: true });
+    deq([readyWf.title, readyWf.is_pending], ['Goal Motion Reveal', false]);
+    const readyCrisp = core.resolveLiveGoalCard({ rawTask: 'Upgrade Goal card spring reveal', effectiveRunning: true });
+    deq([readyCrisp.is_pending], [false]);
+
+    // Running tournament with conversational rawTask and no goal_title stays is_pending until goal_updated arrives
+    const conv = `${PFX}3`;
+    const rGoal = '20261217_163000_v30_goal_pending';
+    putEv(rGoal, [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: conv, raw_task: rawChat, active_studios: ['apps_web_ui'] } },
+      { ts: iso(1), type: 'agent_started', data: { agent_key: 'stage_1_director_1', stage_id: 'stage_1_director', role: 'Creative Director' } },
+    ]);
+    const sg0 = core.getRunSnapshot(rGoal);
+    eq(sg0.goal_card.is_pending, true);
+    putEv(rGoal, [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: conv, raw_task: rawChat, active_studios: ['apps_web_ui'] } },
+      { ts: iso(1), type: 'agent_started', data: { agent_key: 'stage_1_director_1', stage_id: 'stage_1_director', role: 'Creative Director' } },
+      { ts: iso(8), type: 'goal_updated', data: { goal_title: 'Smooth Goal Motion Reveal', goal_subtitle: 'Show Goal box only once ready' } },
+    ]);
+    const sg1 = core.getRunSnapshot(rGoal);
+    eq(sg1.goal_card.is_pending, false);
+    eq(sg1.goal_card.title, 'Smooth Goal Motion Reveal');
+    neq(sg1.etag, sg0.etag);
+
+    // Extract & test ui/app.js helpers in VM
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const pick = (name) => appJs.match(new RegExp(`function\\s+${name}\\s*\\([\\s\\S]*?\\r?\\n  \\}`))?.[0];
+    const sb = {};
+    runInNewContext(
+      `${pick('esc')}\n${pick('stripLongDashes')}\n${pick('renderRecoveryTag')}\n${pick('formatPhaseDurationShort')}\n${pick('formatPhaseTimingsHtml')}\n${pick('isGoalCardPending')}\nObject.assign(this,{renderRecoveryTag,formatPhaseDurationShort,formatPhaseTimingsHtml,isGoalCardPending});`,
+      sb
+    );
+    ok(sb.renderRecoveryTag({ status: 'done', recovered_from_stall: true, stalled_count: 1 }).includes('row-recovery-tag is-recovered'));
+    ok(sb.renderRecoveryTag({ status: 'error', stalled: true, stalled_count: 2 }).includes('row-recovery-tag is-stalled'));
+    eq(sb.renderRecoveryTag({ status: 'done', recovered_from_stall: false, stalled: false }), '');
+    eq(sb.renderRecoveryTag({ status: 'running', recovered_from_stall: true }), '');
+    deq(
+      [0, 14, 59, 59.6, 60, 185, 3599, 3600, 3660, -1, null, ''].map((x) => sb.formatPhaseDurationShort(x)),
+      ['0s', '14s', '59s', '1m', '1m', '3m', '59m', '1h 00m', '1h 01m', '', '', '']
+    );
+    const timHtml = sb.formatPhaseTimingsHtml([
+      { id: 'builders', label: 'Builders', duration_s: 240 },
+      { id: 'integrator', label: 'Integrator', duration_s: 120 },
+      { id: 'jury', label: 'Jury', duration_s: 42 },
+    ]);
+    ok(timHtml.includes('jq-timings') && timHtml.includes('Builders') && timHtml.includes('4m') && timHtml.includes('42s'));
+    eq(timHtml.includes('jq-timing-sep'), false, 'must avoid trailing separator dots when wrapping at 300px');
+    for (const shortPick of ['met en place le 1 et 3', 'mets en place le 1 et le 3', 'option A', 'fais le 2', '1 et 3', 'do 1 and 3', 'corrige ca', 'continue']) {
+      eq(core.isConversationalPrompt(shortPick), true, `short deictic prompt must defer Goal card: ${shortPick}`);
+      eq(core.resolveLiveGoalCard({ rawTask: shortPick, effectiveRunning: true }).is_pending, true, `Goal must stay pending for: ${shortPick}`);
+    }
+    deq([sb.isGoalCardPending({ is_pending: true, title: 'X' }), sb.isGoalCardPending({ title: 'Defining goal for your request' }), sb.isGoalCardPending({ is_pending: false, title: 'Real Goal' })], [true, true, false]);
+
+    // Graph VM: #graphMessageCard footer shows ' · Recovered' / ' · Stalled' and refreshes live
+    const no = () => {}, one = () => 1;
+    const mkEl = (id = '') => {
+      const cs = new Set(), _a = new Map(), _e = new Map();
+      return {
+        id, dataset: {}, _a, _e, children: [], innerHTML: '', disabled: false, style: { setProperty: no }, getBoundingClientRect: () => ({}), focus: no, remove: no,
+        classList: { add: (...x) => x.forEach((c) => cs.add(c)), remove: (...x) => x.forEach((c) => cs.delete(c)), contains: (c) => cs.has(c), toggle: (c, f = !cs.has(c)) => (f ? cs.add(c) : cs.delete(c), !!f) },
+        setAttribute(k, v) { _a.set(k, `${v}`); if (/^(src|value|max)$/.test(k)) this[k] = `${v}`; },
+        getAttribute(k) { return (k === 'src' && this.src) || _a.get(k) || null; },
+        appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+        querySelectorAll() { return []; }, querySelector() { return null; },
+        addEventListener(t, f) { (_e.get(t) || _e.set(t, []).get(t)).push(f); },
+      };
+    };
+    const els = {}, E = (id) => (els[id] ||= mkEl(id));
+    [['panel-graph', 'panel', 'is-active'], ['gScopeControl', 'hidden'], ['graphEmptyNote', 'hidden'], ['graphMessageCard', 'hidden']].forEach(([k, ...c]) => E(k).classList.add(...c));
+    E('graphStage').clientWidth = 420; E('graphStage').appendChild(E('arenaGraphSvg'));
+    const win = { ARENA_MASCOTS: { repos: 'r' }, matchMedia: () => ({ matches: false }) };
+    runInNewContext(readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8'), {
+      window: win, globalThis: win, console, getComputedStyle: () => ({ paddingLeft: 8, paddingRight: 8 }),
+      document: { activeElement: null, getElementById: E, createElement: mkEl }, requestAnimationFrame: one, setTimeout: one, cancelAnimationFrame: no, clearTimeout: no, setInterval: one, clearInterval: no,
+    }, { filename: 'ui/graph.js' });
+    const gCtrl = win.ArenaGraph.create({ getMascot: () => ({ key: 'codeur', src: 'a.webp', tile: '#111', shortRole: 'Code' }), shortName: String, isSleeping: (a) => a?.status !== 'running', explainMessage: () => 'Built cleanly' });
+    gCtrl.update({ run_id: 'r_v30', etag: 'e_norm', status: 'done', agents: [{ id: 'a1', raw_stage: 'stage_2_compete', role: 'W1 · Normal', status: 'done' }] });
+    eq(E('graphMessageCard').innerHTML.includes('· Recovered'), false);
+    eq(E('graphMessageCard').innerHTML.includes('· Stalled'), false);
+    gCtrl.update({ run_id: 'r_v30', etag: 'e_norm', status: 'done', agents: [{ id: 'a1', raw_stage: 'stage_2_compete', role: 'W1 · Normal', status: 'done', recovered_from_stall: true, stalled_count: 1 }] });
+    ok(E('graphMessageCard').innerHTML.includes('· Recovered'), 'graph message footer must refresh live to show · Recovered');
+    gCtrl.update({ run_id: 'r_v30', etag: 'e_err', status: 'done', agents: [{ id: 'a1', raw_stage: 'stage_2_compete', role: 'W1 · Normal', status: 'error', stalled: true, stalled_count: 2 }] });
+    ok(E('graphMessageCard').innerHTML.includes('· Stalled'), 'graph message footer must show · Stalled on permanent stall');
+    gCtrl.destroy();
+
+    // Bundle, CSS, HTML & dash hygiene check
+    const [css, sh, gJs, bun, self] = [['ui', 'styles.css'], ['ui', 'shell.html'], ['ui', 'graph.js'], ['ui', 'foxswarm.html'], ['tests', 'backend_core.test.mjs']].map((p) => readFileSync(join(pluginRoot, ...p), 'utf8'));
+    ok(statSync(bundleHtmlPath).size < 4194304 && (bun.match(/data:image\/webp;base64,/g) || []).length === 23 && !bun.includes('data:video/webm'));
+    eq(/transition\s*:\s*all\b/i.test(css), false);
+    ['.row-recovery-tag.is-recovered', '.row-recovery-tag.is-stalled', '.jq-timings', '.goal-collapse', '.goal-collapse.is-open'].forEach((tok) => ok(css.includes(tok) && bun.includes(tok), tok));
+    ['id="goalCardShell"', 'goal-collapse-pad'].forEach((tok) => ok(sh.includes(tok) && bun.includes(tok), tok));
+    ['renderRecoveryTag', 'formatPhaseDurationShort', 'formatPhaseTimingsHtml', 'setGoalCardOpen', 'isGoalCardPending'].forEach((tok) => ok(appJs.includes(tok) && bun.includes(tok), tok));
+    ['· Recovered', '· Stalled', 'recoverySigCount'].forEach((tok) => ok(gJs.includes(tok) && bun.includes(tok), tok));
+    [['styles.css', css], ['shell.html', sh], ['app.js', appJs], ['graph.js', gJs], ['foxswarm.html', bun], ['backend_core.test.mjs', self]].forEach(([l, txt]) => eq(/[\u2013\u2014]/.test(txt), false, `${l} dash`));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// FoxSwarm v31: Current-run Jury isolation, collapsible Jury history bubble,
+// Overview final-only score guard, Inactive strikethrough & live reactivation
+// ---------------------------------------------------------------------------
+describe('FoxSwarm v31: Current-run Jury isolation, Jury history bubble, Inactive members & reactivation', () => {
+  const eq = assert.strictEqual;
+  const deq = assert.deepStrictEqual;
+  const neq = assert.notStrictEqual;
+  const ok = assert.ok;
+  const baseMs = Date.now() - 240000;
+  const iso = (s) => new Date(baseMs + s * 1000).toISOString();
+
+  function writeEvents(runId, events) {
+    const dir = join(fakeRunsDir, runId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'live_events.jsonl'), `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+  }
+
+  function extractV31AppHelpers(appJs) {
+    const pick = (name) => {
+      const m = appJs.match(new RegExp(`function\\s+${name}\\s*\\([\\s\\S]*?\\r?\\n  \\}`));
+      assert.ok(m, `Could not extract ${name} from ui/app.js`);
+      return m[0];
+    };
+    const sb = {};
+    runInNewContext(
+      [
+        pick('isAgentActivelyRunning'),
+        pick('isAgentSleeping'),
+        pick('classifyMemberStatus'),
+        pick('canShowOverviewHero'),
+        'Object.assign(this, { isAgentActivelyRunning, isAgentSleeping, classifyMemberStatus, canShowOverviewHero });',
+      ].join('\n'),
+      sb
+    );
+    return sb;
+  }
+
+  it('(a) clears top Jury on new requests, archives prior runs with full analyses, and enforces zero olderSnaps fallback', () => {
+    const conv = 'e3100001-1111-4222-8333-444455550001';
+    const r1 = '20261217_150000_v31_run1';
+    const r2 = '20261217_150500_v31_run2';
+
+    writeEvents(r1, [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Build navigation shell', active_studios: ['apps_web_ui'], target_score: 93 } },
+      { ts: iso(2), type: 'agent_started', data: { agent_key: 's1_dir', stage_id: 'coordinator', role: 'Orchestrator' } },
+      { ts: iso(4), type: 'agent_started', data: { agent_key: 's2_b1', stage_id: 'stage_2_compete_1', role: 'V1 · Shell Builder' } },
+      { ts: iso(12), type: 'agent_finished', data: { agent_key: 's2_b1', stage_id: 'stage_2_compete_1', role: 'V1 · Shell Builder', ok: true } },
+      { ts: iso(16), type: 'round_judged', data: {
+        round: 1, min_score: 95, avg_score: 96,
+        verdicts: [
+          { judge: 'R1 · Tech', score: 96, score_engineering: 96, score_design: 95, score_polish: 95, verdict: 'Solid shell', strengths: ['Clean DOM'], minor_polish_issues: ['Tighten spacing'], blocking_issues: [] },
+          { judge: 'R1 · Design', score: 95, score_engineering: 95, score_design: 96, score_polish: 94, verdict: 'Crisp chrome', strengths: ['Monochrome tokens'], blocking_issues: [] },
+        ],
+      } },
+      { ts: iso(20), type: 'run_finished', data: { best_min_score: 95, best_avg_score: 95.5 } },
+    ]);
+
+    const afterR1 = core.getRunSnapshot(`chat_${conv}`);
+    eq(afterR1.current_run_jury_done, true);
+    eq(afterR1.hide_overview_score, false);
+    eq(afterR1.best_min_score, 95);
+    eq(afterR1.verdicts.length, 2);
+    eq(afterR1.previous_jury_runs.length, 0);
+
+    // Mid-run Round 1 judged on Run 2 while Run 2 is STILL running Round 2 -> Overview MUST stay hidden!
+    writeEvents(r2, [
+      { ts: iso(30), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Upgrade Jury archive', active_studios: ['apps_web_ui'], target_score: 93 } },
+      { ts: iso(32), type: 'agent_started', data: { agent_key: 's2_b2', stage_id: 'stage_2_compete_1', role: 'V1 · Jury Builder' } },
+      { ts: iso(40), type: 'round_judged', data: { round: 1, min_score: 86, avg_score: 86, verdicts: [{ judge: 'R1 · Tech', score: 86, blocking_issues: ['Fix edge case'] }] } },
+      { ts: iso(44), type: 'agent_started', data: { agent_key: 's2_fix', stage_id: 'stage_2_synth', role: 'Revision Fixer' } },
+    ]);
+    const r2MidRun = core.getRunSnapshot(`chat_${conv}`);
+    eq(r2MidRun.status, 'running');
+    eq(r2MidRun.best_min_score, 86);
+    eq(r2MidRun.current_run_jury_done, false, 'mid-run Round 1 score must NOT mark current_run_jury_done true');
+    eq(r2MidRun.hide_overview_score, true, 'Overview must stay hidden while Round 2 is running');
+    eq(r2MidRun.previous_jury_runs.length, 1);
+    eq(r2MidRun.previous_jury_runs[0].run_id, r1);
+    eq(r2MidRun.previous_jury_runs[0].min_score, 95);
+    eq(r2MidRun.previous_jury_runs[0].verdicts.length, 2);
+    eq(r2MidRun.previous_jury_runs[0].pillars.engineering, 96);
+
+    // Run 2 starts fresh unjudged (0 verdicts) -> zero fallback to Run 1
+    const r3 = '20261217_151000_v31_run3';
+    writeEvents(r3, [
+      { ts: iso(60), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Polish Members tab', active_studios: ['apps_web_ui'], target_score: 93 } },
+      { ts: iso(62), type: 'agent_started', data: { agent_key: 's2_b3', stage_id: 'stage_2_compete_1', role: 'V1 · Members Builder' } },
+    ]);
+    const r3Pending = core.getRunSnapshot(`chat_${conv}`);
+    eq(r3Pending.best_min_score, null, 'new running tournament must never fall back to olderSnaps score');
+    eq(r3Pending.verdicts.length, 0, 'new running tournament must never fall back to olderSnaps verdicts');
+    eq(r3Pending.current_run_jury_done, false);
+    eq(r3Pending.hide_overview_score, true);
+    eq(r3Pending.previous_jury_runs.length, 2);
+    deq(r3Pending.previous_jury_runs.map((x) => x.run_id), [r2, r1], 'previous_jury_runs must be newest-first');
+
+    // Pure export extractPreviousJuryRuns dedupes by run_id and skips unjudged runs
+    const extracted = core.extractPreviousJuryRuns(
+      [
+        { run_id: 'a', best_min_score: 91, verdicts: [{ judge: 'J1', score: 91 }] },
+        { run_id: 'unjudged', best_min_score: null, verdicts: [] },
+        { run_id: 'b', best_min_score: 97, verdicts: [{ judge: 'J1', score: 97 }] },
+        { run_id: 'b', best_min_score: 97, verdicts: [{ judge: 'J1', score: 97 }] },
+      ],
+      'exclude_me'
+    );
+    deq(extracted.map((x) => x.run_id), ['b', 'a']);
+  });
+
+  it('(b) gates Overview hero strictly & verifies Members classifyMemberStatus + Inactive -> Active -> Done -> Inactive reactivation', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const { classifyMemberStatus, canShowOverviewHero } = extractV31AppHelpers(appJs);
+
+    // Overview hero guard truth table
+    eq(canShowOverviewHero({ status: 'done', best_min_score: 96, current_run_jury_done: true, hide_overview_score: false, jury_pending_new_run: false }), true);
+    eq(canShowOverviewHero({ status: 'running', best_min_score: 88, current_run_jury_done: false, hide_overview_score: true }), false);
+    eq(canShowOverviewHero({ status: 'done', best_min_score: 96, current_run_jury_done: false, hide_overview_score: true }), false);
+    eq(canShowOverviewHero({ status: 'done', best_min_score: 96, jury_pending_new_run: true }), false);
+    eq(canShowOverviewHero({ status: 'done', best_min_score: null, current_run_jury_done: true }), false);
+
+    // Members classification truth table
+    const runningSnap = { status: 'running' };
+    const cancelledSnap = { status: 'cancelled' };
+    eq(classifyMemberStatus({ status: 'running', is_historical: false }, runningSnap), 'active');
+    eq(classifyMemberStatus({ status: 'running', is_historical: true }, runningSnap), 'active');
+    eq(classifyMemberStatus({ status: 'running', is_historical: true }, cancelledSnap), 'inactive');
+    eq(classifyMemberStatus({ status: 'done', is_historical: true }, runningSnap), 'inactive');
+    eq(classifyMemberStatus({ status: 'done', is_historical: false }, runningSnap), 'done');
+    eq(classifyMemberStatus({ status: 'error', is_historical: false }, runningSnap), 'done');
+    eq(classifyMemberStatus({ status: 'pending', is_historical: false }, runningSnap), 'pending');
+
+    // End-to-end backend reactivation lifecycle via send_message
+    const conv = 'e3100002-1111-4222-8333-444455550002';
+    const childReact = 'e3100002-aaaa-4bbb-8ccc-000000000011';
+    const childIdle = 'e3100002-aaaa-4bbb-8ccc-000000000012';
+    const rId = '20261217_152000_v31_reactivate';
+
+    writeTranscript(childReact, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(3), content: 'Build module A' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(10), content: 'Done module A' },
+    ]);
+    writeTranscript(childIdle, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(3), content: 'Build module B' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(11), content: 'Done module B' },
+    ]);
+    writeEvents(rId, [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Initial sprint', active_studios: ['code_strategy'], target_score: 93 } },
+      { ts: iso(2), type: 'agent_started', data: { agent_key: 's1_dir', stage_id: 'coordinator', role: 'Orchestrator' } },
+      { ts: iso(3), type: 'agent_started', data: { agent_key: 's2_a', stage_id: 'stage_2_compete_1', role: 'V1 · Module A', conversation_id: childReact } },
+      { ts: iso(3), type: 'agent_started', data: { agent_key: 's2_b', stage_id: 'stage_2_compete_2', role: 'V1 · Module B', conversation_id: childIdle } },
+      { ts: iso(12), type: 'agent_finished', data: { agent_key: 's2_a', stage_id: 'stage_2_compete_1', role: 'V1 · Module A', conversation_id: childReact, ok: true } },
+      { ts: iso(12), type: 'agent_finished', data: { agent_key: 's2_b', stage_id: 'stage_2_compete_2', role: 'V1 · Module B', conversation_id: childIdle, ok: true } },
+      { ts: iso(16), type: 'round_judged', data: { round: 1, min_score: 96, avg_score: 96, verdicts: [{ judge: 'R1 · Tech', score: 96, verdict: 'Approved', blocking_issues: [] }] } },
+      { ts: iso(20), type: 'run_finished', data: { best_min_score: 96 } },
+    ]);
+
+    // Step 1: New plain follow-up starts -> both old builders become Inactive, Jury archived
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(40), content: 'Revisit Module A styling' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(42), tool_calls: [{ name: 'read_file', args: { Path: 'ui/styles.css' } }] },
+    ]);
+    const snap1 = core.getRunSnapshot(`chat_${conv}`);
+    eq(snap1.best_min_score, null);
+    eq(snap1.verdicts.length, 0);
+    eq(snap1.current_run_jury_done, false);
+    eq(snap1.hide_overview_score, true);
+    eq(snap1.previous_jury_runs.length, 1);
+    eq(snap1.previous_jury_runs[0].min_score, 96);
+    eq(snap1.agents.find((a) => a.conversation_id === childReact)?.is_historical, true);
+    eq(snap1.agents.find((a) => a.conversation_id === childIdle)?.is_historical, true);
+    eq(classifyMemberStatus(snap1.agents.find((a) => a.conversation_id === childReact), snap1), 'inactive');
+
+    // Step 2: Orchestrator resumes Module A via send_message -> Module A reactivates to Active with ZERO duplication!
+    writeTranscript(childReact, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(3), content: 'Build module A' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(10), content: 'Done module A' },
+      { step_index: 3, type: 'USER_INPUT', created_at: iso(45), content: 'Polish padding in Module A' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(47), tool_calls: [{ name: 'edit_file', args: { Path: 'ui/styles.css' } }] },
+    ]);
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(40), content: 'Revisit Module A styling' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(45), tool_calls: [{ name: 'send_message', args: { Recipient: childReact, Message: 'Polish padding in Module A' } }] },
+    ]);
+    const snap2 = core.getRunSnapshot(`chat_${conv}`);
+    const matchesReact2 = snap2.agents.filter((a) => a.conversation_id === childReact);
+    eq(matchesReact2.length, 1, 'reactivated agent must never duplicate as both Active and Inactive');
+    eq(matchesReact2[0].is_historical, false);
+    eq(matchesReact2[0].status, 'running');
+    eq(classifyMemberStatus(matchesReact2[0], snap2), 'active');
+    eq(snap2.agents.find((a) => a.conversation_id === childIdle)?.is_historical, true, 'untouched prior agent stays Inactive');
+    neq(snap2.etag, snap1.etag);
+
+    // Step 3: Reactivated Module A finishes in current turn -> becomes current-request Done (not Inactive)
+    writeTranscript(childReact, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(3), content: 'Build module A' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(10), content: 'Done module A' },
+      { step_index: 3, type: 'USER_INPUT', created_at: iso(45), content: 'Polish padding in Module A' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(55), content: 'Padding polished.' },
+    ]);
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(40), content: 'Revisit Module A styling' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(45), tool_calls: [{ name: 'send_message', args: { Recipient: childReact, Message: 'Polish padding in Module A' } }] },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: iso(58), content: 'All updated.' },
+    ]);
+    const snap3 = core.getRunSnapshot(`chat_${conv}`);
+    const matchesReact3 = snap3.agents.filter((a) => a.conversation_id === childReact);
+    eq(matchesReact3.length, 1);
+    eq(matchesReact3[0].is_historical, false);
+    eq(classifyMemberStatus(matchesReact3[0], snap3), 'done');
+
+    // Step 4: Later turn starts without touching Module A -> Module A returns cleanly to Inactive with zero duplication
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(40), content: 'Revisit Module A styling' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(45), tool_calls: [{ name: 'send_message', args: { Recipient: childReact, Message: 'Polish padding in Module A' } }] },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: iso(58), content: 'All updated.' },
+      { step_index: 4, type: 'USER_INPUT', created_at: iso(80), content: 'Quick follow-up question' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', created_at: iso(82), tool_calls: [{ name: 'read_file', args: { Path: 'README.md' } }] },
+    ]);
+    const snap4 = core.getRunSnapshot(`chat_${conv}`);
+    const matchesReact4 = snap4.agents.filter((a) => a.conversation_id === childReact);
+    eq(matchesReact4.length, 1, 'returning to Inactive on later turn must not duplicate agent');
+    eq(matchesReact4[0].is_historical, true);
+    eq(classifyMemberStatus(matchesReact4[0], snap4), 'inactive');
+  });
+
+  it('(c) verifies Graph Current vs History scoping & v31 bundle/CSS/HTML/zero-dash parity', () => {
+    const win = { ARENA_MASCOTS: { repos: 'r' }, matchMedia: () => ({ matches: false }) };
+    runInNewContext(readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8'), {
+      window: win, globalThis: win, console,
+      document: { activeElement: null, getElementById: () => null, createElement: () => ({}) },
+      getComputedStyle: () => ({ paddingLeft: 8, paddingRight: 8 }),
+      requestAnimationFrame: () => 1, setTimeout: () => 1, cancelAnimationFrame: () => {}, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    }, { filename: 'ui/graph.js' });
+
+    const snapEpoch = {
+      run_id: 'chat_v31_graph',
+      status: 'running',
+      current_run_jury_done: false,
+      agents: [
+        { id: 'live_lead', raw_stage: 'coordinator', role: 'Orchestrator', status: 'running', source_run_id: '__live_followup__', is_historical: false },
+        { id: 'cur_sub', raw_stage: 'subagent', role: 'Reactivated Builder', status: 'running', source_run_id: '__live_followup__', is_historical: false },
+        { id: 'old_dir', raw_stage: 'historical_coordinator', role: 'Old Orchestrator', status: 'done', source_run_id: 'run_1', is_historical: true },
+        { id: 'old_b1', raw_stage: 'stage_2_compete_1', role: 'Old Builder', status: 'done', source_run_id: 'run_1', is_historical: true },
+      ],
+    };
+    const curScoped = win.ArenaGraph.scopeGraphAgents(snapEpoch, 'current');
+    const histScoped = win.ArenaGraph.scopeGraphAgents(snapEpoch, 'history');
+    deq(curScoped.agents.map((a) => a.id), ['live_lead', 'cur_sub'], 'Current graph scope must exclude historical agents');
+    eq(curScoped.hasMultipleRuns, true, 'scope toggle must appear when historical and current agents coexist');
+    eq(histScoped.agents.length, 4, 'History graph scope must preserve all launches');
+    eq(win.ArenaGraph.canConnectCrossRun(snapEpoch.agents[0], snapEpoch.agents[3]), false, 'zero stale cross-run arrows');
+    eq(win.ArenaGraph.canConnectCrossRun(snapEpoch.agents[0], snapEpoch.agents[1]), true, 'current follow-up handoff connects');
+
+    const [coreJs, css, sh, appJs, gJs, bun, self] = [
+      ['shared', 'backend_core.mjs'],
+      ['ui', 'styles.css'],
+      ['ui', 'shell.html'],
+      ['ui', 'app.js'],
+      ['ui', 'graph.js'],
+      ['ui', 'foxswarm.html'],
+      ['tests', 'backend_core.test.mjs'],
+    ].map((p) => readFileSync(join(pluginRoot, ...p), 'utf8'));
+
+    ok(statSync(bundleHtmlPath).size < 4194304, 'compiled ui/foxswarm.html must stay < 4 MiB');
+    eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23, 'bundle must embed all 23 WebP sprites');
+    eq(bun.includes('data:video/webm'), false, '0 inline webm');
+    eq(/transition\s*:\s*all\b/i.test(css), false, '0 transition: all');
+    eq(/@media\s*\(max-width:[^)]+\)\s*\{[^}]*\.swarm-toolbar\s+\.seg-btn/i.test(css), false, 'Members filter pill must keep fixed size across all viewports');
+    ok(/\.swarm-toolbar\s+\.seg-control\s*\{[^}]*overflow-x:\s*auto/i.test(css), 'Members filter pill must scroll cleanly when narrow instead of shrinking');
+    ok(/\.tabs\s*\{[^}]*justify-content:\s*space-between/i.test(css), 'Top tabs must distribute evenly across full line width at constant font size');
+    ['.is-inactive-member', '.jury-history-card', '.jury-history-toggle', '.jury-history-run-head'].forEach((tok) => ok(css.includes(tok) && bun.includes(tok), tok));
+    ['id="juryHistorySection"', 'Previous jury runs'].forEach((tok) => ok(sh.includes(tok) && bun.includes(tok), tok));
+    ['canShowOverviewHero', 'classifyMemberStatus', 'renderJuryHistoryBubble', 'data-overview-filter="inactive"', 'data-toggle-jury-history'].forEach((tok) => ok(appJs.includes(tok) && bun.includes(tok), tok));
+    ['extractPreviousJuryRuns', 'current_run_jury_done', 'hide_overview_score', 'previous_jury_runs'].forEach((tok) => ok(coreJs.includes(tok), tok));
+    [['backend_core.mjs', coreJs], ['styles.css', css], ['shell.html', sh], ['app.js', appJs], ['graph.js', gJs], ['foxswarm.html', bun], ['backend_core.test.mjs', self]].forEach(([l, txt]) => {
+      eq(/[\u2013\u2014]/.test(txt), false, `${l} must have 0 em/en dashes`);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// FoxSwarm v33: Single-Surface Apple Dynamic Island A+E Morph, 0ms Collapse,
+// Exact 14px/14px Symmetry, Non-Selectable Text, Companion Pin-Closed & Crossfade
+// ---------------------------------------------------------------------------
+describe('FoxSwarm v33: Single-surface Dynamic Island A+E morph, 180ms hover-intent, 0ms fold & crossfade', () => {
+  const eq = assert.strictEqual;
+  const ok = assert.ok;
+
+  function extractV33Helpers(appJs) {
+    const pick = (name) => {
+      const m = appJs.match(new RegExp(`function\\s+${name}\\s*\\([\\s\\S]*?\\r?\\n  \\}`));
+      assert.ok(m, `Could not extract ${name} from ui/app.js`);
+      return m[0];
+    };
+    const sb = {};
+    runInNewContext(
+      [
+        pick('stripLongDashes'),
+        pick('buildFocusIslandPayload'),
+        pick('createFocusCrossfadeScheduler'),
+        pick('applyFocusCrossfade'),
+        pick('resolveFocusTitleText'),
+        'Object.assign(this, { buildFocusIslandPayload, createFocusCrossfadeScheduler, applyFocusCrossfade, resolveFocusTitleText });',
+      ].join('\n'),
+      sb
+    );
+    return sb;
+  }
+
+  function makeMockNode(tag = 'span', classes = []) {
+    const cls = new Set(classes);
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      style: {},
+      children: [],
+      childNodes: [],
+      textContent: '',
+      innerHTML: '',
+      offsetWidth: 120,
+      classList: {
+        add: (...xs) => xs.forEach((c) => cls.add(c)),
+        remove: (...xs) => xs.forEach((c) => cls.delete(c)),
+        contains: (c) => cls.has(c),
+        toggle: (c, f = !cls.has(c)) => (f ? cls.add(c) : cls.delete(c), !!f),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      appendChild(c) {
+        this.children.push(c);
+        this.childNodes.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        const i = this.children.indexOf(ref);
+        if (i === -1) return this.appendChild(c);
+        this.children.splice(i, 0, c);
+        this.childNodes.splice(i, 0, c);
+        return c;
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    return node;
+  }
+
+  it('(a) builds clean non-duplicate Dynamic Island payloads prioritizing latest running sub-agent', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const { buildFocusIslandPayload, resolveFocusTitleText } = extractV33Helpers(appJs);
+
+    const t1 = '2026-12-17T18:05:10.000Z';
+    const t2 = '2026-12-17T18:05:42.000Z';
+    const snap = {
+      status: 'running',
+      live_bar: { active_agents_count: 3, elapsed_s: 95, headline_fr: 'Upgrading Dynamic Island' },
+      goal_card: { title: 'Apple Dynamic Island Hover Morph', subtitle: 'Compact pill with GPU crossfade' },
+      tasks: [{ title: 'Implement GPU morph CSS', status: 'in_progress' }],
+      agents: [
+        { id: 'live_lead', raw_stage: 'coordinator', role: 'Orchestrator', status: 'running', updated_at: t2 },
+        {
+          id: 'w1_css',
+          raw_stage: 'stage_2_compete_1',
+          role: 'W1 · Shell & Morph CSS',
+          conversation_id: 'conv-w1',
+          status: 'running',
+          updated_at: t1,
+          live_action_fr: 'Styling compact pill',
+          detail_fr: 'Tuning pure GPU spring keyframes',
+        },
+        {
+          id: 'w2_ctrl',
+          raw_stage: 'stage_2_compete_2',
+          role: 'W2 · Crossfade Engine',
+          conversation_id: 'conv-w2',
+          status: 'running',
+          updated_at: t2,
+          live_action_fr: 'Wiring dual-layer crossfade',
+          detail_fr: 'Coalescing rapid snapshot updates behind dwell window',
+        },
+      ],
+    };
+
+    const p = buildFocusIslandPayload(snap);
+    eq(p.isLive, true);
+    eq(p.agentId, 'w2_ctrl', 'must prioritize running sub-agent with latest updated_at');
+    eq(p.activeCount, 3);
+    eq(p.compactCountText, '+2');
+    eq(p.title, 'Wiring dual-layer crossfade');
+    eq(p.actionTitle, 'Wiring dual-layer crossfade');
+    eq(resolveFocusTitleText(p, false), p.compactLabel, 'compact title must show short compactLabel');
+    eq(resolveFocusTitleText(p, true), p.actionTitle, 'expanded title must show bold actionTitle');
+    eq(p.detail, 'Coalescing rapid snapshot updates behind dwell window');
+    ok(p.detail !== p.title, 'detail must stay distinct from bold title');
+    ok(p.meta.includes('Tracks') && p.meta.includes('3 active'), `unexpected meta: ${p.meta}`);
+    ok(p.clock.length > 0, 'clock fallback must populate');
+    eq(/[\u2013\u2014]/.test(`${p.title} ${p.meta} ${p.detail} ${p.compactLabel}`), false);
+
+    // Deduplicates identical live_action_fr and detail_fr by falling back to active task / summary
+    const pDup = buildFocusIslandPayload({
+      status: 'running',
+      tasks: [{ title: 'Verify 300px overflow', status: 'in_progress' }],
+      agents: [
+        {
+          id: 'a_dup',
+          raw_stage: 'stage_2_synth',
+          role: 'Lead Integrator',
+          status: 'running',
+          live_action_fr: 'Rebuilding bundle',
+          detail_fr: 'Rebuilding bundle',
+        },
+      ],
+    });
+    eq(pDup.title, 'Rebuilding bundle');
+    eq(pDup.detail, 'Verify 300px overflow');
+    eq(pDup.compactCountText, '');
+
+    // Cancelled snapshot clears live status and active count
+    const pCancel = buildFocusIslandPayload({ status: 'cancelled', agents: snap.agents });
+    eq(pCancel.isLive, false);
+    eq(pCancel.activeCount, 0);
+    eq(pCancel.title, 'Run cancelled');
+  });
+
+  it('(b) coalesces rapid bursts with 850ms normal dwell, 1800ms hover agent-switch dwell & delivers final state', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const { createFocusCrossfadeScheduler } = extractV33Helpers(appJs);
+
+    let now = 1000;
+    let nextTid = 1;
+    const timers = new Map();
+    const commits = [];
+    const setTimer = (fn, ms) => {
+      const id = nextTid++;
+      timers.set(id, { fn, at: now + ms });
+      return id;
+    };
+    const clearTimer = (id) => timers.delete(id);
+    const advanceTo = (target) => {
+      while (true) {
+        let nextEntry = null;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.at <= target && (!nextEntry || entry.at < nextEntry.entry.at)) {
+            nextEntry = { id, entry };
+          }
+        }
+        if (!nextEntry) break;
+        now = nextEntry.entry.at;
+        timers.delete(nextEntry.id);
+        nextEntry.entry.fn();
+      }
+      now = target;
+    };
+
+    const sched = createFocusCrossfadeScheduler({
+      dwellMs: 850,
+      hoverDwellMs: 1800,
+      nowFn: () => now,
+      setTimer,
+      clearTimer,
+      onCommit: (payload, meta) => commits.push({ at: now, id: payload.agentKey, title: payload.title, ...meta }),
+    });
+
+    // 1. Immediate first paint
+    sched.push({ agentKey: 'ag1', title: 'Step 1', signature: 's1' });
+    eq(commits.length, 1);
+    eq(commits[0].instant, true);
+    eq(commits[0].firstPaint, true);
+    eq(commits[0].title, 'Step 1');
+
+    // 2. Rapid burst within 850ms coalesces to the freshest update and emits once at t=1850
+    now = 1100;
+    sched.push({ agentKey: 'ag1', title: 'Step 2 (dropped)', signature: 's2' });
+    now = 1350;
+    sched.push({ agentKey: 'ag1', title: 'Step 3 (dropped)', signature: 's3' });
+    now = 1500;
+    sched.push({ agentKey: 'ag1', title: 'Step 4 (final)', signature: 's4' });
+    eq(commits.length, 1, 'rapid burst within dwellMs must not thrash');
+
+    advanceTo(1849);
+    eq(commits.length, 1, 'must wait full 850ms dwell');
+    advanceTo(1850);
+    eq(commits.length, 2);
+    eq(commits[1].title, 'Step 4 (final)');
+    eq(commits[1].instant, false);
+
+    // 3. While hovered, switching to a different agent holds steady for hoverDwellMs (1800ms)
+    sched.setHovered(true);
+    now = 2100;
+    sched.push({ agentKey: 'ag2', title: 'Agent 2 work', signature: 's5' });
+    advanceTo(3000);
+    eq(commits.length, 2, 'hovered agent switch must wait 1800ms (1850 + 1800 = 3650)');
+    advanceTo(3649);
+    eq(commits.length, 2);
+    advanceTo(3650);
+    eq(commits.length, 3);
+    eq(commits[2].id, 'ag2');
+    eq(commits[2].title, 'Agent 2 work');
+
+    // 4. Unhovering mid-hold reschedules immediately back to 850ms dwell
+    now = 3900;
+    sched.push({ agentKey: 'ag3', title: 'Agent 3 work', signature: 's6' });
+    advanceTo(4600);
+    eq(commits.length, 3, 'still held while hovered');
+    sched.setHovered(false);
+    eq(commits.length, 4, 'unhovering after 850ms already elapsed flushes smoothly');
+    eq(commits[3].id, 'ag3');
+  });
+
+  it('(c) drives clean dual-layer crossfades across 3+ consecutive swaps, preserves corner dot & honors reduced motion', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const { applyFocusCrossfade } = extractV33Helpers(appJs);
+
+    let cleanupCb = null;
+    const setTimer = (fn) => {
+      cleanupCb = fn;
+      return 1;
+    };
+    const clearTimer = () => {
+      cleanupCb = null;
+    };
+
+    // Simulate a #focusTile seeded with legacy .is-active + .focus-live-dot
+    const slot = makeMockNode('span', ['focus-tile', 'focus-xfade', 'focus-xfade-media']);
+    const l0 = makeMockNode('span', ['xf-layer', 'is-active']);
+    l0.innerHTML = '<img src="a.webp">';
+    const l1 = makeMockNode('span', ['xf-layer']);
+    const dot = makeMockNode('span', ['focus-live-dot']);
+    slot.appendChild(l0);
+    slot.appendChild(l1);
+    slot.appendChild(dot);
+
+    // Swap 1 (matching seeded HTML normalizes legacy .is-active -> .is-current idempotently without mutating DOM)
+    eq(applyFocusCrossfade(slot, '<img src="a.webp">', { isHtml: true, instant: true, contentKey: 'a', reducedMotion: false, setTimer, clearTimer }), false);
+    eq(l0.classList.contains('is-current'), true);
+    eq(l0.classList.contains('is-active'), false, 'must strip legacy .is-active');
+    eq(slot.children.includes(dot), true, 'must preserve .focus-live-dot');
+
+    // Duplicate signature skips work
+    eq(applyFocusCrossfade(slot, '<img src="a.webp">', { isHtml: true, contentKey: 'a', reducedMotion: false, setTimer, clearTimer }), false);
+
+    // Swap 2 (simultaneous crossfade l0 -> l1)
+    eq(applyFocusCrossfade(slot, '<img src="b.webp">', { isHtml: true, contentKey: 'b', reducedMotion: false, setTimer, clearTimer }), true);
+    eq(l0.classList.contains('is-leaving'), true);
+    eq(l0.classList.contains('is-current'), false);
+    eq(l1.classList.contains('is-current'), true);
+    eq(l1.innerHTML, '<img src="b.webp">');
+    ok(typeof cleanupCb === 'function');
+    cleanupCb();
+    eq(l0.classList.contains('is-leaving'), false);
+    eq(l0.innerHTML, '');
+
+    // Swap 3 (simultaneous crossfade l1 -> l0, verifying zero inverted stale .is-active)
+    eq(applyFocusCrossfade(slot, '<img src="c.webp">', { isHtml: true, contentKey: 'c', reducedMotion: false, setTimer, clearTimer }), true);
+    eq(l1.classList.contains('is-leaving'), true);
+    eq(l0.classList.contains('is-current'), true);
+    eq(l0.classList.contains('is-active'), false);
+    eq(l0.innerHTML, '<img src="c.webp">');
+
+    // Reduced-motion mode swaps in place without .is-leaving
+    const txtSlot = makeMockNode('div', ['focus-title', 'focus-xfade']);
+    const t0 = makeMockNode('span', ['xf-layer', 'is-current']);
+    t0.textContent = 'First';
+    const t1 = makeMockNode('span', ['xf-layer']);
+    txtSlot.appendChild(t0);
+    txtSlot.appendChild(t1);
+    eq(applyFocusCrossfade(txtSlot, 'Second', { isHtml: false, reducedMotion: true, setTimer, clearTimer }), true);
+    eq(t0.textContent, 'Second');
+    eq(t0.classList.contains('is-current'), true);
+    eq(t0.classList.contains('is-leaving'), false);
+    eq(t1.classList.contains('is-leaving'), false);
+  });
+
+  it('(d) enforces v33 single-surface A+E morph, 180ms hover-intent, 0ms collapse, 14px symmetry, user-select: none & exact click fidelity', () => {
+    const [css, sh, appJs, bun, self] = [
+      ['ui', 'styles.css'],
+      ['ui', 'shell.html'],
+      ['ui', 'app.js'],
+      ['ui', 'foxswarm.html'],
+      ['tests', 'backend_core.test.mjs'],
+    ].map((p) => readFileSync(join(pluginRoot, ...p), 'utf8'));
+
+    // 1. Contract 1 single-surface DOM (0 .focus-eq, 0 .focus-compact/.focus-expanded dual boxes, 0 #focusPinBtn)
+    for (const removed of [
+      'focus-eq',
+      'focus-compact',
+      'focus-expanded',
+      'focusCompactTile',
+      'focusCompactLabel',
+      'focusCompactCount',
+      'focusSub',
+      'focusPinBtn',
+      'focus-pin-btn',
+      'focusIslandPinned',
+      'focusPinnedClosed',
+    ]) {
+      eq(sh.includes(removed), false, `shell.html must not contain legacy/removed ${removed}`);
+      eq(css.includes(removed), false, `styles.css must not contain legacy/removed ${removed}`);
+      eq(appJs.includes(removed), false, `app.js must not contain legacy/removed ${removed}`);
+      eq(bun.includes(removed), false, `bundle must not contain legacy/removed ${removed}`);
+    }
+
+    for (const tok of [
+      'id="focusIslandShell"',
+      'id="focusIsland"',
+      'aria-expanded="false"',
+      'class="focus-head"',
+      'class="focus-avatar-wrap"',
+      'class="focus-mascot-halo"',
+      'id="focusTile"',
+      'id="focusMascotImg"',
+      'class="focus-live-dot"',
+      'id="focusTitle"',
+      'id="focusActiveBadge"',
+      'id="focusMeta"',
+      'class="focus-paw-steps"',
+      'class="paw-step paw-1"',
+      'class="paw-step paw-2"',
+      'class="paw-step paw-3"',
+      'class="focus-tray"',
+      'class="focus-tray-inner"',
+      'id="focusDetail"',
+      'class="focus-rail"',
+      'id="focusClock"',
+      'class="focus-open-cue"',
+      'Open chat &gt;',
+    ]) {
+      ok(sh.includes(tok) && bun.includes(tok), `shell.html & bundle must include ${tok}`);
+    }
+
+    // 2. Contracts 2-4 CSS invariants: 0 transition: all, single-surface morph, exact 14px/14px symmetry, non-selectable, static Open chat cue
+    eq(/transition\s*:\s*all\b/i.test(css), false, '0 transition: all anywhere in styles.css');
+    ok(/\.focus-collapse\s*\{[^}]*z-index\s*:\s*25\b/s.test(css), '.focus-collapse must establish stacking z-index above #mainPanels');
+    ok(/\.focus-collapse\.is-open\s+\.focus-collapse-inner\s*\{[^}]*height\s*:\s*54px[^}]*overflow\s*:\s*visible/s.test(css), 'fixed 54px open slot (14px top + 40px pill)');
+    ok(/#focusIslandShell\.is-open\s*\+\s*#mainPanels\s*\{[^}]*padding-top\s*:\s*14px/s.test(css), 'exact 14px bottom gap symmetry below compact pill');
+    ok(/\.focus-island\s*\{[^}]*position\s*:\s*absolute[^}]*top\s*:\s*14px[^}]*left\s*:\s*50%[^}]*z-index\s*:\s*40[^}]*contain\s*:\s*layout\s+style/s.test(css), 'floating single-surface island with CLS = 0');
+    ok(/#focusIsland,\s*#focusIsland\s*\*\s*\{[^}]*user-select\s*:\s*none[^}]*-webkit-user-select\s*:\s*none/s.test(css), 'non-selectable pure-click surface required');
+    ok(/#focusIsland\s+img,\s*#focusIsland\s+video\s*\{[^}]*-webkit-user-drag\s*:\s*none/s.test(css), 'non-draggable media inside island');
+    ok(/\.focus-tray\s*\{[^}]*grid-template-rows\s*:\s*0fr/s.test(css) && /\.focus-island\.is-expanded\s+\.focus-tray\s*\{[^}]*grid-template-rows\s*:\s*1fr/s.test(css), 'single-surface tray 0fr -> 1fr morph required');
+    ok(/\.focus-open-cue\s*\{[^}]*color\s*:\s*var\(--ar-fg\)/s.test(css), 'static monochrome .focus-open-cue required');
+    eq(/\.focus-open-cue[^\n{]*:hover|:hover[^{]*\.focus-open-cue/i.test(css), false, '.focus-open-cue must never change color on hover');
+    ok(/@media\s*\(hover:\s*hover\)[\s\S]*\.focus-island:hover\s*\{/s.test(css), 'hover rules must be gated inside @media (hover: hover)');
+    ok(/\.focus-island:focus-visible/.test(css), 'crisp :focus-visible outline required on #focusIsland');
+    ok(/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.focus-island[\s\S]*translate3d\(-50%,\s*0,\s*0\)/s.test(css), 'reduced-motion must preserve centering');
+
+    // 3. Real behavioral displayedFocusAgent click fidelity under hover dwell buffering
+    const pickFn = (name) => {
+      const m = appJs.match(new RegExp(`function\\s+${name}\\s*\\([\\s\\S]*?\\r?\\n  \\}`));
+      ok(m, `Could not extract ${name}`);
+      return m[0];
+    };
+    const openedCids = [];
+    const clickSb = {
+      state: { displayedFocusAgent: null, focusAgent: null },
+      window: {
+        ArenaBridge: {
+          canOpenNativeConversation: () => true,
+          openNativeConversation: (cid) => openedCids.push(cid),
+        },
+      },
+    };
+    runInNewContext(
+      `${pickFn('createFocusCrossfadeScheduler')}\n${pickFn('openFocusIslandAgent')}\nObject.assign(this, { createFocusCrossfadeScheduler, openFocusIslandAgent });`,
+      clickSb
+    );
+    let cNow = 0;
+    let pendingFn = null;
+    const clickSched = clickSb.createFocusCrossfadeScheduler({
+      dwellMs: 850,
+      hoverDwellMs: 1800,
+      nowFn: () => cNow,
+      setTimer: (fn) => {
+        pendingFn = fn;
+        return 1;
+      },
+      clearTimer: () => {
+        pendingFn = null;
+      },
+      onCommit: (p) => {
+        clickSb.state.displayedFocusAgent = p.agent;
+      },
+    });
+    const agA = { id: 'ag_a', conversation_id: 'conv-alpha' };
+    const agB = { id: 'ag_b', conversation_id: 'conv-beta' };
+    clickSb.state.focusAgent = agA;
+    clickSched.push({ agent: agA, agentKey: 'ag_a', signature: 'sig-a' });
+    clickSched.setHovered(true);
+    // Rapidly switch backend state to agB while hovered: agB is buffered, agA is still displayed
+    cNow = 200;
+    clickSb.state.focusAgent = agB;
+    clickSched.push({ agent: agB, agentKey: 'ag_b', signature: 'sig-b' });
+    clickSb.openFocusIslandAgent();
+    eq(openedCids[0], 'conv-alpha', 'clicking while agB is buffered must open exact displayedFocusAgent (agA)');
+    // Once hover dwell (1800ms) elapses and agB commits, clicking opens agB
+    cNow = 1800;
+    if (pendingFn) pendingFn();
+    clickSb.openFocusIslandAgent();
+    eq(openedCids[1], 'conv-beta', 'clicking after agB crossfades in must open agB');
+
+    // 4. Contract 4 behavioral wiring: 180ms hover-intent enter + 0ms pointerleave collapse (ZERO 160ms grace timer, ZERO pin button)
+    for (const removedJs of ['FOCUS_CLOSE_GRACE_MS', 'scheduleFocusCollapse', 'cancelFocusCloseTimer', 'focusCloseTimer', 'syncFocusPinUi', 'setFocusIslandPinned']) {
+      eq(appJs.includes(removedJs), false, `app.js must remove legacy/unused symbol ${removedJs}`);
+      eq(bun.includes(removedJs), false, `bundle must remove legacy/unused symbol ${removedJs}`);
+    }
+    for (const tok of [
+      'const FOCUS_HOVER_INTENT_MS = 180;',
+      'function cancelFocusEnterTimer(',
+      'function scheduleFocusExpandIntent(',
+      'scheduleFocusExpandIntent(FOCUS_HOVER_INTENT_MS);',
+      'function buildFocusIslandPayload(',
+      'function createFocusCrossfadeScheduler(',
+      'function applyFocusCrossfade(',
+      'function resolveFocusTitleText(',
+      'state.displayedFocusAgent = payload.agent || null;',
+      'const ag = state.displayedFocusAgent || state.focusAgent;',
+      "if (e.pointerType === 'touch') return;",
+      'cancelFocusEnterTimer();',
+      'setFocusIslandExpanded(false);',
+      'buildFocusIslandPayload,',
+      'createFocusCrossfadeScheduler,',
+      'applyFocusCrossfade,',
+    ]) {
+      ok(appJs.includes(tok) && bun.includes(tok), `app.js & bundle must contain ${tok}`);
+    }
+
+    // 4b. Behavioral unit test of scheduleFocusExpandIntent / cancelFocusEnterTimer (pass-through < 180ms stays compact; >= 180ms expands; leave cancels & folds at 0ms)
+    const intentTimers = [];
+    const expandedCalls = [];
+    const intentSb = {
+      FOCUS_HOVER_INTENT_MS: 180,
+      focusEnterTimer: 0,
+      state: { focusPointerInside: false, focusExpanded: false },
+      $: (id) => (id === 'focusIslandShell' ? { classList: { contains: (c) => c === 'is-open' } } : null),
+      setFocusIslandExpanded: (v) => {
+        intentSb.state.focusExpanded = Boolean(v);
+        expandedCalls.push(Boolean(v));
+      },
+      setTimeout: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        intentTimers.push(entry);
+        return intentTimers.length;
+      },
+      clearTimeout: (id) => {
+        const entry = intentTimers[id - 1];
+        if (entry) entry.cleared = true;
+      },
+    };
+    runInNewContext(
+      `${pickFn('cancelFocusEnterTimer')}\n${pickFn('scheduleFocusExpandIntent')}\nObject.assign(this, { cancelFocusEnterTimer, scheduleFocusExpandIntent });`,
+      intentSb
+    );
+    // Pass-through: enter -> schedule 180ms -> leave before 180ms -> NEVER expands
+    intentSb.state.focusPointerInside = true;
+    intentSb.scheduleFocusExpandIntent(180);
+    eq(intentTimers.length, 1);
+    eq(intentTimers[0].ms, 180);
+    eq(intentSb.state.focusExpanded, false, 'must stay compact immediately on pointerenter');
+    intentSb.cancelFocusEnterTimer();
+    intentSb.state.focusPointerInside = false;
+    intentSb.setFocusIslandExpanded(false);
+    eq(intentTimers[0].cleared, true, 'pointerleave must cancel pending 180ms hover-intent timer');
+    // Intentional hover: enter -> wait 180ms -> expands cleanly
+    intentSb.state.focusPointerInside = true;
+    intentSb.scheduleFocusExpandIntent(180);
+    eq(intentTimers.length, 2);
+    eq(intentTimers[1].cleared, false);
+    intentTimers[1].fn();
+    eq(intentSb.state.focusExpanded, true, 'holding hover for 180ms must expand island');
+
+    // 5. Bundle size < 4 MiB, 23 WebP sprites, 0 inline webm, 0 BOM, 0 long dashes
+    ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'compiled ui/foxswarm.html must stay < 4 MiB');
+    eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23);
+    eq((bun.match(/data:video\/webm/g) || []).length, 0);
+    for (const rel of [['ui', 'shell.html'], ['ui', 'styles.css'], ['ui', 'app.js'], ['ui', 'foxswarm.html'], ['shared', 'backend_core.mjs'], ['sidecars', sidecarName, 'main.mjs'], ['mcp', 'foxswarm_app_server.mjs'], ['ui', 'bridge_entry.mjs'], ['tests', 'backend_core.test.mjs']]) {
+      const raw = readFileSync(join(pluginRoot, ...rel));
+      eq(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${rel.join('/')} must have 0 BOM`);
+    }
+    [['styles.css', css], ['shell.html', sh], ['app.js', appJs], ['foxswarm.html', bun], ['backend_core.test.mjs', self]].forEach(([l, txt]) => {
+      eq(/[\u2013\u2014]/.test(txt), false, `${l} must have 0 em/en dashes`);
+    });
+  });
+});

@@ -1,0 +1,2601 @@
+"""
+FoxSwarm v1.0 ("Adaptive Multi-Agent Swarm + Jury") for Antigravity (`run_workflow`).
+
+Zero rigid tiers, unbounded dynamic agent scaling (2 to 50+ agents launched in parallel with
+automatic 8-10 group synthesis), Swarm-grade Markdown sub-agent briefs, 3 real Jury sub-scores
+(Engineering / Design / Polish), 0-token preflight probes, Git + non-Git automatic backup
+rollback, clean cancellation handling, and portable cross-platform path auto-discovery.
+"""
+
+import asyncio
+import importlib.util
+import json
+import os
+import shutil
+import tempfile
+import time
+
+# ---------------------------------------------------------------------------
+# PORTABLE CORE MODULE DISCOVERY (`foxswarm_core.py`, ZERO HARDCODED USER PATHS)
+# ---------------------------------------------------------------------------
+def _resolve_foxswarm_core_path():
+    if args.get("foxswarm_core_path") and os.path.isfile(args["foxswarm_core_path"]):
+        return args["foxswarm_core_path"]
+    if args.get("arena_core_path") and os.path.isfile(args["arena_core_path"]):
+        return args["arena_core_path"]
+    if os.environ.get("FOXSWARM_CORE_PATH") and os.path.isfile(os.environ["FOXSWARM_CORE_PATH"]):
+        return os.environ["FOXSWARM_CORE_PATH"]
+    candidates = []
+    if "__file__" in globals():
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        candidates.append(os.path.join(base_dir, "foxswarm_core.py"))
+        candidates.append(os.path.join(base_dir, "arena_core.py"))
+    home = os.path.expanduser("~")
+    for fname in ("foxswarm_core.py", "arena_core.py"):
+        candidates.extend([
+            os.path.join(home, ".gemini", "config", "plugins", "foxswarm", "skills", "foxswarm", "scripts", fname),
+            os.path.join(home, ".gemini", "config", "plugins", "arena-studio-ui", "skills", "foxswarm", "scripts", fname),
+            os.path.join(home, ".gemini", "config", "skills", "foxswarm", "scripts", fname),
+        ])
+    plugins_dir = os.path.join(home, ".gemini", "config", "plugins")
+    if os.path.isdir(plugins_dir):
+        try:
+            for pname in sorted(os.listdir(plugins_dir)):
+                candidates.append(
+                    os.path.join(plugins_dir, pname, "skills", "foxswarm", "scripts", "foxswarm_core.py")
+                )
+        except OSError:
+            pass
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return candidates[0] if candidates else "foxswarm_core.py"
+
+
+_core_path = _resolve_foxswarm_core_path()
+_core_spec = importlib.util.spec_from_file_location("foxswarm_core", _core_path)
+if _core_spec is None or _core_spec.loader is None:
+    raise RuntimeError(f"Unable to load FoxSwarm core module from {_core_path}")
+arena_core = importlib.util.module_from_spec(_core_spec)
+_core_spec.loader.exec_module(arena_core)
+
+
+# ---------------------------------------------------------------------------
+# STAGE 0: PORTABLE ECOSYSTEM AUTO-DISCOVERY & ADAPTIVE SWARM PLANNING
+# ---------------------------------------------------------------------------
+raw_task = (args.get("task") or "").strip()
+if not raw_task:
+    raise ValueError("Missing required 'task' in workflow Args.")
+
+cwd = os.getcwd()
+telemetry = arena_core.TelemetryTracker()
+
+requested_studios = args.get("studios", "auto")
+studio_profiles_path = args.get("studio_profiles_path") or arena_core.STUDIO_PROFILES_PATH
+runs_dir = args.get("runs_dir") or arena_core.RUNS_DIR_PATH
+requested_profile = args.get("profile", "adaptive")  # Zero rigid tiers by default ("adaptive")
+
+free_ram_gb = arena_core.get_free_ram_gb()
+profiles_data = arena_core.load_studio_profiles(studio_profiles_path)
+(
+    skills_index_text,
+    enabled_mcps,
+    workspace_signals,
+    workspace_facts,
+    enabled_mcp_names,
+) = arena_core.load_local_ecosystem_context(cwd)
+
+# Pull recent conversation context + snapshot initial USER_INPUT baseline for live mid-run steering
+parent_conv_id = (
+    args.get("parent_conversation_id")
+    or globals().get("CONVERSATION_ID")
+    or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+)
+conversation_context = ""
+initial_user_inputs = []
+seen_user_inputs = set()
+_norm_raw_task = arena_core.normalize_text(raw_task)
+if _norm_raw_task:
+    seen_user_inputs.add(_norm_raw_task)
+
+init_user_steps = []
+if bool(args.get("use_trajectory", True)):
+    try:
+        traj_steps = await trajectory(types=["USER_INPUT", "PLANNER_RESPONSE"], last=8)
+        conversation_context = arena_core.summarize_trajectory_steps(traj_steps, max_chars=2400)
+    except Exception:
+        conversation_context = ""
+    try:
+        init_user_steps = await trajectory(types=["USER_INPUT"], last=20)
+    except Exception:
+        init_user_steps = []
+
+disk_init_steps = arena_core.read_parent_transcript_user_steps(parent_conv_id)
+for _st in list(init_user_steps or []) + list(disk_init_steps or []):
+    _txt = _st.get("text") if isinstance(_st, dict) else getattr(_st, "text", None)
+    if _txt is None:
+        _txt = _st.get("content") if isinstance(_st, dict) else getattr(_st, "content", None)
+    _clean = arena_core._clean_user_step_text(_txt)
+    if _clean:
+        _n = arena_core.normalize_text(_clean)
+        if _n and _n not in seen_user_inputs:
+            seen_user_inputs.add(_n)
+            initial_user_inputs.append(_clean)
+
+live_followups = []
+
+# Strictly detect studios on raw_task FIRST -> zero Studio Pollution from analogies
+studio_blend = arena_core.detect_and_blend_studios(
+    task=raw_task,
+    work_dir=cwd,
+    profiles_data=profiles_data,
+    enabled_mcp_names=enabled_mcp_names,
+    explicit_studios=requested_studios,
+    workspace_facts=workspace_facts,
+)
+active_studios = studio_blend["active_studios"]
+is_visual_studio = bool(set(active_studios) & arena_core.VISUAL_STUDIO_IDS)
+is_video_studio = "video_motion" in set(active_studios)
+
+filtered_skills_index = arena_core.filter_skills_index_for_studios(
+    skills_index_text, studio_blend, task_text=raw_task, max_entries=44
+)
+past_lessons = arena_core.load_memory_lessons(active_studios=active_studios, max_chars=3500)
+studio_rules_brief = arena_core.format_studio_rules_brief(studio_blend)
+studio_rules_text = arena_core.render_studio_rules_text(studio_rules_brief)
+champion_rules_brief = arena_core.format_studio_rules_brief(studio_blend, keyframes_first=is_video_studio)
+studio_rules_compact = arena_core.render_studio_rules_text(champion_rules_brief, compact=True)
+curated_vocab_md = arena_core.format_curated_vocabulary_markdown(studio_blend)
+benchmark_rubric_brief = arena_core.format_benchmark_rubric_compact(studio_blend)
+benchmark_rubric_md = arena_core.format_benchmark_rubric_markdown(benchmark_rubric_brief)
+downstream_raw_task = arena_core.compact_raw_request_for_downstream(raw_task, max_chars=2400)
+
+# Instant Goal & Fast-Start preplanned tracks parsing
+arg_goal_title = arena_core.sanitize_goal_field(args.get("goal_title"), max_chars=96)
+arg_goal_subtitle = arena_core.sanitize_goal_field(args.get("goal_subtitle"), max_chars=140)
+preplanned_tracks = arena_core.normalize_preplanned_tracks(args.get("tracks"))
+fast_start_enabled = len(preplanned_tracks) >= 2
+auto_sharpen = bool(args.get("auto_sharpen", True))
+sharpen_check = arena_core.is_request_already_sharpened(
+    raw_task, sharpened_task=args.get("sharpened_task", ""), must_haves=args.get("must_haves"),
+    verification_checks=args.get("verification_checks"), tracks=preplanned_tracks,
+) if fast_start_enabled else {"sharpened": False, "reason": "no_fast_start"}
+fast_start_needs_sharpen = bool(fast_start_enabled and auto_sharpen and not (sharpen_check or {}).get("sharpened"))
+run_stage1_director = (not fast_start_enabled) or fast_start_needs_sharpen
+
+# Zero-tier Adaptive FoxSwarm planner (accepts explicit `agents`/`competitors` with NO hard upper cap)
+explicit_agents_arg = args.get("agents", args.get("competitors"))
+effective_explicit_agents = len(preplanned_tracks) if fast_start_enabled else explicit_agents_arg
+if requested_profile in ("fast", "studio", "marathon") and effective_explicit_agents is None:
+    preset = arena_core.resolve_speed_profile(raw_task, studio_blend, requested_profile)
+    preset.setdefault("explicit_agent_count", None)
+    preset.setdefault("allow_director_scaling", False)
+    preset.setdefault("max_wall_minutes", None)
+else:
+    preset = arena_core.plan_adaptive_swarm(raw_task, studio_blend, explicit_agents=effective_explicit_agents)
+
+profile_name = preset["profile"]
+allow_director_scaling = bool(preset.get("allow_director_scaling", True)) and effective_explicit_agents is None
+run_t0 = time.monotonic()
+
+default_competitors = int(preset["competitors"])
+competitors_count = (
+    len(preplanned_tracks)
+    if fast_start_enabled
+    else (max(2, int(explicit_agents_arg)) if explicit_agents_arg is not None else max(2, default_competitors))
+)
+max_rounds = max(1, int(preset["max_rounds"] if args.get("max_rounds") is None else args["max_rounds"]))
+target_score = int(args.get("target_score", preset["target_score"]))
+judges_count = max(1, int(preset["judges_count"] if args.get("judges_count") is None else args["judges_count"]))
+enable_grounding = arena_core.resolve_grounding_enabled(
+    preset["enable_grounding"],
+    explicit_enable_grounding=args.get("enable_grounding"),
+    skip_grounding=args.get("skip_grounding", "auto"),
+    fast_start_enabled=fast_start_enabled and not fast_start_needs_sharpen,
+)
+_raw_wall = args.get("max_wall_minutes", preset.get("max_wall_minutes", None))
+try:
+    _w = float(_raw_wall) if (_raw_wall is not None and str(_raw_wall).strip() != "") else None
+    max_wall_minutes = _w if (_w is not None and _w > 0.0) else None
+except (TypeError, ValueError):
+    max_wall_minutes = None
+
+agent_stall_timeout_override = args.get("agent_stall_timeout_s")
+agent_hard_timeout_override = args.get("agent_hard_timeout_s")
+agent_watchdog_poll_override = args.get("agent_watchdog_poll_s")
+recover_on_stall = bool(args.get("recover_on_stall", True))
+
+model_tier = args.get("model", "inherit")
+devil_model = args.get("devil_model", model_tier)
+grounding_model = args.get("grounding_model", preset["grounding_model"])
+
+apply_to_workspace = bool(args.get("apply_to_workspace", False))
+workspace_mode = args.get("workspace_mode", "inherit")
+if workspace_mode not in ("inherit", "branch", "share"):
+    workspace_mode = "inherit"
+
+git_safety = bool(args.get("git_safety", True))
+backup_safety = bool(args.get("backup_safety", True))
+save_memory = bool(args.get("save_memory", True))
+requires_concrete_proof = bool(args.get("requires_concrete_proof", apply_to_workspace))
+require_visual_proof = bool(args.get("require_visual_proof", apply_to_workspace and is_visual_studio))
+_raw_visual_ab = args.get("visual_ab", "auto")
+if isinstance(_raw_visual_ab, bool):
+    enable_visual_ab = _raw_visual_ab
+else:
+    enable_visual_ab = bool(
+        apply_to_workspace
+        and is_visual_studio
+        and arena_core.is_greenfield_visual_task(raw_task, cwd)
+    )
+strict_world_benchmark = bool(args.get("strict_world_benchmark", True))
+checkpoint_enabled = bool(args.get("checkpoint_enabled", True))
+resume_run_id = args.get("resume_run_id") or None
+requested_wave_size = args.get("wave_size")
+custom_angles = args.get("angles") or []
+
+heavy_local = apply_to_workspace and workspace_mode in ("branch", "share")
+wave_size = arena_core.compute_optimal_wave_size(
+    competitors_count,
+    heavy_local,
+    free_ram_gb,
+    override=requested_wave_size,
+    studio_ram_profile=studio_blend["studio_ram_profile"],
+)
+
+# Compact reusable Swarm-grade context block shared across ALL downstream agents
+installed_skill_names = arena_core.extract_installed_skill_names(workspace_facts, skills_index_text)
+available_binaries = arena_core.detect_available_local_binaries()
+local_runtimes = arena_core.detect_local_runtime_paths()
+local_runtimes_line = arena_core.format_local_runtimes_line(
+    local_runtimes,
+    include_media=bool(is_video_studio or "audio" in raw_task.lower()),
+)
+repo_accel = arena_core.detect_large_repo_and_accelerators(cwd, installed_skill_names, enabled_mcp_names)
+
+_ws_sig_line = ", ".join(workspace_signals[:6]) if workspace_signals else "Standard directory"
+_conv_compact = (
+    arena_core.truncate_clean_boundary(arena_core._strip_raw_md_symbols(conversation_context), 600)
+    if conversation_context
+    else ""
+)
+worker_workspace_block = (
+    "Workspace Context\n"
+    f"- Active workspace (cwd): {cwd}\n"
+    f"- Workspace signals: {_ws_sig_line}\n"
+    + (f"- {local_runtimes_line}\n" if local_runtimes_line else "")
+    + (f"\n{repo_accel['context_block'].strip()}\n" if repo_accel.get("context_block") else "")
+)
+shared_context_block = (
+    worker_workspace_block
+    + (f"\nRecent Conversation Context\n{_conv_compact}\n" if _conv_compact else "")
+)
+
+
+# ---------------------------------------------------------------------------
+# CHECKPOINT, LIVE STREAMING & IMMUTABLE PRE-RUN GIT BASELINE INIT
+# ---------------------------------------------------------------------------
+state = {}
+if resume_run_id:
+    state = arena_core.load_checkpoint(resume_run_id, runs_dir=runs_dir)
+    run_id = resume_run_id
+else:
+    run_id = arena_core.create_run_id(raw_task)
+
+_agent_seq = 0
+
+
+def emit_live(event_type, payload=None):
+    arena_core.append_live_event(run_id, event_type, payload=payload, runs_dir=runs_dir)
+
+
+def next_agent_key(stage_id):
+    global _agent_seq
+    _agent_seq += 1
+    return f"{stage_id}_{_agent_seq}"
+
+
+async def poll_live_followups(target_stage_id):
+    """Poll trajectory() + parent transcript.jsonl best-effort for live mid-run user steering."""
+    combined_steps = []
+    if bool(args.get("use_trajectory", True)):
+        try:
+            traj_u = await trajectory(types=["USER_INPUT"], last=20)
+            if traj_u:
+                combined_steps.extend(traj_u)
+        except Exception:
+            pass
+    try:
+        disk_u = arena_core.read_parent_transcript_user_steps(parent_conv_id)
+        if disk_u:
+            combined_steps.extend(disk_u)
+    except Exception:
+        pass
+
+    new_msgs = arena_core.extract_new_followups(combined_steps, seen_user_inputs)
+    if new_msgs:
+        for msg in new_msgs:
+            norm = arena_core.normalize_text(msg)
+            if norm:
+                seen_user_inputs.add(norm)
+            live_followups.append(msg)
+        emit_live(
+            "followup_injected",
+            {
+                "stage_id": target_stage_id,
+                "messages": new_msgs,
+                "count": len(new_msgs),
+                "author_role": "User",
+            },
+        )
+        log(f"[STEERING] Injected {len(new_msgs)} live user follow-up(s) before {target_stage_id}.")
+    return arena_core.format_live_followup_block(live_followups)
+
+
+# ---------------------------------------------------------------------------
+# RESILIENT AGENT WRAPPERS (ACTIVE ANTI-HANG WATCHDOG + RECOVERY) WITH LIVE EVENTS
+# ---------------------------------------------------------------------------
+async def await_with_stall_watchdog(
+    awaitable_obj,
+    phase_name,
+    role,
+    tag_agent_key,
+    *,
+    get_conv_id=None,
+    stall_timeout_s=None,
+    hard_timeout_s=None,
+    poll_interval_s=None,
+):
+    """Await an agent while polling its transcript progress; cancel cleanly on stall or hard timeout."""
+    bounds = arena_core.resolve_agent_timeouts(
+        phase_name,
+        active_studios=active_studios,
+        stall_override=stall_timeout_s if stall_timeout_s is not None else agent_stall_timeout_override,
+        hard_override=hard_timeout_s if hard_timeout_s is not None else agent_hard_timeout_override,
+        poll_override=poll_interval_s if poll_interval_s is not None else agent_watchdog_poll_override,
+    )
+    stall_lim = bounds["stall_timeout_s"]
+    hard_lim = bounds["hard_timeout_s"]
+    poll_s = bounds["poll_interval_s"]
+
+    task = asyncio.ensure_future(awaitable_obj)
+    start_mono = time.monotonic()
+    last_progress_mono = start_mono
+    transcript_path = None
+    last_sig = None
+
+    try:
+        while not task.done():
+            done_set, _ = await asyncio.wait({task}, timeout=poll_s)
+            if done_set:
+                break
+            now = time.monotonic()
+            elapsed = now - start_mono
+            if transcript_path is None:
+                cid = get_conv_id() if callable(get_conv_id) else None
+                transcript_path = arena_core.find_agent_transcript_file(
+                    run_id,
+                    tag_agent_key,
+                    conv_id=cid,
+                )
+            if transcript_path is not None:
+                sig = arena_core.read_transcript_progress_signature(transcript_path)
+                if sig is not None and sig != last_sig:
+                    last_sig = sig
+                    last_progress_mono = now
+            idle = now - last_progress_mono
+            if elapsed >= hard_lim:
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                raise arena_core.AgentStallError(
+                    f"Agent '{role}' exceeded hard timeout of {hard_lim:.1f}s (elapsed {elapsed:.1f}s).",
+                    kind="hard_timeout",
+                    elapsed_s=elapsed,
+                    idle_s=idle,
+                )
+            if idle >= stall_lim:
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                raise arena_core.AgentStallError(
+                    f"Agent '{role}' stalled silently with zero progress for {idle:.1f}s (limit {stall_lim:.1f}s).",
+                    kind="stall",
+                    elapsed_s=elapsed,
+                    idle_s=idle,
+                )
+        return task.result()
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        raise
+
+
+async def safe_run_agent(
+    phase_name,
+    prompt,
+    schema,
+    role,
+    workspace="inherit",
+    model=None,
+    retries=0,
+    detail_fr="",
+    studio_id="",
+    type_name="self",
+    transient_retries=2,
+):
+    chosen_model = model or model_tier
+    chosen_type = arena_core.resolve_worker_type_name(
+        phase_name,
+        requested_type=type_name,
+        requires_write=(workspace != "inherit"),
+    )
+    attempts = max(1, int(retries) + 1)
+    max_transient = max(0, int(transient_retries))
+    agent_key = next_agent_key(phase_name)
+    active_workspace = workspace
+    emit_live(
+        "agent_started",
+        {
+            "agent_key": agent_key,
+            "stage_id": phase_name,
+            "role": role,
+            "model": chosen_model,
+            "type_name": chosen_type,
+            "workspace": active_workspace,
+            "studio_id": studio_id,
+            "detail_fr": detail_fr or f"Starting {role}",
+        },
+    )
+    last_err = ""
+    active_tag_key = agent_key
+    tagged_prompt = arena_core.attach_arena_tag(prompt, run_id, active_tag_key)
+    active_prompt = tagged_prompt
+    active_type = chosen_type
+    omit_type_kw = False
+    fallback_used = False
+    workspace_fallback_used = False
+    stall_recovery_attempt = 0
+    was_stalled = False
+    attempt = 0
+    transient_attempt = 0
+    base_bounds = arena_core.resolve_agent_timeouts(
+        phase_name,
+        active_studios=active_studios,
+        stall_override=agent_stall_timeout_override,
+        hard_override=agent_hard_timeout_override,
+        poll_override=agent_watchdog_poll_override,
+    )
+    cur_stall_lim = base_bounds["stall_timeout_s"]
+    cur_hard_lim = base_bounds["hard_timeout_s"]
+    while attempt < attempts:
+        t0 = time.monotonic()
+        a = None
+        try:
+            if omit_type_kw:
+                a = agent(active_prompt, schema=schema, role=role, workspace=active_workspace, model=chosen_model)
+            else:
+                a = agent(
+                    active_prompt,
+                    schema=schema,
+                    role=role,
+                    type_name=active_type,
+                    workspace=active_workspace,
+                    model=chosen_model,
+                )
+            val = await await_with_stall_watchdog(
+                a,
+                phase_name,
+                role,
+                active_tag_key,
+                get_conv_id=lambda _a=a: getattr(_a, "conversation_id", None),
+                stall_timeout_s=cur_stall_lim,
+                hard_timeout_s=cur_hard_lim,
+            )
+            dur = round(time.monotonic() - t0, 2)
+            conv_id = getattr(a, "conversation_id", None)
+            telemetry.record(
+                phase_name=phase_name,
+                role=role,
+                model=chosen_model,
+                duration_s=dur,
+                ok=True,
+                retries=attempt + transient_attempt + stall_recovery_attempt,
+                conversation_id=conv_id,
+                type_name=active_type,
+            )
+            summary_fr = ""
+            if isinstance(val, dict):
+                summary_fr = arena_core.truncate_clean_boundary(
+                    str(
+                        val.get("verdict_summary")
+                        or val.get("verdict_fr")
+                        or val.get("summary")
+                        or val.get("verdict")
+                        or val.get("visual_rationale_fr")
+                        or val.get("sharpened_task")
+                        or ""
+                    ),
+                    220,
+                )
+            judge_partial = None
+            if isinstance(val, dict) and val.get("score") is not None and ("judge" in phase_name.lower() or "judge" in role.lower()):
+                try:
+                    judge_partial = {
+                        "judge": str(val.get("judge") or role),
+                        "score": int(val.get("score")),
+                        "score_engineering": val.get("score_engineering"),
+                        "score_design": val.get("score_design"),
+                        "score_polish": val.get("score_polish"),
+                        "verdict": str(val.get("verdict") or ""),
+                        "verdict_summary": arena_core.truncate_clean_boundary(
+                            str(val.get("verdict_summary") or val.get("verdict_fr") or ""), 240
+                        ),
+                        "blocking_issues": list(val.get("blocking_issues") or []),
+                        "minor_polish_issues": list(val.get("minor_polish_issues") or []),
+                        "strengths": list(val.get("strengths") or val.get("points_forts_fr") or []),
+                        "conversation_id": conv_id,
+                    }
+                except (TypeError, ValueError):
+                    judge_partial = None
+            emit_live(
+                "agent_finished",
+                {
+                    "agent_key": agent_key,
+                    "stage_id": phase_name,
+                    "role": role,
+                    "model": chosen_model,
+                    "type_name": active_type,
+                    "workspace": active_workspace,
+                    "workspace_fallback": workspace_fallback_used,
+                    "studio_id": studio_id,
+                    "ok": True,
+                    "duration_s": dur,
+                    "conversation_id": conv_id,
+                    "summary_fr": summary_fr,
+                    **(
+                        {
+                            "recovered_from_stall": True,
+                            "stall_recovery_attempts": stall_recovery_attempt,
+                        }
+                        if stall_recovery_attempt > 0
+                        else {}
+                    ),
+                    **({"judge_partial": judge_partial} if judge_partial else {}),
+                },
+            )
+            return {
+                "ok": True,
+                "label": role,
+                "value": val,
+                "conversation_id": conv_id,
+                "type_name": active_type,
+                "workspace_used": active_workspace,
+                "workspace_fallback": workspace_fallback_used,
+                "recovered_from_stall": stall_recovery_attempt > 0,
+            }
+        except arena_core.AgentStallError as exc:
+            last_err = str(exc)
+            was_stalled = True
+            dur = round(time.monotonic() - t0, 2)
+            conv_id = getattr(a, "conversation_id", None) if a is not None else None
+            telemetry.record(
+                phase_name=phase_name,
+                role=role,
+                model=chosen_model,
+                duration_s=dur,
+                ok=False,
+                retries=attempt + transient_attempt + stall_recovery_attempt,
+                conversation_id=conv_id,
+                error=last_err,
+                type_name=active_type,
+                stalled=True,
+            )
+            emit_live(
+                "agent_stalled",
+                {
+                    "agent_key": agent_key,
+                    "stage_id": phase_name,
+                    "role": role,
+                    "kind": exc.kind,
+                    "elapsed_s": exc.elapsed_s,
+                    "idle_s": exc.idle_s,
+                    "stall_timeout_s": cur_stall_lim,
+                    "hard_timeout_s": cur_hard_lim,
+                    "recovery_attempt": stall_recovery_attempt + 1 if (recover_on_stall and stall_recovery_attempt < 1) else 0,
+                },
+            )
+            if recover_on_stall and stall_recovery_attempt < 1:
+                stall_recovery_attempt += 1
+                active_tag_key = f"{agent_key}_rec{stall_recovery_attempt}"
+                cur_stall_lim = round(max(0.05, cur_stall_lim * 0.75), 3)
+                cur_hard_lim = round(max(cur_stall_lim, cur_hard_lim * 0.75), 3)
+                log(
+                    f"[ANTI-HANG] Agent '{role}' stopped after {exc.kind} ({dur:.1f}s); "
+                    "launching 1 focused recovery attempt with bounded timeouts."
+                )
+                active_prompt = arena_core.attach_arena_tag(
+                    "Recovery Mode: The prior attempt froze silently without completing. "
+                    "Skip redundant exploration, execute ONLY your core assignment directly, put strict bounded timeouts "
+                    "on every shell command or probe, and call finish promptly.\n\n"
+                    f"{prompt}",
+                    run_id,
+                    active_tag_key,
+                )
+                continue
+            log(f"[ANTI-HANG] Agent '{role}' timed out ({exc.kind}); releasing peer wave and handing off to fallback.")
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            dur = round(time.monotonic() - t0, 2)
+            conv_id = getattr(a, "conversation_id", None) if a is not None else None
+            telemetry.record(
+                phase_name=phase_name,
+                role=role,
+                model=chosen_model,
+                duration_s=dur,
+                ok=False,
+                retries=attempt + transient_attempt + stall_recovery_attempt,
+                conversation_id=conv_id,
+                error=last_err,
+                type_name=active_type,
+            )
+            if active_type != "self" and not fallback_used and arena_core.is_unsupported_agent_type_error(exc):
+                fallback_used = True
+                omit_type_kw = isinstance(exc, TypeError) and "type_name" in last_err.lower()
+                log(f"[ROUTING-FALLBACK] Agent '{role}' unavailable as '{active_type}'; retrying once as 'self'.")
+                active_type = "self"
+                continue
+            if active_workspace != "inherit" and not workspace_fallback_used and arena_core.is_workspace_share_error(exc):
+                workspace_fallback_used = True
+                log(
+                    f"[WORKSPACE-FALLBACK] Agent '{role}' failed with workspace='{active_workspace}'; "
+                    "retrying once with workspace='inherit'."
+                )
+                active_workspace = "inherit"
+                active_prompt = arena_core.attach_arena_tag(
+                    "Workspace fallback: Isolated share workspace is unavailable; running on inherit. "
+                    "Do NOT edit shared workspace files directly; return exact unified diff patches and test plan in solution.\n\n"
+                    f"{prompt}",
+                    run_id,
+                    active_tag_key,
+                )
+                continue
+            if arena_core.is_transient_transport_error(exc) and transient_attempt < max_transient:
+                backoff_s = 2.0 * (2 ** transient_attempt)
+                transient_attempt += 1
+                log(
+                    f"[AUTO-RETRY] Agent '{role}' hit transient transport error; "
+                    f"retrying in {int(backoff_s)}s (attempt {transient_attempt}/{max_transient})."
+                )
+                await asyncio.sleep(backoff_s)
+                continue
+            attempt += 1
+    emit_live(
+        "agent_finished",
+        {
+            "agent_key": agent_key,
+            "stage_id": phase_name,
+            "role": role,
+            "model": chosen_model,
+            "type_name": active_type,
+            "workspace": active_workspace,
+            "workspace_fallback": workspace_fallback_used,
+            "studio_id": studio_id,
+            "ok": False,
+            "stalled": was_stalled,
+            "duration_s": 0.0,
+            "conversation_id": None,
+            "error": last_err[:220],
+        },
+    )
+    log(f"[ANTI-CRASH] Agent '{role}' skipped: {arena_core.strip_long_dashes(last_err)[:160]}")
+    return {
+        "ok": False,
+        "label": role,
+        "stalled": was_stalled,
+        "timed_out": was_stalled,
+        "error": last_err[:300],
+        "workspace_used": active_workspace,
+        "workspace_fallback": workspace_fallback_used,
+    }
+
+
+async def safe_call_stateful_agent(
+    handle,
+    phase_name,
+    turn_prompt,
+    schema,
+    role,
+    model_label,
+    detail_fr="",
+):
+    agent_key = next_agent_key(phase_name)
+    emit_live(
+        "agent_started",
+        {
+            "agent_key": agent_key,
+            "stage_id": phase_name,
+            "role": role,
+            "model": model_label,
+            "detail_fr": detail_fr or f"Auditing with {role}",
+        },
+    )
+    t0 = time.monotonic()
+    tagged_turn = arena_core.attach_arena_tag(turn_prompt, run_id, agent_key)
+    try:
+        val = await await_with_stall_watchdog(
+            handle(tagged_turn, schema),
+            phase_name,
+            role,
+            agent_key,
+            get_conv_id=lambda: getattr(handle, "conversation_id", None),
+        )
+        dur = round(time.monotonic() - t0, 2)
+        conv_id = getattr(handle, "conversation_id", None)
+        telemetry.record(
+            phase_name=phase_name,
+            role=role,
+            model=model_label,
+            duration_s=dur,
+            ok=True,
+            retries=0,
+            conversation_id=conv_id,
+        )
+        summary_fr = (
+            arena_core.truncate_clean_boundary(
+                str(val.get("verdict_summary") or val.get("verdict_fr") or val.get("verdict") or ""), 220
+            )
+            if isinstance(val, dict)
+            else ""
+        )
+        emit_live(
+            "agent_finished",
+            {
+                "agent_key": agent_key,
+                "stage_id": phase_name,
+                "role": role,
+                "model": model_label,
+                "ok": True,
+                "duration_s": dur,
+                "conversation_id": conv_id,
+                "summary_fr": summary_fr,
+            },
+        )
+        return {"ok": True, "label": role, "value": val, "conversation_id": conv_id}
+    except arena_core.AgentStallError as exc:
+        err = str(exc)
+        dur = round(time.monotonic() - t0, 2)
+        conv_id = getattr(handle, "conversation_id", None)
+        telemetry.record(
+            phase_name=phase_name,
+            role=role,
+            model=model_label,
+            duration_s=dur,
+            ok=False,
+            retries=0,
+            conversation_id=conv_id,
+            error=err,
+            stalled=True,
+        )
+        emit_live(
+            "agent_stalled",
+            {
+                "agent_key": agent_key,
+                "stage_id": phase_name,
+                "role": role,
+                "kind": exc.kind,
+                "elapsed_s": exc.elapsed_s,
+                "idle_s": exc.idle_s,
+                "recovery_attempt": 0,
+            },
+        )
+        emit_live(
+            "agent_finished",
+            {
+                "agent_key": agent_key,
+                "stage_id": phase_name,
+                "role": role,
+                "model": model_label,
+                "ok": False,
+                "stalled": True,
+                "duration_s": dur,
+                "conversation_id": conv_id,
+                "error": err[:220],
+            },
+        )
+        log(f"[ANTI-HANG] Stateful agent '{role}' timed out ({exc.kind}); continuing with remaining judges.")
+        return {"ok": False, "label": role, "stalled": True, "timed_out": True, "error": err[:300]}
+    except Exception as exc:
+        err = str(exc)
+        dur = round(time.monotonic() - t0, 2)
+        conv_id = getattr(handle, "conversation_id", None)
+        telemetry.record(
+            phase_name=phase_name,
+            role=role,
+            model=model_label,
+            duration_s=dur,
+            ok=False,
+            retries=0,
+            conversation_id=conv_id,
+            error=err,
+        )
+        emit_live(
+            "agent_finished",
+            {
+                "agent_key": agent_key,
+                "stage_id": phase_name,
+                "role": role,
+                "model": model_label,
+                "ok": False,
+                "duration_s": dur,
+                "conversation_id": conv_id,
+                "error": err[:220],
+            },
+        )
+        log(f"[ANTI-CRASH] Stateful agent '{role}' skipped: {arena_core.strip_long_dashes(err)[:160]}")
+        return {"ok": False, "label": role, "error": err[:300]}
+
+
+def persist_state(run_id, state_dict):
+    if not checkpoint_enabled:
+        return None
+    try:
+        return arena_core.save_checkpoint(run_id, state_dict, runs_dir=runs_dir, max_runs=20)
+    except Exception:
+        return None
+
+
+def _deliverable_text(candidate):
+    if not isinstance(candidate, dict):
+        return str(candidate or "")
+    return f"{candidate.get('summary', '')}\n{candidate.get('deliverable', '')}"
+
+
+git_enabled = apply_to_workspace and git_safety and arena_core.is_git_repo(cwd)
+requested_execution_mode = str(args.get("execution_mode", "auto") or "auto").strip().lower()
+if requested_execution_mode not in ("auto", "compete", "parallel_builders"):
+    requested_execution_mode = "auto"
+fast_start_pack = (
+    arena_core.build_fast_start_director_pack(
+        raw_task=raw_task,
+        goal_title=arg_goal_title,
+        goal_subtitle=arg_goal_subtitle,
+        tracks=preplanned_tracks,
+        sharpened_task=args.get("sharpened_task", ""),
+        must_haves=args.get("must_haves"),
+        verification_checks=args.get("verification_checks"),
+        look_dev=args.get("look_dev", ""),
+        shared_contracts=args.get("shared_contracts"),
+        studio_blend=studio_blend,
+        execution_mode=requested_execution_mode,
+    )
+    if fast_start_enabled
+    else None
+)
+exec_plan = arena_core.resolve_execution_mode(
+    raw_task,
+    studio_blend,
+    apply_to_workspace,
+    competitors_count,
+    git_enabled=git_enabled,
+    requested_mode=requested_execution_mode,
+    director_mode=fast_start_pack.get("execution_mode") if fast_start_pack else None,
+)
+execution_mode = exec_plan["mode"]
+git_root = arena_core.get_git_root(cwd) if git_enabled else None
+temp_git_dir = tempfile.mkdtemp(prefix="arena_git_") if git_enabled else None
+temp_git_index = os.path.join(temp_git_dir, "index") if temp_git_dir else None
+pre_run_git_tree = None
+pre_run_git_files = set()
+best_git_tree = None
+best_git_files = set()
+pre_run_nongit_backup = []
+best_nongit_backup = []
+tech_judge_handle = None
+effective_goal_title = arg_goal_title
+effective_goal_subtitle = arg_goal_subtitle
+
+try:
+    if git_enabled:
+        pre_run_git_tree, pre_run_git_files = arena_core.snapshot_git_tree(git_root, temp_git_index)
+        best_git_tree, best_git_files = pre_run_git_tree, set(pre_run_git_files)
+
+    # Emit run_started + latest_run.json immediately for FoxSwarm UI
+    emit_live(
+        "run_started",
+        {
+            "engine_version": "foxswarm-1.0-adaptive",
+            "parent_conversation_id": parent_conv_id,
+            "max_wall_minutes": max_wall_minutes,
+            "raw_task": raw_task,
+            "profile": profile_name,
+            "estimated_min": preset.get("estimated_min", "adaptive"),
+            "active_studios": active_studios,
+            "active_studio_names": studio_blend["active_studio_names"],
+            "is_hybrid": studio_blend["is_hybrid"],
+            "free_ram_gb": free_ram_gb,
+            "competitors_requested": competitors_count,
+            "wave_size": wave_size,
+            "judges_count": judges_count,
+            "max_rounds": max_rounds,
+            "target_score": target_score,
+            "git_enabled": git_enabled,
+            "execution_mode": execution_mode,
+            "execution_mode_reason": exec_plan["reason"],
+            "effective_workspace": exec_plan["effective_workspace"],
+            "require_visual_proof": require_visual_proof,
+            "visual_ab_enabled": enable_visual_ab,
+            "fast_start": fast_start_enabled,
+            "fast_start_sharpen_fallback": fast_start_needs_sharpen,
+            "workspace_cwd": cwd,
+            **({"goal_title": arg_goal_title} if arg_goal_title else {}),
+            **({"goal_subtitle": arg_goal_subtitle} if arg_goal_subtitle else {}),
+        },
+    )
+    arena_core.update_latest_run_pointer(
+        run_id,
+        "running",
+        raw_task=raw_task,
+        extra={
+            "profile": profile_name,
+            "active_studios": active_studios,
+            "execution_mode": execution_mode,
+            "fast_start": fast_start_enabled,
+            **({"goal_title": arg_goal_title} if arg_goal_title else {}),
+            **({"goal_subtitle": arg_goal_subtitle} if arg_goal_subtitle else {}),
+        },
+        runs_dir=runs_dir,
+    )
+
+    # -----------------------------------------------------------------------
+    # STAGE 1: FAST-START BYPASS OR PARALLEL CREATIVE DIRECTOR + GROUNDING
+    # -----------------------------------------------------------------------
+    _bypass_s1 = fast_start_enabled and not fast_start_needs_sharpen
+    if run_stage1_director or enable_grounding:
+        phase(
+            "1. Reference Grounding (Fast-Start Director Bypass)"
+            if _bypass_s1
+            else "1. Creative & Technical Director (Reframe + Sharpen + Dynamic Squad)"
+        )
+        emit_live(
+            "phase_started",
+            {
+                "stage_id": "stage_1",
+                "stage_label": "Reference Grounding (Fast-Start)" if _bypass_s1 else "Creative Director & Grounding",
+                "progress_pct": 12,
+                "detail_fr": (
+                    "Gathering live references while bypassing Stage 1 Creative Director"
+                    if _bypass_s1
+                    else "Reframing brief, selecting installed skills, and sizing the parallel squad"
+                ),
+            },
+        )
+    log(
+        f"FoxSwarm v1.0 [{run_id}] | mode={profile_name} | fast_start={fast_start_enabled} | "
+        f"studios={active_studios} ({studio_blend['selection_mode']}) | "
+        f"initial_agents={competitors_count} (director_scaling={allow_director_scaling}) | "
+        f"{judges_count} judge(s), max {max_rounds} round(s), target {target_score}/100 | "
+        f"RAM free={free_ram_gb} GB | git={git_enabled} | visual={require_visual_proof} | ab={enable_visual_ab}"
+    )
+
+    director_schema = {
+        "type": "object",
+        "properties": {
+            "goal_title": {"type": "string"},
+            "goal_subtitle": {"type": "string"},
+            "sharpened_task": {"type": "string"},
+            "expert_terms_and_analogies": {"type": "array", "items": {"type": "string"}},
+            "look_dev_and_anti_slop": {"type": "string"},
+            "skills_playbook": {"type": "string"},
+            "selected_skills": {"type": "array", "items": {"type": "string"}},
+            "selected_mcp_servers": {"type": "array", "items": {"type": "string"}},
+            "must_haves": {"type": "array", "items": {"type": "string"}},
+            "verification_checks": {"type": "array", "items": {"type": "string"}},
+            "execution_mode": {"type": "string", "enum": ["compete", "parallel_builders"]},
+            "shared_contracts": {"type": "array", "items": {"type": "string"}},
+            "angles": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "strategy": {"type": "string"},
+                        "owned_scope": {"type": "string"},
+                        "do_not_touch": {"type": "string"},
+                        "deliverable_contract": {"type": "string"},
+                    },
+                    "required": ["name", "strategy"],
+                },
+            },
+        },
+        "required": [
+            "sharpened_task",
+            "expert_terms_and_analogies",
+            "look_dev_and_anti_slop",
+            "skills_playbook",
+            "selected_skills",
+            "selected_mcp_servers",
+            "must_haves",
+            "verification_checks",
+            "angles",
+        ],
+    }
+
+    grounding_schema = {
+        "type": "object",
+        "properties": {
+            "studio_id": {"type": "string"},
+            "grounding_verified": {"type": "boolean"},
+            "verified_references": {"type": "array", "items": {"type": "string"}},
+            "extracted_specs": {"type": "array", "items": {"type": "string"}},
+            "banned_cliches": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["studio_id", "grounding_verified", "verified_references", "extracted_specs", "banned_cliches"],
+    }
+
+    if state.get("director_pack") and state.get("grounding_dossier") is not None:
+        director_pack = state["director_pack"]
+        grounding_dossier = state["grounding_dossier"]
+        effective_goal_title, effective_goal_subtitle, _ = arena_core.resolve_goal_update_payload(
+            arg_goal_title, arg_goal_subtitle, director_pack
+        )
+        log("Stage 1 resumed from checkpoint.")
+    else:
+        if auto_sharpen:
+            sharpen_rule = (
+                "Apply REAL Reframe + Sharpen BEFORE writing `sharpened_task`:\n"
+                "  - Reframe: identify 6 to 8 exact expert domain terms and 1 to 2 neighboring-field "
+                "techniques (noting where the analogy breaks) that materially upgrade what gets built; "
+                "record them in `expert_terms_and_analogies`.\n"
+                "  - Sharpen (deeper, NOT bigger): explicitly integrate (1) what a world-class pro does here "
+                "unasked, (2) the rawest source material to start from, (3) exact local methods/tools/MCPs to use, "
+                "and (4) external objective proof of correctness (rendered PNGs, exit-0 tests, probes). Prototype "
+                "choices an experiment can settle; never invent or break explicit constraints from RAW USER REQUEST."
+            )
+        else:
+            sharpen_rule = "Keep RAW USER REQUEST verbatim in `sharpened_task` and list core terms in `expert_terms_and_analogies`."
+
+        angles_hint = f"\nRequested angles: {', '.join(str(x) for x in custom_angles)}" if custom_angles else ""
+        conv_block = f"\nRECENT CONVERSATION CONTEXT:\n{conversation_context}\n" if conversation_context else ""
+        scaling_rule = (
+            f"4. Dynamically choose the exact optimal number of parallel specialists/tracks in `angles` "
+            f"(no artificial ceiling: use 2-3 for a focused fix, 4-6 for a feature/UI, or 8-20+ when a "
+            f"multi-module project genuinely benefits from dedicated parallel specialists; baseline hint: {competitors_count}){angles_hint}."
+            if allow_director_scaling
+            else f"4. Design exactly {competitors_count} radically distinct competing tracks/specialists in `angles`{angles_hint}."
+        )
+        preplanned_hint_block = ""
+        if fast_start_needs_sharpen and preplanned_tracks:
+            scaling_rule = f"4. Enrich all {competitors_count} preplanned tracks in `angles`: keep explicit owned_scope/do_not_touch and sharpen strategy + deliverable_contract{angles_hint}."
+            preplanned_hint_block = "\nPreplanned Tracks\n" + arena_core.format_markdown_bullets([f"{t['name']}: {t['strategy']}" + (f" ({t['owned_scope']})" if t.get("owned_scope") else "") for t in preplanned_tracks]) + "\n"
+
+        _skills_idx_plain = arena_core._strip_raw_md_symbols(filtered_skills_index) if filtered_skills_index else "- (none installed yet; rely on built-in studio rubrics)"
+        _past_lessons_plain = arena_core._strip_raw_md_symbols(past_lessons) if past_lessons else "- (none)"
+        director_prompt = f"""Role: Creative & Technical Director (FoxSwarm)
+
+Execute fast, surgical, world-class scoping in ONE focused turn.
+
+User Request
+{raw_task}
+{conv_block}{preplanned_hint_block}
+Detected Environment
+- Active studios: {', '.join(active_studios)} ({', '.join(studio_blend['active_studio_names'])})
+- Workspace (cwd): {cwd}
+- Workspace signals: {_ws_sig_line}
+- Execution mode context: requested={requested_execution_mode}, preliminary={execution_mode}, apply_to_workspace={apply_to_workspace}, git_enabled={git_enabled}
+{repo_accel["context_block"] if repo_accel.get("context_block") else ""}
+Recommended Studio Skills
+Read ONLY the 2 to 4 highest-impact SKILL.md files under {arena_core.SKILLS_ROOT} if present:
+{arena_core.format_markdown_bullets(studio_blend['mandatory_local_skills'])}
+
+Installed Skills Index (Filtered)
+{_skills_idx_plain}
+
+Installed MCP Servers & Studio Tools
+- Active MCP servers: {', '.join(enabled_mcps) if enabled_mcps else '(none)'}
+- Studio recommended MCPs: {', '.join(m['server'] for m in studio_blend['mandatory_mcp_servers']) if studio_blend['mandatory_mcp_servers'] else '(none)'}
+
+Studio Rules, Gates & Anti-Patterns
+{studio_rules_text}
+{curated_vocab_md}
+Prior Domain Lessons
+{_past_lessons_plain}
+
+Scoping Instructions
+1. {sharpen_rule}
+2. Synthesize a dense look_dev_and_anti_slop (palette/tone/craft/audience + banned cliches): RAW USER REQUEST always takes absolute precedence; when the user does not lock a specific aesthetic, anchor Look-Dev in current flagship studio aesthetics (Apple, Google, Linear, Pixar, Awwwards SOTD) rather than dated templates. Also synthesize skills_playbook (max 15 crisp actionable rules).
+3. Define verifiable must_haves (max 8) and concrete objective verification_checks (max 6, including mandatory visual PNG/capture inspection whenever producing visual UI, video, 3D, game, or brand assets).
+{scaling_rule} For every track in angles, populate concise disjoint owned_scope, do_not_touch, and deliverable_contract fields so concurrent specialists never collide or duplicate work.
+5. Set optional execution_mode to "parallel_builders" ONLY when apply_to_workspace=True and disjoint modules (or >= 8 specialists) can be coded and tested independently in parallel, and declare 3 to 8 concrete cross-module interface/type/API/file-boundary contracts in shared_contracts pinning EXACT shared DOM IDs, CSS state classes (e.g. .is-current, .is-expanded), exported function names, and JSON keys so isolated builders never drift; otherwise set "compete" and shared_contracts: [].
+6. Populate concise goal_title (4 to 8 words reformulating the core goal cleanly, never echoing file paths or prefixes) and goal_subtitle (1 crisp line <= 14 words summarizing scope/outcome).
+7. Strictly ZERO em-dashes or en-dashes. Write concise, crystal-clear English (preserving any target language explicitly requested in User Request). Do NOT use raw Markdown hashes (#, ##) or ** bold wrappers in fields.
+"""
+
+        stage1_jobs = [("director", None)] if run_stage1_director else []
+        if enable_grounding:
+            for sid in active_studios:
+                stage1_jobs.append(("grounder", sid))
+
+        grounding_tools_hint = arena_core.format_installed_grounding_tools_hint(
+            installed_skill_names, enabled_mcp_names, available_binaries
+        )
+
+        async def run_stage1_job(job):
+            kind, sid = job
+            if kind == "director":
+                return (
+                    "director",
+                    await safe_run_agent(
+                        "stage_1_director",
+                        director_prompt,
+                        director_schema,
+                        role="Creative Director (Reframe + Sharpen)",
+                        workspace="inherit",
+                        model=model_tier,
+                        retries=1,
+                        detail_fr="Reframes brief, selects skills, and sizes the parallel squad",
+                    ),
+                )
+            prof = profiles_data["studios"].get(sid, profiles_data["studios"]["general"])
+            filtered_checklist = arena_core.filter_grounding_checklist_for_ecosystem(
+                prof.get("pre_creation_grounding", []),
+                installed_skills=installed_skill_names,
+                installed_mcps=enabled_mcp_names,
+                available_binaries=available_binaries,
+            )
+            return (
+                "grounder",
+                await safe_run_agent(
+                    "stage_1_grounding",
+                    f"""Role: Reference Grounder · {prof['display_name']} ({sid})
+
+Read-only reconnaissance. Do NOT edit files. Gather concrete live references and baselines using ONLY installed tools ({grounding_tools_hint}).
+
+Target Request
+{downstream_raw_task}
+
+Grounding Checklist (Installed Tools Only)
+{arena_core.format_markdown_bullets(filtered_checklist)}
+
+{shared_context_block}
+Output Target
+Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 banned cliches. Zero em-dashes or en-dashes.
+""",
+                    grounding_schema,
+                    role=f"Grounding · {sid}",
+                    workspace="inherit",
+                    model=grounding_model,
+                    retries=0,
+                    studio_id=sid,
+                    detail_fr=f"Gathering live references and baselines for {prof['display_name']}",
+                ),
+            )
+
+        s1_results = (await parallel(stage1_jobs, run_stage1_job)) if stage1_jobs else []
+        dir_res = next((r[1] for r in s1_results if r[0] == "director"), {"ok": False})
+        grd_list = [r[1]["value"] for r in s1_results if r[0] == "grounder" and r[1]["ok"]]
+
+        if fast_start_enabled and not fast_start_needs_sharpen:
+            director_pack = fast_start_pack
+        elif dir_res["ok"]:
+            director_pack = arena_core.sanitize_payload_dashes(dir_res["value"])
+            if fast_start_needs_sharpen and fast_start_pack:
+                director_pack["shared_contracts"] = arena_core._dedupe_str_list(list(fast_start_pack.get("shared_contracts") or []) + list(director_pack.get("shared_contracts") or []))
+                da_list = [dict(a) for a in (director_pack.get("angles") or []) if isinstance(a, dict)]
+                da_map = {arena_core.normalize_text(a.get("name") or ""): a for a in da_list if a.get("name")}
+                merged = [
+                    {"name": da.get("name") or p["name"], "strategy": da.get("strategy") or p["strategy"], "owned_scope": p.get("owned_scope") or da.get("owned_scope") or "", "do_not_touch": p.get("do_not_touch") or da.get("do_not_touch") or "", "deliverable_contract": da.get("deliverable_contract") or p.get("deliverable_contract") or ""}
+                    for i, p in enumerate(preplanned_tracks)
+                    for da in [da_map.get(arena_core.normalize_text(p.get("name") or "")) or (da_list[i] if i < len(da_list) else {})]
+                ]
+                director_pack["angles"] = merged if len(merged) >= 2 else list(fast_start_pack.get("angles") or [])
+                director_pack.setdefault("execution_mode", fast_start_pack.get("execution_mode") or execution_mode)
+        elif fast_start_pack:
+            director_pack = fast_start_pack
+        else:
+            director_pack = {
+                "goal_title": arg_goal_title,
+                "goal_subtitle": arg_goal_subtitle,
+                "sharpened_task": raw_task,
+                "expert_terms_and_analogies": [],
+                "look_dev_and_anti_slop": "World-class studio craft, zero AI slop, zero long dashes.",
+                "skills_playbook": "Apply active studio rules and verify with concrete proofs.",
+                "selected_skills": studio_blend["mandatory_local_skills"][:6],
+                "selected_mcp_servers": [m["server"] for m in studio_blend["mandatory_mcp_servers"][:5]],
+                "must_haves": [raw_task],
+                "verification_checks": ["Verify every requirement with concrete proof"],
+                "execution_mode": execution_mode,
+                "shared_contracts": [],
+                "angles": [{"name": f"Track {i+1}", "strategy": f"Distinct specialist approach #{i+1}"} for i in range(competitors_count)],
+            }
+
+        _g_in_t = "" if (fast_start_needs_sharpen and dir_res["ok"] and director_pack.get("goal_title")) else arg_goal_title
+        _g_in_s = "" if (fast_start_needs_sharpen and dir_res["ok"] and director_pack.get("goal_subtitle")) else arg_goal_subtitle
+        effective_goal_title, effective_goal_subtitle, goal_update_payload = arena_core.resolve_goal_update_payload(_g_in_t, _g_in_s, director_pack)
+        director_pack["goal_title"] = effective_goal_title
+        director_pack["goal_subtitle"] = effective_goal_subtitle
+        if goal_update_payload:
+            emit_live("goal_updated", goal_update_payload)
+            arena_core.update_latest_run_pointer(
+                run_id,
+                "running",
+                raw_task=raw_task,
+                extra={
+                    "profile": profile_name,
+                    "active_studios": active_studios,
+                    "execution_mode": execution_mode,
+                    "fast_start": fast_start_enabled,
+                    **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+                    **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+                },
+                runs_dir=runs_dir,
+            )
+
+        grounding_dossier = {
+            "enabled": enable_grounding,
+            "verified_references": arena_core._dedupe_str_list([x for g in grd_list for x in (g.get("verified_references") or [])]),
+            "extracted_specs": arena_core._dedupe_str_list([x for g in grd_list for x in (g.get("extracted_specs") or [])]),
+            "banned_cliches": arena_core._dedupe_str_list([x for g in grd_list for x in (g.get("banned_cliches") or [])]),
+        }
+        state["phase_completed"] = "stage_1"
+        state["fast_start"] = fast_start_enabled
+        state["active_studios"] = active_studios
+        state["director_pack"] = director_pack
+        state["grounding_dossier"] = grounding_dossier
+        persist_state(run_id, state)
+
+    task = director_pack["sharpened_task"] or raw_task
+    raw_angles = list(director_pack.get("angles") or [])
+    if (fast_start_enabled or allow_director_scaling) and len(raw_angles) >= 2:
+        angles = raw_angles
+        competitors_count = len(angles)
+    else:
+        angles = raw_angles[:competitors_count]
+        while len(angles) < competitors_count:
+            idx = len(angles) + 1
+            angles.append({"name": f"Track {idx}", "strategy": f"Independent specialist approach #{idx}"})
+    shared_contracts = arena_core._dedupe_str_list(
+        [arena_core.strip_long_dashes(x) for x in (director_pack.get("shared_contracts") or [])]
+    )
+    exec_plan = arena_core.resolve_execution_mode(
+        raw_task,
+        studio_blend,
+        apply_to_workspace,
+        len(angles),
+        git_enabled=git_enabled,
+        requested_mode=requested_execution_mode,
+        director_mode=director_pack.get("execution_mode"),
+    )
+    execution_mode = exec_plan["mode"]
+    is_parallel_builders = execution_mode == "parallel_builders"
+    _can_disjoint = is_parallel_builders and apply_to_workspace and workspace_mode == "inherit"
+    disjoint_check = arena_core.are_track_scopes_disjoint(angles, cwd) if _can_disjoint else {"disjoint": False, "reason": "not_applicable", "resolved_paths": []}
+    direct_disjoint_write = bool(_can_disjoint and (disjoint_check or {}).get("disjoint"))
+    if direct_disjoint_write:
+        exec_plan = arena_core.resolve_execution_mode(
+            raw_task,
+            studio_blend,
+            apply_to_workspace,
+            len(angles),
+            git_enabled=git_enabled,
+            requested_mode=requested_execution_mode,
+            director_mode=director_pack.get("execution_mode"),
+            disjoint_scopes=True,
+        )
+    comp_workspace = (
+        exec_plan["effective_workspace"]
+        if is_parallel_builders
+        else (workspace_mode if apply_to_workspace else "inherit")
+    )
+    heavy_local = apply_to_workspace and comp_workspace in ("branch", "share")
+    if len(angles) >= 20:
+        free_ram_gb = arena_core.get_free_ram_gb()
+    wave_size = arena_core.compute_optimal_wave_size(
+        len(angles),
+        heavy_local,
+        free_ram_gb,
+        override=requested_wave_size,
+        studio_ram_profile=studio_blend["studio_ram_profile"],
+    )
+    grounding_md = arena_core.format_grounding_markdown(grounding_dossier)
+    must_haves_md = arena_core.format_markdown_bullets(director_pack.get("must_haves"))
+    look_dev_plain = arena_core._strip_raw_md_symbols(director_pack.get("look_dev_and_anti_slop") or "")
+    task_plain = arena_core._strip_raw_md_symbols(task)
+    brief_doc = arena_core.build_run_brief_document(
+        raw_task=raw_task,
+        director_pack=director_pack,
+        studio_rules_text=studio_rules_compact,
+        grounding_text=grounding_md,
+        shared_contracts=shared_contracts,
+        curated_vocab_text=curated_vocab_md,
+        benchmark_rubric_text=benchmark_rubric_md,
+    )
+    brief_file_path = arena_core.write_run_brief_file(run_id, brief_doc, runs_dir=runs_dir)
+    must_haves_inline_md = arena_core.format_markdown_bullets(director_pack.get("must_haves"), max_item_chars=220)
+    verification_checks_inline_md = arena_core.format_markdown_bullets(director_pack.get("verification_checks"), max_item_chars=180)
+    compact_contracts_block = ("\nShared Contracts (Must Honor)\n" + arena_core.format_markdown_bullets(shared_contracts) + "\n") if shared_contracts else ""
+    inline_req_block = f"\nMust-Haves\n{must_haves_inline_md}\n\nVerification Checks\n{verification_checks_inline_md}\n"
+    opt_brief_line = f"- Optional deep reference (skip unless needed): {brief_file_path}"
+    speed_rule_worker = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules inline here) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; NEVER read do_not_touch files or run full/VM/Playwright test harnesses inside Stage 2 (1 fast syntax check only; Lead runs full tests and Playwright ONCE); batch read_file; NO scratch clones; put explicit bounded timeouts on every command."
+    speed_rule_lead = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; inspect ONLY edited line ranges and cross-module glue (never re-read whole untouched files); batch read_file; combine final syntax/build/tests/hygiene into 1-2 shell commands ONCE with explicit bounded timeouts."
+    speed_rule_judge = "Stage 0/1 rules/criteria are inline; skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; audit from 0-token preflight probes, Changed Lines Digest/diff file, and PNG read_file first (only open full source files on suspicious lines); NEVER re-run heavy builds/tests/renders; keep every check bounded."
+    goal_line = (
+        f"{effective_goal_title} ({effective_goal_subtitle})"
+        if (effective_goal_title and effective_goal_subtitle)
+        else (effective_goal_title or arena_core.truncate_clean_boundary(task_plain, 140))
+    )
+    active_studios_line = ", ".join(active_studios) or "general"
+    selected_skills_line = ", ".join(director_pack.get("selected_skills") or []) or "(none)"
+    look_dev_brief = arena_core.truncate_clean_boundary(look_dev_plain, 360)
+    bench_standards_line = "; ".join(
+        arena_core.strip_long_dashes(str(s)) for s in (benchmark_rubric_brief.get("reference_standards") or [])[:4]
+    )
+
+    emit_live(
+        "plan_ready",
+        {
+            "sharpened_task": arena_core.truncate_clean_boundary(arena_core.strip_long_dashes(task), 160),
+            "angles": [
+                {
+                    "name": arena_core.truncate_clean_boundary(
+                        arena_core.strip_long_dashes(a.get("name") or f"Track {i + 1}"), 72
+                    ),
+                    "strategy": arena_core.truncate_clean_boundary(
+                        arena_core.strip_long_dashes(a.get("strategy") or ""), 160
+                    ),
+                }
+                for i, a in enumerate(angles)
+            ],
+            "judges_count": judges_count,
+            "profile": profile_name,
+            "execution_mode": execution_mode,
+            "execution_mode_reason": exec_plan["reason"],
+            "effective_workspace": comp_workspace,
+            "direct_disjoint_write": direct_disjoint_write,
+            "shared_contracts_count": len(shared_contracts),
+            "fast_start": fast_start_enabled,
+            "fast_start_sharpen_fallback": fast_start_needs_sharpen,
+        },
+    )
+    telemetry.add_declared_tools(director_pack.get("selected_mcp_servers") or [])
+    log(
+        f"Stage 1 done: {len(angles)} parallel tracks (mode={execution_mode}, workspace={comp_workspace}, "
+        f"wave size {wave_size}), {len(director_pack['selected_skills'])} skills, "
+        f"{len(grounding_dossier['verified_references'])} verified references."
+    )
+
+    pre_run_nongit_backup = list(state.get("pre_run_nongit_backup") or [])
+    if direct_disjoint_write and backup_safety and not git_enabled and not state.get("champion_v1"):
+        pre_run_nongit_backup = arena_core.snapshot_owned_scopes_backup(cwd, list(disjoint_check.get("resolved_paths") or []), os.path.join(runs_dir, run_id, "backups", "pre_run_disjoint"))
+        best_nongit_backup = best_nongit_backup or list(pre_run_nongit_backup)
+        state.update({"direct_disjoint_write": True, "pre_run_nongit_backup": pre_run_nongit_backup})
+        persist_state(run_id, state)
+
+    # -----------------------------------------------------------------------
+    # STAGE 2: FULL PARALLEL COMPETITION / BUILDERS WAVES + HIERARCHICAL INTEGRATION + SYNTHESIS
+    # -----------------------------------------------------------------------
+    phase(
+        "2. Parallel Module Builders & Lead Integration"
+        if is_parallel_builders
+        else "2. Parallel Squad Competition & Champion Synthesis"
+    )
+    emit_live(
+        "phase_started",
+        {
+            "stage_id": "stage_2_compete",
+            "stage_label": "Parallel Module Builders" if is_parallel_builders else "Parallel Squad Tracks",
+            "progress_pct": 32,
+            "detail_fr": (
+                f"Building {len(angles)} disjoint modules in parallel ({comp_workspace} workspace)"
+                if is_parallel_builders
+                else f"Launching {len(angles)} parallel specialists in waves of {wave_size}"
+            ),
+        },
+    )
+
+    competitor_schema = {
+        "type": "object",
+        "properties": {
+            "angle_name": {"type": "string"},
+            "summary": {"type": "string"},
+            "key_decisions": {"type": "array", "items": {"type": "string"}},
+            "solution": {"type": "string"},
+            "strengths": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["angle_name", "summary", "key_decisions", "solution", "strengths"],
+    }
+
+    champion_schema = {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "merged_from": {"type": "array", "items": {"type": "string"}},
+            "deliverable": {"type": "string"},
+            "files_touched": {"type": "array", "items": {"type": "string"}},
+            "rendered_artifacts": {"type": "array", "items": {"type": "string"}},
+            "ab_variants": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "concept": {"type": "string"},
+                        "artifact_path": {"type": "string"},
+                    },
+                    "required": ["label", "concept", "artifact_path"],
+                },
+            },
+            "self_checks_run": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": [
+            "summary",
+            "merged_from",
+            "deliverable",
+            "files_touched",
+            "rendered_artifacts",
+            "ab_variants",
+            "self_checks_run",
+        ],
+    }
+
+    def _stage2_write_rule(parallel_mode, ws, direct_disjoint=False):
+        if parallel_mode and ws == "inherit" and direct_disjoint:
+            return "DIRECT DISJOINT DISK WRITE MODE (backup saved): Edit ONLY `owned_scope` files on disk, NEVER read or edit `do_not_touch`/siblings; run at most 1 fast syntax check (NO VM/Playwright test harnesses, NO scratch clones/full builds). In `solution` (< 600 words), list exact edited paths, changed line ranges/symbols, and syntax check output (no giant diffs)."
+        if parallel_mode and ws != "inherit":
+            return (
+                "Implement and run targeted module tests ONLY inside your assigned `owned_scope` in your "
+                "isolated ephemeral `share` workspace copy, NEVER touching `do_not_touch`. CRITICAL: ephemeral "
+                "`share` workspaces are deleted on exit, so BEFORE calling `finish` you MUST include the "
+                "complete reproducible unified `git diff` (plus full contents of any new files), touched file "
+                "paths, and exact observed test results inside `solution`."
+            )
+        if parallel_mode:
+            return (
+                "Running on shared `inherit` workspace (non-Git or fallback): do NOT edit shared workspace "
+                "files concurrently. Inspect your assigned `owned_scope` thoroughly and return exact "
+                "reproducible unified diff patches, new file specs, and targeted test commands honoring "
+                "`shared_contracts` inside `solution`."
+            )
+        if ws == "inherit":
+            return (
+                "Do NOT modify shared workspace files during competition; return a dense, high-signal "
+                "architecture/design blueprint and ready-to-apply code/spec in `solution` (avoid bloated boilerplate)."
+            )
+        return (
+            "Prototype and test cleanly in your isolated ephemeral workspace copy. CRITICAL: branch/share "
+            "workspaces are deleted on exit, so BEFORE calling finish you MUST include the complete "
+            "reproducible unified git diff/patches and any saved artifact paths inside `solution`."
+        )
+
+    waves_run = int(state.get("waves_run", 0) or 0)
+    total_succeeded = 0
+    total_failed = 0
+    ab_visual_decision = state.get("ab_visual_decision")
+    visual_ab_dir = os.path.join(runs_dir, run_id, "visual_ab")
+
+    if state.get("champion_v1"):
+        best_champion = state["champion_v1"]
+        total_succeeded = state.get("competitors_succeeded", len(angles))
+        waves_run = max(1, waves_run)
+        log("Stage 2 resumed from checkpoint.")
+    else:
+        all_candidates = []
+        stalled_or_failed_tracks = []
+        pending_angles = list(angles)
+        waves_run = 0
+        while pending_angles:
+            waves_run += 1
+            w_idx = waves_run
+            cur_wsz = (
+                arena_core.compute_optimal_wave_size(len(pending_angles), heavy_local, arena_core.get_free_ram_gb(), override=requested_wave_size, studio_ram_profile=studio_blend["studio_ram_profile"])
+                if len(pending_angles) >= 20
+                else min(len(pending_angles), wave_size)
+            )
+            wave_angles, pending_angles = pending_angles[:cur_wsz], pending_angles[cur_wsz:]
+            est_waves = w_idx + ((len(pending_angles) + max(1, cur_wsz) - 1) // max(1, cur_wsz))
+            log(f"Wave {w_idx}/{est_waves}: launching {len(wave_angles)} agents in parallel...")
+            emit_live(
+                "wave_progress",
+                {
+                    "wave_idx": w_idx,
+                    "total_waves": est_waves,
+                    "completed": 0,
+                    "total": len(wave_angles),
+                    "succeeded": 0,
+                    "failed": 0,
+                },
+            )
+
+            comp_write_rule = _stage2_write_rule(is_parallel_builders, comp_workspace, direct_disjoint=direct_disjoint_write)
+            word_cap_hint = "600 words" if direct_disjoint_write else ("2,200 words" if is_parallel_builders else "1,200 words")
+
+            async def run_comp(indexed_angle):
+                idx, a = indexed_angle
+                stagger_s = arena_core.compute_wave_stagger_delay(idx, total_in_wave=len(wave_angles))
+                if stagger_s > 0.0:
+                    await asyncio.sleep(stagger_s)
+                owned_scope = arena_core._strip_raw_md_symbols(a.get("owned_scope") or a.get("name") or "")
+                do_not_touch = arena_core._strip_raw_md_symbols(
+                    a.get("do_not_touch") or "Shared workspace files outside your assigned track boundaries"
+                )
+                deliverable_contract = arena_core._strip_raw_md_symbols(
+                    a.get("deliverable_contract") or "Exact, ready-to-apply spec/diff + verification checklist"
+                )
+                strategy_plain = arena_core._strip_raw_md_symbols(a.get("strategy") or "")
+                scoped_contracts = arena_core.filter_contracts_for_scope(shared_contracts, owned_scope, a.get("name", ""))
+                scoped_contracts_block = (
+                    "\nShared Contracts (Must Honor)\n"
+                    + arena_core.format_markdown_bullets(scoped_contracts)
+                    + "\n"
+                    if scoped_contracts
+                    else ""
+                )
+                fallback_mission_block = (
+                    f"\nMission Context\n{arena_core.truncate_clean_boundary(task_plain, 1200)}\n\nMust-Haves\n{must_haves_md}\n"
+                    if len(deliverable_contract) < 160
+                    else ""
+                )
+                look_dev_snippet = arena_core.truncate_clean_boundary(look_dev_plain, 650)
+                worker_header = (
+                    f"Role: Parallel Module Builder · {a['name']}\n\n"
+                    "Implement and verify ONLY your assigned module strictly inside your owned scope, honoring every shared contract."
+                    if is_parallel_builders
+                    else f"Role: Specialist · {a['name']}\n\n"
+                    "Deliver a sharp, non-generic solution honoring every ownership boundary and constraint."
+                )
+                return await safe_run_agent(
+                    "stage_2_compete",
+                    f"""{worker_header}
+
+Assignment
+- Track: {a['name']}
+- Strategy: {strategy_plain}
+- Owned scope: {owned_scope}
+- Do not touch: {do_not_touch}
+{opt_brief_line}
+
+{worker_workspace_block}
+Deliverable Contract
+{deliverable_contract}
+{fallback_mission_block}{scoped_contracts_block}
+Look-Dev & Quality Bar
+{look_dev_snippet}
+{f"\n{curated_vocab_md.strip()}\n" if curated_vocab_md else ""}{f"\n{grounding_md.strip()}\n" if grounding_md else ""}
+Working Rules
+- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+{speed_rule_worker}
+- DON'T violate workspace write rules or dump whole files/boilerplate. INSTEAD follow: {comp_write_rule} Keep solution under {word_cap_hint} with exact patches/decisions and 3 to 6 sharpest items in key_decisions. BECAUSE concise diffs prevent context truncation during synthesis.
+- DON'T guess unseen interfaces or emit em-dashes/en-dashes. INSTEAD inspect real files before referencing symbols, report any missing contract explicitly, and keep zero long dashes. BECAUSE fabricated APIs or dash leaks trigger automatic Jury rejection.
+""",
+                    competitor_schema,
+                    role=f"W{w_idx} · {a['name']}",
+                    workspace=comp_workspace,
+                    model=model_tier,
+                    retries=0,
+                    detail_fr=(
+                        f"Building module '{a['name']}' in parallel"
+                        if is_parallel_builders
+                        else f"Exploring '{a['name']}' in parallel"
+                    ),
+                )
+
+            outcomes = await parallel(list(enumerate(wave_angles)), run_comp)
+            if comp_workspace != "inherit" and any(o.get("workspace_fallback") for o in outcomes):
+                log("[WORKSPACE-FALLBACK] Downgrading remaining waves to workspace='inherit'.")
+                comp_workspace = "inherit"
+            winners = [o["value"] for o in outcomes if o["ok"]]
+            for ang, out_item in zip(wave_angles, outcomes):
+                if not out_item.get("ok"):
+                    stalled_or_failed_tracks.append({
+                        "name": arena_core._strip_raw_md_symbols(ang.get("name") or out_item.get("label") or "Track"),
+                        "owned_scope": arena_core._strip_raw_md_symbols(ang.get("owned_scope") or ""),
+                        "deliverable_contract": arena_core._strip_raw_md_symbols(ang.get("deliverable_contract") or ang.get("strategy") or ""),
+                        "stalled": bool(out_item.get("stalled")),
+                        "reason": arena_core.truncate_clean_boundary(str(out_item.get("error") or "failed"), 160),
+                    })
+            total_succeeded += len(winners)
+            total_failed += len(outcomes) - len(winners)
+            emit_live(
+                "wave_progress",
+                {
+                    "wave_idx": w_idx,
+                    "total_waves": est_waves,
+                    "completed": len(outcomes),
+                    "total": len(wave_angles),
+                    "succeeded": len(winners),
+                    "failed": len(outcomes) - len(winners),
+                },
+            )
+            if winners:
+                all_candidates.extend(winners)
+
+        if not all_candidates:
+            if git_enabled and pre_run_git_tree:
+                arena_core.restore_git_tree(git_root, temp_git_index, pre_run_git_tree, pre_run_git_files)
+            elif pre_run_nongit_backup:
+                arena_core.restore_workspace_files(pre_run_nongit_backup)
+            raise RuntimeError("All competitors failed.")
+
+        current_track_entries = arena_core.write_all_track_files(
+            run_id,
+            all_candidates,
+            prefix="track",
+            runs_dir=runs_dir,
+        )
+
+        # Parallel intermediate group synthesis/integration (groups of 8-10):
+        # > 18 in direct_disjoint_write mode (code is already on disk + reports are tiny), > 10 otherwise.
+        group_synth_threshold = arena_core.resolve_group_synthesis_threshold(
+            direct_disjoint_write=direct_disjoint_write
+        )
+        synth_pass = 0
+        while len(all_candidates) > group_synth_threshold:
+            synth_pass += 1
+            groups = arena_core.partition_synthesis_groups(current_track_entries, min_group=8, max_group=10)
+            log(
+                f"Intermediate {'integration' if is_parallel_builders else 'synthesis'} pass {synth_pass}: "
+                f"condensing {len(all_candidates)} specialist outputs in parallel across {len(groups)} group(s) of 8-10 agents..."
+            )
+            emit_live(
+                "phase_started",
+                {
+                    "stage_id": "stage_2_semi",
+                    "stage_label": (
+                        f"Group Integration (Pass {synth_pass})"
+                        if is_parallel_builders
+                        else f"Group Synthesis (Pass {synth_pass})"
+                    ),
+                    "progress_pct": 48,
+                    "detail_fr": (
+                        f"Integrating {len(all_candidates)} parallel module patches in {len(groups)} group(s) of 8-10"
+                        if is_parallel_builders
+                        else f"Synthesizing {len(all_candidates)} parallel outputs in {len(groups)} group(s) of 8-10 via disk tracks"
+                    ),
+                },
+            )
+
+            async def run_group_synth(indexed_group):
+                g_idx, g_entries = indexed_group
+                group_track_index = arena_core.format_track_index_for_prompt(
+                    g_entries,
+                    heading_prefix="Builder" if is_parallel_builders else "Specialist",
+                )
+                group_intro = (
+                    f"Role: Group Integrator #{g_idx} (Pass {synth_pass})\n\n"
+                    f"Audit compatibility across these {len(g_entries)} builders already edited on disk, flag contract drift, and condense into ONE concise group report."
+                    if direct_disjoint_write
+                    else f"Role: Group Integrator #{g_idx} (Pass {synth_pass})\n\n"
+                    f"Verify cross-module interface compatibility across these {len(g_entries)} parallel module builders, "
+                    "reconcile any contract or file-boundary conflict, and combine all disjoint patches losslessly "
+                    "into ONE clean group patch set for the Lead Integrator."
+                    if is_parallel_builders
+                    else f"Role: Group Synthesizer #{g_idx} (Pass {synth_pass})\n\n"
+                    f"Fuse every concrete breakthrough, architectural choice, and ready-to-apply code/design detail from these "
+                    f"{len(g_entries)} parallel specialists into ONE dense, lossless group blueprint."
+                )
+                return await safe_run_agent(
+                    "stage_2_semi",
+                    f"""{group_intro}
+
+Mission & Project Dossier
+- Goal: {goal_line}
+- Look-Dev bar: {look_dev_brief}
+{opt_brief_line}
+{inline_req_block}{worker_workspace_block}{compact_contracts_block}
+Group #{g_idx} Track Files ({len(g_entries)} Agents, Read Every File via read_file)
+{group_track_index}
+
+Constraints & Isolation
+- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+{speed_rule_lead}
+- DON'T summarize from the index alone or drop concrete file paths, line numbers, unified diffs, edge-case fixes, or test assertions. INSTEAD call read_file on every listed track file above and merge all compatible decisions/patches within 2,000 words, flagging any cross-module conflict explicitly. BECAUSE Lead Integrator/Synthesizer relies on your group output with zero lost details.
+- DON'T emit em-dashes or en-dashes. INSTEAD use short hyphens, colons, or commas. BECAUSE long dashes fail automated quality gates.
+""",
+                    competitor_schema,
+                    role=(
+                        f"Group Integrator P{synth_pass} · G{g_idx}"
+                        if is_parallel_builders
+                        else f"Group Synth P{synth_pass} · G{g_idx}"
+                    ),
+                    workspace="inherit",
+                    model=model_tier,
+                    retries=0,
+                    detail_fr=(
+                        f"Integrating module group {g_idx} ({len(g_entries)} builders) in read-only sandbox"
+                        if is_parallel_builders
+                        else f"Condensing group {g_idx} ({len(g_entries)} agents) in read-only sandbox"
+                    ),
+                    type_name=arena_core.resolve_worker_type_name("stage_2_semi"),
+                )
+
+            group_outcomes = await parallel(list(enumerate(groups, start=1)), run_group_synth)
+            reduced = [o["value"] for o in group_outcomes if o["ok"]]
+            if not reduced:
+                all_candidates = all_candidates[:10]
+                current_track_entries = current_track_entries[:10]
+                break
+            all_candidates = reduced
+            current_track_entries = arena_core.write_all_track_files(
+                run_id,
+                all_candidates,
+                prefix=f"group_p{synth_pass}_g",
+                runs_dir=runs_dir,
+            )
+
+        emit_live(
+            "phase_started",
+            {
+                "stage_id": "stage_2_synth",
+                "stage_label": (
+                    "Lead Integration & Unified Verification"
+                    if is_parallel_builders
+                    else "Champion Synthesis & Implementation"
+                ),
+                "progress_pct": 55,
+                "detail_fr": (
+                    f"Applies all {len(all_candidates)} parallel module patches onto the real workspace and runs unified tests"
+                    if is_parallel_builders
+                    else f"Synthesizes the strongest breakthroughs from {len(all_candidates)} tracks into verified Champion v1"
+                ),
+            },
+        )
+
+        visual_artifact_rule = (
+            "MANDATORY VISUAL PROOF (100% SILENT): Because this is a visual studio modifying the workspace, "
+            "you MUST render real visual proof files on disk silently (headless Playwright/Chrome DevTools, "
+            "Blender --background, ffmpeg look, or SVG->PNG, ZERO visible window), visually inspect them with "
+            "`read_file`, and list their exact file paths in `rendered_artifacts` (otherwise Stage 3 caps score at 80/100)."
+            if require_visual_proof
+            else "Put any generated image/video/SVG/PDF preview paths in `rendered_artifacts` (or [] if pure text/code)."
+        )
+
+        if enable_visual_ab:
+            os.makedirs(visual_ab_dir, exist_ok=True)
+            visual_ab_rule = (
+                f"REAL-PIXEL VISUAL A/B PROTOTYPING (SILENT): When designing a visual screen, hero, logo, 3D lookdev, "
+                f"or visual layout, silently render 2 genuinely distinct flagship visual variants (A and B, headless/offscreen, "
+                f"0 visible window) as PNGs inside `{visual_ab_dir}` (outside the target Git repo), inspect both via `read_file`, "
+                f"apply the stronger direction in the workspace, and return both in `ab_variants` "
+                f"([{{'label':'A','concept':'...','artifact_path':'...'}}, {{'label':'B',...}}]). "
+                f"If the task is purely non-visual logic inside a visual repo, return `ab_variants: []`."
+            )
+        else:
+            visual_ab_rule = "Return `ab_variants: []`."
+
+        video_fast_rule = (
+            "VIDEO KEYFRAMES-FIRST RULE: In this Champion v1 pass BEFORE Jury approval, render ONLY crisp "
+            "keyframes + a multi-scene contact sheet (or fast low-res preview, ~1-2 min) so the Jury validates "
+            "framing, typography, rhythm, and DA first. Do NOT run the heavy 60fps full MP4 export until final approval."
+            if is_video_studio
+            else ""
+        )
+
+        synth_action = (
+            "All builders ALREADY edited disjoint `owned_scope` files on disk. Batch-read their reports and ONLY the changed line ranges/cross-module glue (never re-read whole untouched files or re-type code), reconcile glue, run final syntax/build/tests/silent QA ONCE in 1-2 combined commands, list all modified paths in `files_touched` and proofs in `rendered_artifacts`."
+            if direct_disjoint_write
+            else "Apply ALL parallel module patches cleanly onto the real workspace, reconcile any cross-module "
+            "contract drift, run the unified build and test suite ONCE at the end (100% silently), list every "
+            "modified path in `files_touched` and every rendered proof path in `rendered_artifacts`, and return."
+            if (is_parallel_builders and apply_to_workspace)
+            else (
+                "Implement the winning fused champion cleanly in the active workspace, run ALL verification checks "
+                "ONCE at the end of your patch (never loop heavy scans/builds repeatedly), list every modified path "
+                "in `files_touched` and every rendered proof path in `rendered_artifacts`, and return the summary."
+                if apply_to_workspace
+                else "Produce the single strongest, cohesive, publication-grade fused deliverable in `deliverable`."
+            )
+        )
+
+        lead_track_index = arena_core.format_track_index_for_prompt(
+            current_track_entries,
+            heading_prefix="Builder Report" if direct_disjoint_write else ("Module Patch" if is_parallel_builders else "Track"),
+        )
+        missing_tracks_block = ""
+        if stalled_or_failed_tracks:
+            mt_lines = [
+                f"- {mt['name']}"
+                + (f" [scope: {mt['owned_scope']}]" if mt["owned_scope"] else "")
+                + f" ({'stalled/timed out' if mt['stalled'] else 'failed'}: {mt['reason']}): {mt['deliverable_contract']}"
+                for mt in stalled_or_failed_tracks
+            ]
+            missing_tracks_block = (
+                "\nIncomplete / Stalled Tracks (Take Over Directly)\n"
+                "The following parallel track(s) stalled or failed after automatic recovery. Complete their assigned scope "
+                "cleanly during integration so zero user requirement is lost:\n"
+                + "\n".join(mt_lines)
+                + "\n"
+            )
+        synth_followup_block = await poll_live_followups("stage_2_synth")
+
+        synth_header = (
+            f"Role: Lead Integrator (Champion v1 · Direct Disk Integration)\n\n"
+            f"Verify and integrate ALL {len(current_track_entries)} parallel modules ALREADY written on disk into ONE unified, verified Champion v1."
+            if direct_disjoint_write
+            else f"Role: Lead Integrator (Champion v1)\n\n"
+            f"Integrate ALL {len(current_track_entries)} parallel module patches into ONE unified, verified Champion v1 on the real workspace."
+            if is_parallel_builders
+            else f"Role: Lead Synthesizer (Champion v1)\n\n"
+            f"Fuse the strongest breakthroughs across ALL {len(current_track_entries)} specialist tracks into ONE cohesive, production-ready Champion v1."
+        )
+
+        synth_res = await safe_run_agent(
+            "stage_2_synth",
+            f"""{synth_header}
+{synth_followup_block}
+Execution Mandate
+{synth_action}
+- Goal: {goal_line}
+- Active studios: {active_studios_line} | Selected skills: {selected_skills_line}
+{opt_brief_line}
+- Visual proof: {visual_artifact_rule}
+- Visual A/B: {visual_ab_rule}
+{f"- Video keyframes-first: {video_fast_rule}" if video_fast_rule else ""}
+- Look-Dev bar: {look_dev_brief}
+{inline_req_block}{worker_workspace_block}{compact_contracts_block}{missing_tracks_block}
+{'Parallel Module Patch Files' if is_parallel_builders else 'Specialist Track Files'} ({len(current_track_entries)} Files, Read Every File via read_file)
+{lead_track_index}
+
+Constraints & Isolation
+- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+{speed_rule_lead}
+- DON'T rely on summaries, loop builds mid-patch, or spawn visible windows. INSTEAD batch-read track files above, honor follow-ups, integrate cleanly, and run tests, builds, and silent captures ONCE at the end. BECAUSE single-pass silent QA cuts wall time.
+- DON'T claim unverified proofs or ship em-dashes/en-dashes or personal user paths. INSTEAD list exact files_touched, visually inspect every PNG in rendered_artifacts via read_file, and keep 0 long dashes and portable paths. BECAUSE deterministic preflight probes cap missing proofs at 80/100 and anti-patterns at 75/100.
+""",
+            champion_schema,
+            role="Lead Integrator (Champion v1)" if is_parallel_builders else "Lead Synthesizer (Champion v1)",
+            workspace="inherit",
+            model=model_tier,
+            retries=1,
+            detail_fr=(
+                "Integrates parallel module patches and runs unified verification"
+                if is_parallel_builders
+                else "Merges the strongest breakthroughs and implements Champion v1"
+            ),
+        )
+
+        if synth_res["ok"]:
+            best_champion = arena_core.sanitize_payload_dashes(synth_res["value"])
+        else:
+            best_champion = {
+                "summary": all_candidates[0]["summary"],
+                "merged_from": [all_candidates[0]["angle_name"]],
+                "deliverable": all_candidates[0]["solution"],
+                "files_touched": list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else [],
+                "rendered_artifacts": [],
+                "ab_variants": [],
+                "self_checks_run": [],
+            }
+
+        # Real-Pixel Visual A/B Selector when >= 2 verified PNGs exist on disk
+        if enable_visual_ab:
+            ab_check = arena_core.verify_visual_ab_variants(best_champion.get("ab_variants"), cwd)
+            if ab_check["ready_for_ab"]:
+                emit_live(
+                    "phase_started",
+                    {
+                        "stage_id": "stage_2_visual_ab",
+                        "stage_label": "Real-Pixel Visual A/B Selection",
+                        "progress_pct": 66,
+                        "detail_fr": "Comparing 2 rendered PNG variants on real pixels",
+                    },
+                )
+                ab_schema = {
+                    "type": "object",
+                    "properties": {
+                        "winner_label": {"type": "string"},
+                        "winner_artifact_path": {"type": "string"},
+                        "visual_rationale_fr": {"type": "string"},
+                        "borrow_from_other_variant": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["winner_label", "winner_artifact_path", "visual_rationale_fr", "borrow_from_other_variant"],
+                }
+                ab_variants_md = "\n".join(
+                    f"- Variant {v.get('label', '?')}: {v.get('artifact_path', '')} ({v.get('concept', '')})"
+                    for v in ab_check["verified"]
+                )
+                ab_res = await safe_run_agent(
+                    "stage_2_visual_ab",
+                    f"""Role: Real-Pixel Visual A/B Art Director
+
+Mandatory: Open EVERY verified artifact image below with read_file and compare them strictly on REAL PIXELS (hierarchy, optical balance, current flagship studio craft, legibility, contrast, alignment) against the User Request in brief.md.
+
+Mission & Project Dossier
+- Goal: {goal_line}
+- Look-Dev bar: {look_dev_brief}
+{f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""}
+{opt_brief_line}
+
+Verified A/B Variants on Disk
+{ab_variants_md}
+
+Decision
+Choose the strongest pixel direction and list up to 3 micro-details worth borrowing from the runner-up. Zero em-dashes or en-dashes.
+""",
+                    ab_schema,
+                    role="Visual A/B Selector (Real Pixels)",
+                    workspace="inherit",
+                    model=devil_model,
+                    retries=0,
+                    detail_fr="Comparing 2 rendered PNG variants to select the stronger direction",
+                )
+                if ab_res["ok"]:
+                    ab_visual_decision = arena_core.sanitize_payload_dashes(ab_res["value"])
+                    emit_live(
+                        "ab_decision",
+                        {
+                            **ab_visual_decision,
+                            "variants": ab_check["verified"],
+                        },
+                    )
+                    log(
+                        f"Real-pixel Visual A/B decision: winner={ab_visual_decision.get('winner_label')} "
+                        f"({len(ab_check['verified'])} variants inspected)."
+                    )
+
+        state["phase_completed"] = "stage_2"
+        state["champion_v1"] = best_champion
+        state["ab_visual_decision"] = ab_visual_decision
+        state["competitors_succeeded"] = total_succeeded
+        state["waves_run"] = waves_run
+        persist_state(run_id, state)
+        log(f"Champion v1 merged from {len(all_candidates)} tracks ({total_succeeded} succeeded, {total_failed} isolated errors).")
+
+    # -----------------------------------------------------------------------
+    # STAGE 3: 0-TOKEN PREFLIGHT + HYBRID JURY + VISION-FIRST IMPROVER + GIT SAFETY
+    # -----------------------------------------------------------------------
+    phase(f"3. Local Probes, Jury ({judges_count} judge(s)) & Vision-First Improver (max {max_rounds} round(s))")
+
+    judge_schema = {
+        "type": "object",
+        "properties": {
+            "judge": {"type": "string"},
+            "score": {"type": "integer"},
+            "score_engineering": {"type": "integer"},
+            "score_design": {"type": "integer"},
+            "score_polish": {"type": "integer"},
+            "concrete_proof_verified": {"type": "boolean"},
+            "world_benchmark_passed": {"type": "boolean"},
+            "anti_patterns_triggered": {"type": "array", "items": {"type": "string"}},
+            "minor_polish_issues": {"type": "array", "items": {"type": "string"}},
+            "blocking_issues": {"type": "array", "items": {"type": "string"}},
+            "strengths": {"type": "array", "items": {"type": "string"}},
+            "surgical_fix_instructions": {"type": "string"},
+            "durable_lessons": {"type": "array", "items": {"type": "string"}},
+            "verdict_summary": {"type": "string"},
+            "verdict": {"type": "string"},
+        },
+        "required": [
+            "judge",
+            "score",
+            "score_engineering",
+            "score_design",
+            "score_polish",
+            "concrete_proof_verified",
+            "world_benchmark_passed",
+            "anti_patterns_triggered",
+            "minor_polish_issues",
+            "blocking_issues",
+            "strengths",
+            "surgical_fix_instructions",
+            "durable_lessons",
+            "verdict_summary",
+            "verdict",
+        ],
+    }
+
+    if judges_count >= 2:
+        tech_judge_handle = agent(
+            arena_core.attach_arena_tag(
+                f"""Role: Engineering & Proof Judge (FoxSwarm)
+
+Fast read-only technical audit across all rounds (1 to 2 min max). Rely on unforgeable 0-token local preflight probes, git diff, and targeted file reads. NEVER re-run heavy multi-minute full network scans, full builds, or full video renders.
+
+Mandate
+- Goal: {goal_line}
+- Active studios: {active_studios_line} | Selected skills: {selected_skills_line}
+{opt_brief_line}
+- {speed_rule_judge}
+- Audit technical correctness, every must-have, selected skills compliance, security boundaries, and real proofs.
+- Return 3 genuine 0-100 sub-scores (score_engineering, score_design, score_polish) alongside overall score.
+- Write verdict_summary (1 crisp everyday English sentence, <= 22 words), strengths (2-3 short scannable bullets, <= 16 words each), minor_polish_issues, and blocking_issues in plain English. Return [] when none exist. Zero em-dashes or en-dashes.
+{inline_req_block}{worker_workspace_block}{compact_contracts_block}
+Constraints & Isolation
+- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+- DON'T penalize invisible internal code comments, private naming preferences, or formatting nitpicks when user-facing output, tests, and code quality are clean. INSTEAD score strictly on correctness, verified proofs, security boundaries, and user-visible craft, returning minor_polish_issues: [] when nothing improves user experience. BECAUSE nitpick deductions unfairly fail clean builds and waste Improver rounds.
+- DON'T put minor optional polish tweaks in blocking_issues or anti_patterns_triggered. INSTEAD place real critical defects there and reserve minor_polish_issues (-1 pt each, max -3, never triggers a hard cap) for real user-visible micro-polish only. BECAUSE severity discipline keeps scoring fair and calibrated.
+""",
+                run_id,
+                "stage_3_tech_judge",
+            ),
+            schema=judge_schema,
+            role="Engineering & Proof Judge",
+            type_name="self",
+            workspace="inherit",
+            model=model_tier,
+        )
+
+    start_round = 1
+    current_candidate = best_champion
+    best_rank_tuple = (-1, -999, -1.0, 0)
+    best_min_score = 0
+    best_avg_score = 0.0
+    best_verdicts = []
+    experiment_log = []
+    stagnation_count = 0
+    last_preflight = {}
+
+    if state.get("stage_3_completed_rounds"):
+        start_round = int(state["stage_3_completed_rounds"]) + 1
+        best_champion = state.get("best_champion", best_champion)
+        current_candidate = state.get("next_candidate", best_champion)
+        best_rank_tuple = tuple(state.get("best_rank_tuple", best_rank_tuple))
+        best_min_score = int(state.get("best_min_score", 0))
+        best_avg_score = float(state.get("best_avg_score", 0.0))
+        best_verdicts = state.get("best_verdicts", [])
+        experiment_log = state.get("experiment_log", [])
+        stagnation_count = int(state.get("stagnation_count", 0))
+        best_nongit_backup = state.get("best_nongit_backup", best_nongit_backup)
+        log(f"Stage 3 resumed from Round {start_round} (best score={best_min_score}/100).")
+
+    effective_max_rounds = max_rounds
+    express_r3_used = False
+    round_idx = start_round
+    while round_idx <= effective_max_rounds:
+        base_pct = 72 if round_idx == 1 else (86 if round_idx == 2 else 94)
+        emit_live(
+            "phase_started",
+            {
+                "stage_id": f"stage_3_r{round_idx}_judge",
+                "stage_label": f"Local Probes & Jury (Round {round_idx}/{effective_max_rounds})",
+                "progress_pct": base_pct,
+                "detail_fr": f"Running 0-token disk probes and independent Jury review (Round {round_idx})",
+            },
+        )
+        preflight = arena_core.run_local_preflight_probes(
+            cwd,
+            files_touched=current_candidate.get("files_touched") or [],
+            rendered_artifacts=current_candidate.get("rendered_artifacts") or [],
+            active_studios=active_studios,
+            apply_to_workspace=apply_to_workspace,
+            git_root=git_root,
+            temp_git_index=temp_git_index,
+            base_tree_sha=pre_run_git_tree,
+            raw_task=raw_task,
+            backup_entries=pre_run_nongit_backup,
+            run_id=run_id,
+            round_idx=round_idx,
+            runs_dir=runs_dir,
+        )
+        last_preflight = preflight
+        emit_live("preflight_done", {"round": round_idx, **preflight})
+
+        vis_verified = preflight["visual_artifacts"]["verified"]
+        vis_inspect_rule = (
+            "Mandatory visual inspection: Open and inspect EVERY verified file below via read_file before setting world_benchmark_passed: true:\n"
+            + arena_core.format_markdown_bullets(vis_verified)
+            if vis_verified
+            else (
+                "Warning: ZERO verified visual artifact files exist on disk yet for this visual studio (automatic 80/100 visual proof cap applies unless fixed)."
+                if require_visual_proof
+                else "No rendered visual artifact required for this non-visual deliverable."
+            )
+        )
+
+        preflight_md = arena_core.format_preflight_markdown(preflight)
+        champ_file_path = arena_core.write_champion_deliverable_file(
+            run_id,
+            current_candidate,
+            label=f"champion_r{round_idx}",
+            runs_dir=runs_dir,
+        )
+        candidate_md = arena_core.format_champion_markdown(
+            current_candidate,
+            max_deliverable_chars=600 if champ_file_path else 1600,
+            deliverable_file_path=champ_file_path,
+        )
+
+        if judges_count == 1:
+            combined_prompt = f"""Role: Full Jury Judge (Round {round_idx}/{effective_max_rounds})
+
+Fast read-only audit of proofs and world benchmark (1 to 2 min max). Rely on 0-token local preflight probes and targeted file/image reads. NEVER re-run heavy multi-minute scans, full builds, or full video renders.
+
+Audit Mandate
+- Goal: {goal_line}
+- Active studios: {active_studios_line} | Selected skills: {selected_skills_line}
+- Look-Dev bar: {look_dev_brief}
+{opt_brief_line}
+- {speed_rule_judge}
+{f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""}
+- Visual & probe rule: {vis_inspect_rule}
+- Strict concrete proof required: {requires_concrete_proof} (unverified -> auto-capped 80/100); strict world benchmark: {strict_world_benchmark}.
+- Animation & opportunistic probes: Never approve if animation_quality.low_fps_hits is non-empty; check active web/media probes below (ignore skipped ones).
+{inline_req_block}{worker_workspace_block}{compact_contracts_block}
+{preflight_md}
+{candidate_md}
+
+Scoring Rules & Constraints
+- Return 3 genuine 0-100 sub-scores (score_engineering, score_design, score_polish) alongside overall score.
+- Write verdict_summary (1 crisp everyday English sentence, <= 22 words), strengths (2-3 crisp bullets, <= 16 words each), minor_polish_issues, and blocking_issues in plain English ([] if none). Give exact edits in surgical_fix_instructions ONLY if score < {target_score} or blockers exist, and 1 concise reusable lesson in durable_lessons.
+- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+- DON'T penalize invisible internal code comments, private naming style, or formatting nitpicks when user-facing output, tests, and code quality are clean. INSTEAD score strictly on correctness, verified proofs, security boundaries, and real visual/UX craft, returning minor_polish_issues: [] when nothing improves user experience. BECAUSE nitpick deductions unfairly fail clean builds.
+- DON'T misuse blocking_issues or anti_patterns_triggered for minor polish. INSTEAD reserve them for real critical/in-scope defects and put genuine user-visible polish tweaks in minor_polish_issues (-1 pt each, max -3, never triggers a hard cap). BECAUSE fair calibration avoids wasted revision loops. Zero em-dashes or en-dashes.
+"""
+            j_outcomes = [
+                await safe_run_agent(
+                    f"stage_3_r{round_idx}_judge",
+                    combined_prompt,
+                    judge_schema,
+                    role=f"R{round_idx} · Full Jury Judge",
+                    workspace="inherit",
+                    model=devil_model,
+                    retries=0,
+                    detail_fr="Auditing engineering proofs, design craft, and world benchmark",
+                )
+            ]
+        else:
+            delta_note = (
+                "First evaluation round: verify every requirement, skill rule, and test proof thoroughly."
+                if round_idx == 1
+                else "Delta verification round: focus on the git diff, whether all Round 1 blockers are truly resolved, and zero regressions."
+            )
+            tech_turn_prompt = f"""Role: Engineering & Proof Audit (Round {round_idx}/{effective_max_rounds})
+
+{delta_note}
+{opt_brief_line}
+
+{preflight_md}
+{candidate_md}
+
+Scoring Rules
+- Strict concrete proof required: {requires_concrete_proof} (unverified -> auto-capped 80/100).
+- Return 3 genuine 0-100 sub-scores (score_engineering, score_design, score_polish) alongside overall score.
+- Reserve minor_polish_issues (-1 pt each, max -3) for genuine user-visible polish; NEVER penalize invisible internal code comments or formatting nitpicks when tests, output, and code quality are clean.
+- Give concise exact edits in surgical_fix_instructions ONLY if score < {target_score} or blockers exist, and 1 concise reusable lesson in durable_lessons (plain English, zero long dashes).
+"""
+
+            ab_judge_md = (
+                f"\nReal-Pixel Visual A/B Decision\n- Winner: {ab_visual_decision.get('winner_label', '?')} ({ab_visual_decision.get('winner_artifact_path', '')})\n- Rationale: {arena_core.truncate_clean_boundary(ab_visual_decision.get('visual_rationale_fr', ''), 200)}\n"
+                if isinstance(ab_visual_decision, dict) and ab_visual_decision
+                else ""
+            )
+            bench_prompt = f"""Role: World Benchmark Judge (Round {round_idx}/{effective_max_rounds})
+
+Fresh-eyes fast read-only audit (1 to 2 min max). {speed_rule_judge}
+
+Audit Mandate
+- Goal: {goal_line}
+- Look-Dev bar: {look_dev_brief}
+{f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""}
+{opt_brief_line}
+- Visual & probe rule: {vis_inspect_rule}
+- Strict world benchmark required: {strict_world_benchmark}.
+- Animation & opportunistic probes: Any choppy low-frame slideshow (< 20 frames or < 15 fps) on an animation/mascot/video request is a hard blocker; check active web/media probes below (ignore skipped ones).
+{inline_req_block}{ab_judge_md}{worker_workspace_block}{compact_contracts_block}
+{preflight_md}
+{candidate_md}
+
+Scoring Rules & Constraints
+- Return 3 genuine 0-100 sub-scores (score_engineering, score_design, score_polish) alongside overall score.
+- Write verdict_summary (1 crisp everyday English sentence, <= 22 words), strengths (2-3 crisp bullets, <= 16 words each), minor_polish_issues, and blocking_issues in plain English ([] if none). Zero em-dashes or en-dashes.
+- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+- DON'T penalize invisible internal code comments or formatting nitpicks when user-facing output, tests, and code quality are clean. INSTEAD evaluate real rendered pixels, usability, and in-scope craft, returning minor_polish_issues: [] when clean. BECAUSE internal style nitpicks degrade signal and trigger unnecessary retries.
+- DON'T set world_benchmark_passed: false or anti_patterns_triggered for minor polish or out-of-scope viewports. INSTEAD reserve them for real critical defects and place optional user-visible polish tweaks in minor_polish_issues (-1 pt each, max -3, never triggers a hard cap). BECAUSE fair scoring separates polish from blockers.
+"""
+
+            async def run_dual_judge(slot):
+                if slot == "tech":
+                    return await safe_call_stateful_agent(
+                        tech_judge_handle,
+                        f"stage_3_r{round_idx}_judge",
+                        tech_turn_prompt,
+                        judge_schema,
+                        role=f"R{round_idx} · Engineering & Proof Judge",
+                        model_label=model_tier,
+                        detail_fr=f"Auditing proofs and engineering quality (round {round_idx})",
+                    )
+                j_title = "World Benchmark Judge" if slot == "bench" else {3: "Adversarial Edge-Case & Security Judge", 4: "Spec Traceability & UX Flow Judge"}.get(int(slot.split("_", 1)[1]), f"Independent Specialist Judge #{slot.split('_', 1)[1]}")
+                return await safe_run_agent(
+                    f"stage_3_r{round_idx}_judge",
+                    bench_prompt if slot == "bench" else bench_prompt.replace("Role: World Benchmark Judge", f"Role: {j_title}", 1),
+                    judge_schema,
+                    role=f"R{round_idx} · {j_title}",
+                    workspace="inherit",
+                    model=devil_model,
+                    retries=0,
+                    detail_fr=f"Comparing pixels against Apple/Linear/Pixar benchmark (round {round_idx})",
+                )
+
+            j_outcomes = await parallel(["tech", "bench"] + [f"extra_{k}" for k in range(3, judges_count + 1)], run_dual_judge)
+
+        raw_verdicts = []
+        for o in j_outcomes:
+            if o["ok"]:
+                v_copy = dict(o["value"])
+                v_copy["judge"] = o["label"]
+                raw_verdicts.append(v_copy)
+        if not raw_verdicts:
+            log(f"Round {round_idx}: judges unavailable, keeping current best champion.")
+            break
+
+        verdicts = arena_core.enforce_dual_caps(
+            raw_verdicts,
+            strict_proof=requires_concrete_proof,
+            strict_benchmark=strict_world_benchmark,
+            deliverable_text=_deliverable_text(current_candidate),
+            disk_dash_hits=preflight["disk_long_dashes"],
+            require_visual_proof=bool(requires_concrete_proof and preflight["visual_artifacts"]["required"]),
+            verified_visual_artifacts=preflight["visual_artifacts"]["verified"],
+            static_errors=preflight["static_checks"],
+            animation_quality=preflight.get("animation_quality"),
+            web_probe=preflight.get("web_probe"),
+            media_probe=preflight.get("media_probe"),
+        )
+        ranking = arena_core.compute_round_ranking(verdicts)
+        telemetry.record_round_caps(ranking)
+
+        git_action = "none"
+        if round_idx == 1 or ranking["rank_tuple"] > best_rank_tuple:
+            decision = "KEEP"
+            best_rank_tuple = ranking["rank_tuple"]
+            best_min_score = ranking["min_score"]
+            best_avg_score = ranking["avg_score"]
+            best_champion = current_candidate
+            best_verdicts = verdicts
+            stagnation_count = 0
+            if git_enabled:
+                snap_tree, snap_files = arena_core.snapshot_git_tree(git_root, temp_git_index)
+                if snap_tree:
+                    best_git_tree, best_git_files = snap_tree, snap_files
+                    git_action = f"checkpoint:{snap_tree[:8]}"
+            elif apply_to_workspace and backup_safety:
+                bak_dir = os.path.join(runs_dir, run_id, "backups", f"round_{round_idx}")
+                bak_paths = arena_core._dedupe_str_list(list(current_candidate.get("files_touched") or []) + (list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else []))
+                saved_bak = arena_core.snapshot_owned_scopes_backup(cwd, bak_paths, bak_dir)
+                if saved_bak:
+                    best_nongit_backup = saved_bak
+                    git_action = f"backup:{len(saved_bak)}files"
+        else:
+            decision = "DISCARD"
+            stagnation_count += 1
+            if git_enabled and best_git_tree:
+                ok_r = arena_core.restore_git_tree(git_root, temp_git_index, best_git_tree, best_git_files)
+                git_action = f"rollback:{best_git_tree[:8]}({'ok' if ok_r else 'err'})"
+            elif best_nongit_backup:
+                ok_r = arena_core.restore_workspace_files(best_nongit_backup)
+                git_action = f"backup_restore({'ok' if ok_r else 'err'})"
+
+        round_entry = {
+            "round": round_idx,
+            "decision": decision,
+            "git_action": git_action,
+            "scores": {v["judge"]: v["score"] for v in verdicts},
+            "min_score": ranking["min_score"],
+            "avg_score": ranking["avg_score"],
+            "blocking_issues": ranking["blocking_total"],
+            "visual_artifacts_verified": len(preflight["visual_artifacts"]["verified"]),
+            "disk_long_dashes": preflight["disk_long_dashes"]["total_count"],
+        }
+        experiment_log.append(round_entry)
+        emit_live(
+            "round_judged",
+            {
+                **round_entry,
+                "verdicts": verdicts,
+                "rendered_artifacts": preflight["visual_artifacts"]["verified"],
+            },
+        )
+        log(
+            f"Round {round_idx} [{decision}]: min={ranking['min_score']}/100, avg={ranking['avg_score']}/100, "
+            f"blockers={ranking['blocking_total']} | visuals={len(preflight['visual_artifacts']['verified'])} | backup={git_action}"
+        )
+
+        # Crash-safe checkpoint after EVERY Stage 3 round
+        state["phase_completed"] = f"stage_3_round_{round_idx}"
+        state["stage_3_completed_rounds"] = round_idx
+        state["best_champion"] = best_champion
+        state["best_rank_tuple"] = list(best_rank_tuple)
+        state["best_min_score"] = best_min_score
+        state["best_avg_score"] = best_avg_score
+        state["best_verdicts"] = best_verdicts
+        state["experiment_log"] = experiment_log
+        state["stagnation_count"] = stagnation_count
+        state["best_nongit_backup"] = best_nongit_backup
+        persist_state(run_id, state)
+
+        benchmark_gate_ok = ranking["all_benchmarks_passed"] if strict_world_benchmark else True
+        if ranking["min_score"] >= target_score and ranking["blocking_total"] == 0 and benchmark_gate_ok:
+            log(f"World-class target reached (>= {target_score}/100, 0 blockers) on Round {round_idx}!")
+            break
+
+        wall_elapsed_s = time.monotonic() - run_t0
+        if max_wall_minutes is not None and max_wall_minutes > 0.0 and wall_elapsed_s >= max_wall_minutes * 60.0:
+            log(f"Wall-time budget reached ({wall_elapsed_s / 60.0:.1f} min >= {max_wall_minutes:.0f} min); stopping cleanly on best champion.")
+            break
+        if stagnation_count >= 2:
+            log("Stagnation guard (>= 2 non-improving rounds); stopping on best champion.")
+            break
+
+        if round_idx == effective_max_rounds:
+            if not express_r3_used and arena_core.should_run_express_round_3(
+                ranking, target_score, profile_name, wall_elapsed_s=wall_elapsed_s, max_wall_minutes=max_wall_minutes
+            ):
+                express_r3_used = True
+                effective_max_rounds += 1
+                log(f"Express Round 3 activated (score {ranking['min_score']}/100 close to {target_score}/100, <= 2 polish points).")
+            else:
+                log("Maximum rounds reached; keeping best verified champion.")
+                break
+
+        # Full-context Vision-First Surgical Improver
+        fix_mode = "CREATIVE_FORK" if stagnation_count >= 1 else "SURGICAL_UPGRADE"
+        emit_live(
+            "phase_started",
+            {
+                "stage_id": f"stage_3_r{round_idx}_improve",
+                "stage_label": f"Vision-First Surgical Improver (Round {round_idx + 1})",
+                "progress_pct": min(92, base_pct + 9),
+                "detail_fr": "Inspecting captures and fixing every Jury finding surgically",
+            },
+        )
+        fix_briefs = [
+            {
+                "judge": v["judge"],
+                "score": v["score"],
+                "sub_scores": {
+                    "engineering": v.get("score_engineering"),
+                    "design": v.get("score_design"),
+                    "polish": v.get("score_polish"),
+                },
+                "caps_applied": v.get("caps_applied", []),
+                "blocking_issues": v["blocking_issues"],
+                "minor_polish_issues": v.get("minor_polish_issues", []),
+                "strengths_to_preserve": v.get("strengths") or v.get("points_forts_fr") or [],
+                "anti_patterns": v["anti_patterns_triggered"],
+                "surgical_fix_instructions": v.get("surgical_fix_instructions", ""),
+            }
+            for v in verdicts
+        ]
+        imp_ws_note = (
+            "Update the real workspace files cleanly on top of the best champion, run verification checks ONCE "
+            "at the end of your patch (100% silently, 0 visible window, never loop heavy scans/builds), "
+            "produce/update real rendered visual proofs in `rendered_artifacts` if visual studio, and return."
+            if apply_to_workspace
+            else "Return the complete upgraded deliverable in `deliverable` strictly resolving every blocking issue."
+        )
+
+        vis_to_inspect = preflight["visual_artifacts"]["verified"]
+        if vis_to_inspect:
+            imp_vision_rule = (
+                "Vision-First Mandate\n"
+                "Before editing any visual/UI/3D/video/brand code, open and inspect these current rendered files via read_file:\n"
+                + arena_core.format_markdown_bullets(vis_to_inspect)
+                + "\nAfter fixing, re-render silently (headless/offscreen, 0 visible window), inspect the updated PNGs via read_file, and return the refreshed paths in rendered_artifacts.\n"
+            )
+        elif require_visual_proof:
+            imp_vision_rule = (
+                "Vision-First Mandate\n"
+                "ZERO verified visual artifacts exist on disk yet. After fixing, render real visual proof PNGs silently "
+                "(headless/offscreen, 0 visible window), inspect them via read_file, and list their exact paths in rendered_artifacts.\n"
+            )
+        else:
+            imp_vision_rule = ""
+
+        ab_block = (
+            f"\nVisual A/B Decision to Honor\n- Winner: {ab_visual_decision.get('winner_label', '?')} ({ab_visual_decision.get('winner_artifact_path', '')})\n- Rationale: {arena_core.truncate_clean_boundary(ab_visual_decision.get('visual_rationale_fr', ''), 200)}\n"
+            if isinstance(ab_visual_decision, dict) and ab_visual_decision
+            else ""
+        )
+
+        imp_followup_block = await poll_live_followups(f"stage_3_r{round_idx}_improve")
+        critique_md = arena_core.format_judge_critique_markdown(fix_briefs)
+        best_champ_file_path = arena_core.write_champion_deliverable_file(
+            run_id,
+            best_champion,
+            label=f"champion_best_r{round_idx}",
+            runs_dir=runs_dir,
+        )
+        best_champ_md = arena_core.format_champion_markdown(
+            best_champion,
+            max_deliverable_chars=420 if best_champ_file_path else 1600,
+            deliverable_file_path=best_champ_file_path,
+        )
+
+        imp_prompt = f"""Role: Surgical Improver (Round {round_idx + 1} · {fix_mode})
+
+Fix EVERY blocking issue, minor polish issue, cap trigger, disk error, and anti-pattern listed right below WITHOUT breaking existing strengths, Look-Dev, or quality gates.
+{imp_followup_block}
+{critique_md}
+{preflight_md}
+{imp_vision_rule}
+Mission & Project Dossier
+- Goal: {goal_line}
+- Look-Dev bar: {look_dev_brief}
+{opt_brief_line}
+{inline_req_block}{ab_block}{worker_workspace_block}{compact_contracts_block}
+{best_champ_md}
+
+Constraints & Execution Rule
+- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+{speed_rule_lead}
+- DON'T return the prior deliverable unchanged or regress strengths_to_preserve. INSTEAD resolve every blocker, minor polish item, cap trigger, and Live User Follow-Up Steering surgically. BECAUSE regressions trigger automatic Git/backup rollback.
+- DON'T edit visual UI blind, spawn visible windows, or loop heavy builds mid-patch. INSTEAD inspect current PNGs via read_file, apply patches, run the full verification suite ONCE silently (headless, 0 visible windows), and inspect refreshed PNGs via read_file. BECAUSE verified pixels and single-pass QA protect quality and wall budget.
+- DON'T emit em-dashes/en-dashes or personal user paths. INSTEAD keep portable paths and zero long dashes. BECAUSE preflight probes auto-cap anti-patterns at 75/100.
+- Execution rule: {imp_ws_note}
+"""
+        imp_res = await safe_run_agent(
+            f"stage_3_r{round_idx}_improve",
+            imp_prompt,
+            champion_schema,
+            role=f"R{round_idx + 1} · Vision-First Improver",
+            workspace="inherit",
+            model=model_tier,
+            retries=0,
+            detail_fr="Fixing every Jury note and re-verifying silently",
+        )
+        if not imp_res["ok"]:
+            log("Surgical Improver failed; stopping cleanly on best verified champion.")
+            break
+        current_candidate = arena_core.sanitize_payload_dashes(imp_res["value"])
+        state["next_candidate"] = current_candidate
+        persist_state(run_id, state)
+        round_idx += 1
+
+    if tech_judge_handle is not None:
+        del tech_judge_handle
+        tech_judge_handle = None
+
+    # -----------------------------------------------------------------------
+    # DOMAIN MEMORY UPDATE & FINAL TELEMETRY
+    # -----------------------------------------------------------------------
+    collected_lessons = []
+    for v in best_verdicts:
+        collected_lessons.extend(v.get("durable_lessons") or v.get("durable_lessons_fr") or [])
+    collected_lessons = arena_core._dedupe_str_list(collected_lessons)[:3]
+
+    memory_saved = False
+    if save_memory and collected_lessons:
+        memory_saved = arena_core.append_memory_lessons(raw_task, collected_lessons, studios=active_studios)
+
+    summary_line = f"FoxSwarm v1.0 ({profile_name}): min score {best_min_score}/100, avg {best_avg_score}/100."
+    blind_audit = {
+        "approved": best_min_score >= target_score,
+        "final_score": best_min_score,
+        "verified_evidence": [v.get("verdict_summary") or v.get("verdict_fr") or v.get("verdict", "") for v in best_verdicts],
+        "durable_lessons": collected_lessons,
+        "durable_lessons_fr": collected_lessons,
+        "executive_summary": summary_line,
+        "executive_summary_fr": summary_line,
+    }
+
+    telemetry_summary = telemetry.summary()
+    result = {
+        "engine_version": "foxswarm-1.0-adaptive",
+        "profile": profile_name,
+        "execution_mode": execution_mode,
+        "effective_workspace": comp_workspace,
+        "direct_disjoint_write": direct_disjoint_write,
+        "fast_start": fast_start_enabled,
+        "fast_start_sharpen_fallback": fast_start_needs_sharpen,
+        "max_wall_minutes": max_wall_minutes,
+        "run_id": run_id,
+        "raw_task": raw_task,
+        **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+        **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+        "active_studios": active_studios,
+        "active_studio_names": studio_blend["active_studio_names"],
+        "is_hybrid_studio": studio_blend["is_hybrid"],
+        "conversation_context_used": bool(conversation_context),
+        "free_ram_gb_at_start": free_ram_gb,
+        "competitors_requested": competitors_count,
+        "wave_size": wave_size,
+        "waves_run": waves_run,
+        "competitors_succeeded": total_succeeded,
+        "competitors_isolated_failures": total_failed,
+        "judges_panel_size": judges_count,
+        "skills_used": director_pack.get("selected_skills", []),
+        "mcp_servers_used": director_pack.get("selected_mcp_servers", []),
+        "grounding_enabled": enable_grounding,
+        "grounding_sources_count": len(grounding_dossier.get("verified_references", [])),
+        "git_safety_active": git_enabled,
+        "pre_run_git_tree": pre_run_git_tree[:12] if pre_run_git_tree else None,
+        "require_visual_proof": require_visual_proof,
+        "visual_ab_enabled": enable_visual_ab,
+        "ab_visual_decision": ab_visual_decision,
+        "preflight_final": last_preflight,
+        "memory_updated": memory_saved,
+        "best_min_score": best_min_score,
+        "best_avg_score": best_avg_score,
+        "rounds_run": len(experiment_log),
+        "experiment_log": experiment_log,
+        "best_verdicts": best_verdicts,
+        "blind_audit": blind_audit,
+        "best_champion": best_champion,
+        "telemetry": telemetry_summary,
+    }
+    state["phase_completed"] = "done"
+    state["execution_mode"] = execution_mode
+    state["effective_workspace"] = comp_workspace
+    state["telemetry"] = telemetry_summary
+    state["final_summary"] = {
+        "engine_version": "foxswarm-1.0-adaptive",
+        "profile": profile_name,
+        "execution_mode": execution_mode,
+        "best_min_score": best_min_score,
+        "best_avg_score": best_avg_score,
+        "total_agents_spawned": telemetry_summary["total_agents_spawned"],
+        "total_wall_s": telemetry_summary["total_wall_s"],
+    }
+    persist_state(run_id, state)
+    emit_live(
+        "run_finished",
+        {
+            "execution_mode": execution_mode,
+            "effective_workspace": comp_workspace,
+            "direct_disjoint_write": direct_disjoint_write,
+            "best_min_score": best_min_score,
+            "best_avg_score": best_avg_score,
+            "rounds_run": len(experiment_log),
+            "total_agents_spawned": telemetry_summary["total_agents_spawned"],
+            "total_wall_s": telemetry_summary["total_wall_s"],
+            "approved": best_min_score >= target_score,
+            "summary_fr": summary_line,
+        },
+    )
+    arena_core.update_latest_run_pointer(
+        run_id,
+        "done",
+        raw_task=raw_task,
+        extra={
+            "profile": profile_name,
+            "active_studios": active_studios,
+            "fast_start": fast_start_enabled,
+            "best_min_score": best_min_score,
+            "best_avg_score": best_avg_score,
+            **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+            **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+        },
+        runs_dir=runs_dir,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+except BaseException as exc:
+    try:
+        exc_name = type(exc).__name__
+        is_cancel = exc_name in ("CancelledError", "KeyboardInterrupt", "GeneratorExit") or "cancel" in str(exc).lower()
+        term_status = "cancelled" if is_cancel else "failed"
+        err_msg = f"{exc_name}: {str(exc)[:220]}"
+        state["status"] = term_status
+        state["error"] = err_msg
+        persist_state(run_id, state)
+        emit_live(
+            "run_finished",
+            {
+                "status": term_status,
+                "error": err_msg,
+                "approved": False,
+                "summary_fr": "Swarm cancelled by user" if is_cancel else f"Swarm stopped ({exc_name})",
+            },
+        )
+        arena_core.update_latest_run_pointer(
+            run_id,
+            term_status,
+            raw_task=raw_task,
+            extra={"profile": profile_name, "error": err_msg},
+            runs_dir=runs_dir,
+        )
+    except Exception:
+        pass
+    raise
+finally:
+    if tech_judge_handle is not None:
+        del tech_judge_handle
+    if temp_git_dir and os.path.exists(temp_git_dir):
+        shutil.rmtree(temp_git_dir, ignore_errors=True)

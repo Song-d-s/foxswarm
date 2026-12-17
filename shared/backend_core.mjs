@@ -1,0 +1,6019 @@
+/**
+ * FoxSwarm - Shared Read-Only Data & Translation Engine.
+ *
+ * Powers BOTH:
+ * - Native Antigravity Sidecar (`sidecars/foxswarm/main.mjs` -> Aux Pane + `sidecar://` pill)
+ * - Native Antigravity MCP App (`mcp/foxswarm_app_server.mjs` -> Full-Screen Left Sidebar `global`)
+ *
+ * Reads strictly read-only from:
+ * - ~/.gemini/foxswarm/runs (and legacy skills/foxswarm or max-quality-arena runs directories)
+ * - ~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl
+ */
+
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __coreDir = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = resolve(__coreDir, '..');
+const HOME_DIR = homedir();
+const PREFS_FILE =
+  process.env.FOXSWARM_PREFS_FILE ||
+  process.env.ARENA_PREFS_FILE ||
+  join(PLUGIN_ROOT, '.cache', 'ui_prefs.json');
+const PREFS_DIR = dirname(PREFS_FILE);
+
+const VALID_GRAPH_VIEWS = new Set(['steps', 'network']);
+
+const DEFAULT_UI_PREFS = Object.freeze({
+  showSubagents: false,
+  focusMode: false,
+  hideInactive: false,
+  graphView: 'steps',
+  updatedAt: 0,
+});
+
+let _prefsCache = { k: '', val: { ...DEFAULT_UI_PREFS } };
+
+export function getUiPrefs() {
+  const k = statKey(PREFS_FILE);
+  if (!k) {
+    return { ...DEFAULT_UI_PREFS };
+  }
+  if (_prefsCache.k === k) {
+    return { ..._prefsCache.val };
+  }
+  try {
+    const raw = JSON.parse(readFileSync(PREFS_FILE, 'utf8'));
+    const val = {
+      showSubagents: Boolean(raw?.showSubagents),
+      focusMode: Boolean(raw?.focusMode),
+      hideInactive: Boolean(raw?.hideInactive),
+      graphView: VALID_GRAPH_VIEWS.has(raw?.graphView) ? raw.graphView : 'steps',
+      updatedAt: Number(raw?.updatedAt || 0) || Math.round(statSync(PREFS_FILE).mtimeMs),
+    };
+    _prefsCache = { k, val };
+    return { ...val };
+  } catch {
+    return { ...DEFAULT_UI_PREFS };
+  }
+}
+
+export function setUiPrefs(patch = {}) {
+  const cur = getUiPrefs();
+  const next = {
+    showSubagents:
+      patch.showSubagents !== undefined ? Boolean(patch.showSubagents) : cur.showSubagents,
+    focusMode: patch.focusMode !== undefined ? Boolean(patch.focusMode) : cur.focusMode,
+    hideInactive:
+      patch.hideInactive !== undefined ? Boolean(patch.hideInactive) : cur.hideInactive,
+    graphView: VALID_GRAPH_VIEWS.has(patch.graphView) ? patch.graphView : cur.graphView,
+    updatedAt: Date.now(),
+  };
+  try {
+    mkdirSync(PREFS_DIR, { recursive: true });
+    const tmp = `${PREFS_FILE}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    renameSync(tmp, PREFS_FILE);
+    _prefsCache = { k: statKey(PREFS_FILE), val: next };
+  } catch {
+    try {
+      mkdirSync(PREFS_DIR, { recursive: true });
+      writeFileSync(PREFS_FILE, JSON.stringify(next, null, 2), 'utf8');
+      _prefsCache = { k: statKey(PREFS_FILE), val: next };
+    } catch {
+      _prefsCache = { k: `mem:${next.updatedAt}`, val: next };
+    }
+  }
+  return { ...next };
+}
+
+export function resolveRunsDirs() {
+  const envDir = process.env.FOXSWARM_RUNS_DIR || process.env.ARENA_RUNS_DIR;
+  if (envDir) return [resolve(envDir)];
+  return [
+    join(HOME_DIR, '.gemini', 'foxswarm', 'runs'),
+    join(PLUGIN_ROOT, 'skills', 'foxswarm', 'runs'),
+    join(HOME_DIR, '.gemini', 'config', 'skills', 'foxswarm', 'runs'),
+    join(HOME_DIR, '.gemini', 'config', 'skills', 'max-quality-arena', 'runs'),
+    join(HOME_DIR, 'Desktop', 'Antigravity', 'skills', 'max-quality-arena', 'runs'),
+  ];
+}
+
+export const RUNS_DIRS = resolveRunsDirs();
+export const RUNS_DIR = RUNS_DIRS.find((d) => existsSync(d)) || RUNS_DIRS[0];
+
+export const BRAIN_DIR =
+  process.env.FOXSWARM_BRAIN_DIR ||
+  process.env.ARENA_BRAIN_DIR ||
+  join(HOME_DIR, '.gemini', 'antigravity', 'brain');
+
+function findRunDir(runId) {
+  if (!isValidRunId(runId)) return null;
+  for (const root of RUNS_DIRS) {
+    const cand = join(root, runId);
+    if (existsSync(cand)) return cand;
+  }
+  return null;
+}
+
+export const APP_DATA_DIR = resolve(BRAIN_DIR, '..');
+export const ANNOTATIONS_DIR = join(APP_DATA_DIR, 'annotations');
+export const SUMMARIES_DB_PATH = join(APP_DATA_DIR, 'conversation_summaries.db');
+
+const _convTitleCache = new Map();
+let _sqliteModule = undefined;
+let _summariesDb = null;
+
+function decodePbtxtString(raw) {
+  if (!raw) return '';
+  try {
+    // Decode octal UTF-8 byte escapes (\303\251 -> é) and standard escapes cleanly
+    const bytes = [];
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === '\\' && i + 1 < raw.length) {
+        const oct = raw.slice(i + 1, i + 4);
+        if (/^[0-7]{3}$/.test(oct)) {
+          bytes.push(parseInt(oct, 8));
+          i += 3;
+          continue;
+        }
+        const nxt = raw[i + 1];
+        if (nxt === 'n') bytes.push(10);
+        else if (nxt === 't') bytes.push(9);
+        else if (nxt === '"' || nxt === '\\' || nxt === "'") bytes.push(nxt.charCodeAt(0));
+        else bytes.push(nxt.charCodeAt(0));
+        i += 1;
+        continue;
+      }
+      const buf = Buffer.from(raw[i], 'utf8');
+      for (const b of buf) bytes.push(b);
+    }
+    return Buffer.from(bytes).toString('utf8').trim();
+  } catch {
+    return raw.trim();
+  }
+}
+
+async function initSqliteLazy() {
+  if (_sqliteModule !== undefined) return _sqliteModule;
+  try {
+    _sqliteModule = await import('node:sqlite');
+  } catch {
+    _sqliteModule = null;
+  }
+  return _sqliteModule;
+}
+export async function ensureSqliteReady() {
+  return initSqliteLazy();
+}
+// Warm up node:sqlite asynchronously at startup so getConversationTitle stays synchronous & < 1 ms
+initSqliteLazy();
+
+/**
+ * Reads the real user-visible Antigravity conversation title (`Nettoyage`, `ViralAppRadar`, etc.)
+ * strictly read-only from:
+ * 1. <appData>/annotations/<convId>.pbtxt (user-set title)
+ * 2. <appData>/conversation_summaries.db (Antigravity auto-generated title)
+ */
+export function getConversationTitle(convId) {
+  if (!convId || !isValidConvId(convId)) return '';
+
+  // 1. Check user annotation .pbtxt first (instant & reflects live renames)
+  const annPath = join(ANNOTATIONS_DIR, `${convId}.pbtxt`);
+  const annKey = existsSync(annPath) ? statKey(annPath) : '';
+  const dbKey = existsSync(SUMMARIES_DB_PATH) ? statKey(SUMMARIES_DB_PATH) : '';
+  const ck = `${annKey}|${dbKey}`;
+  const hit = _convTitleCache.get(convId);
+  if (hit && hit.k === ck) return hit.title;
+
+  let title = '';
+  if (annKey) {
+    try {
+      const txt = readFileSync(annPath, 'utf8');
+      const m = txt.match(/(?:^|\s)title\s*:\s*"((?:\\.|[^"\\])*)"/);
+      if (m && m[1]) {
+        title = stripLongDashes(decodePbtxtString(m[1]));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 2. Fallback to Antigravity conversation_summaries.db (auto-generated sidebar titles)
+  if (!title && dbKey && _sqliteModule?.DatabaseSync) {
+    try {
+      if (!_summariesDb) {
+        _summariesDb = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+      }
+      const row = _summariesDb
+        .prepare('SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
+        .get(convId);
+      if (row && typeof row.title === 'string' && row.title.trim()) {
+        title = stripLongDashes(row.title.trim());
+      }
+    } catch {
+      _summariesDb = null;
+    }
+  }
+
+  _convTitleCache.set(convId, { k: ck, title });
+  return title;
+}
+
+const RUN_ID_RE = /^[A-Za-z0-9_.-]{3,160}$/;
+const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.gif']);
+
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.gif': 'image/gif',
+};
+
+const _liveEventsCache = new Map();
+const _arenaStateCache = new Map();
+const _transcriptCache = new Map();
+const _snapshotCache = new Map();
+const _liveChatCache = new Map();
+const _continuousChatCache = new Map();
+const _brainHeadCache = new Map(); // convId -> { k, meta }
+const _parentRunsCache = new Map(); // convId -> { k, runIds }
+const _parentCancelCache = new Map(); // key -> { k, result }
+const _parentQueueCache = new Map(); // key -> { k, queued }
+const _foxswarmTriggerCache = new Map(); // convId -> { k, hasTrigger }
+let _brainScanAt = 0;
+let _brainDirKey = '';
+let _brainDirCount = -1;
+let _brainArenaList = [];
+let _runsListCache = { key: '', runs: [] };
+
+function statKey(p) {
+  try {
+    const s = statSync(p);
+    return `${s.mtimeMs}:${s.size}`;
+  } catch {
+    return '';
+  }
+}
+
+function readHeadBytes(filePath, maxBytes = 10240) {
+  let fd = -1;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== -1) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+function readTailBytes(filePath, maxBytes = 163840) {
+  let fd = -1;
+  try {
+    const st = statSync(filePath);
+    const size = st.size;
+    const len = Math.min(size, maxBytes);
+    const pos = Math.max(0, size - len);
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(len);
+    const n = readSync(fd, buf, 0, len, pos);
+    const text = buf.subarray(0, n).toString('utf8');
+    if (pos > 0) {
+      const nl = text.indexOf('\n');
+      return nl !== -1 ? text.slice(nl + 1) : '';
+    }
+    return text;
+  } catch {
+    return '';
+  } finally {
+    if (fd !== -1) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
+ * Lightweight RAM-cached indexer of real Arena sub-agent conversations in brain/.
+ * Reads only the first 10 KB of each transcript.jsonl once per mtimeMs (< 1 ms after warm-up).
+ * Works with ZERO project file required, both live in-flight (via [ARENA_TAG]) and retroactively for v4 runs.
+ */
+function getArenaBrainIndex() {
+  const now = Date.now();
+  if (!existsSync(BRAIN_DIR)) return [];
+  const dirs = readdirSync(BRAIN_DIR, { withFileTypes: true });
+  const brainDirKey = statKey(BRAIN_DIR);
+  if (
+    _brainArenaList.length > 0 &&
+    dirs.length === _brainDirCount &&
+    brainDirKey &&
+    brainDirKey === _brainDirKey &&
+    now - _brainScanAt < 4000
+  ) {
+    return _brainArenaList;
+  }
+  _brainScanAt = now;
+  _brainDirKey = brainDirKey;
+  _brainDirCount = dirs.length;
+  const out = [];
+
+  for (const d of dirs) {
+    if (!d.isDirectory() || !isValidConvId(d.name)) continue;
+    const trPath = join(BRAIN_DIR, d.name, '.system_generated', 'logs', 'transcript.jsonl');
+    const k = statKey(trPath);
+    if (!k) continue;
+
+    let hit = _brainHeadCache.get(d.name);
+    if (!hit || hit.k !== k) {
+      const head = readHeadBytes(trPath, 131072);
+      const firstLineJson = head.split(/\r?\n/)[0] || '';
+      const step0 = safeJsonParse(firstLineJson, null);
+      const rawContent = String(step0?.content || '').replace(/^<USER_REQUEST>\s*/i, '').trim();
+      const firstLine = (rawContent.split(/\r?\n/)[0] || '').trim();
+      const tagMatch =
+        rawContent.match(/\[ARENA_TAG\s+run=([^\s\]]+)\s+agent=([^\s\]]+)\]/i) ||
+        head.match(/\[ARENA_TAG\s+run=([^\s\]]+)\s+agent=([^\s\]]+)\]/i);
+      const headLow = head.slice(0, 10240).toLowerCase();
+      const isArena =
+        Boolean(tagMatch) ||
+        headLow.includes('foxswarm') ||
+        headLow.includes('max quality arena') ||
+        headLow.includes('4-judge independent panel') ||
+        headLow.includes('your assigned angle:') ||
+        headLow.includes("you are 'juge") ||
+        headLow.includes("you are 'judge") ||
+        headLow.includes('lead synthesizer') ||
+        headLow.includes('lead integrator') ||
+        headLow.includes('grand finale synthesizer') ||
+        headLow.includes('lead architect') ||
+        headLow.includes('studio grounding') ||
+        headLow.includes('# specialist:') ||
+        headLow.includes('# parallel module builder:') ||
+        headLow.includes('# surgical improver') ||
+        headLow.includes('# creative & technical director') ||
+        headLow.includes('# reference grounder:') ||
+        headLow.includes('# engineering & proof judge') ||
+        headLow.includes('# world benchmark judge') ||
+        headLow.includes('# full jury judge') ||
+        headLow.includes('role: specialist') ||
+        headLow.includes('role: parallel module builder') ||
+        headLow.includes('role: surgical improver') ||
+        headLow.includes('role: creative & technical director') ||
+        headLow.includes('role: reference grounder') ||
+        headLow.includes('role: engineering & proof judge') ||
+        headLow.includes('role: world benchmark judge') ||
+        headLow.includes('role: full jury judge') ||
+        headLow.includes('role: group synthesizer') ||
+        headLow.includes('role: group integrator') ||
+        headLow.includes('role: lead synthesizer') ||
+        headLow.includes('role: lead integrator') ||
+        headLow.includes('role: real-pixel visual a/b');
+
+      const createdMs = step0?.created_at ? Date.parse(step0.created_at) : 0;
+      const mtimeMs = Number(k.split(':')[0]) || 0;
+      hit = {
+        k,
+        meta: isArena
+          ? {
+              convId: d.name,
+              tagRun: tagMatch ? tagMatch[1] : null,
+              tagAgent: tagMatch ? tagMatch[2] : null,
+              firstLine,
+              firstLineLow: firstLine.toLowerCase(),
+              headLow,
+              createdMs: Number.isFinite(createdMs) ? createdMs : mtimeMs,
+              mtimeMs,
+            }
+          : null,
+      };
+      _brainHeadCache.set(d.name, hit);
+    }
+    if (hit.meta) out.push(hit.meta);
+  }
+
+  _brainArenaList = out;
+  return out;
+}
+
+function parseRunStartMs(runId) {
+  const m = String(runId || '').match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_/);
+  if (!m) return 0;
+  // Local timestamp in run_id
+  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  return dt.getTime();
+}
+
+function extractTaskTokens(rawTask) {
+  const stop = new Set([
+    'refonte', 'complete', 'studio', 'mondial', 'qualite', 'maximale', 'video', 'avec',
+    'pour', 'dans', 'sans', 'plus', 'tout', 'tous', 'cette', 'faire', 'creer', 'mode',
+    'presentation', 'world', 'class', 'overhaul', 'arena', 'authoritative', 'architecture',
+  ]);
+  return String(rawTask || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9à-ÿ]+/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !stop.has(w))
+    .slice(0, 6);
+}
+
+function attachBrainConversationIds(runId, rawTask, agents, verdicts, runDir) {
+  const index = getArenaBrainIndex();
+  if (!index.length) return;
+
+  const byTag = new Map();
+  const byConvId = new Map();
+  for (const item of index) {
+    byConvId.set(item.convId, item);
+    if (item.tagRun === runId && item.tagAgent) {
+      byTag.set(item.tagAgent, item.convId);
+    }
+  }
+
+  const runStartMs = parseRunStartMs(runId);
+  let runEndMs = Date.now();
+  try {
+    const st = statSync(join(runDir, 'arena_state.json'));
+    runEndMs = st.mtimeMs + 3 * 60 * 1000;
+  } catch {
+    if (runStartMs) runEndMs = runStartMs + 6 * 3600 * 1000;
+  }
+  const taskTokens = extractTaskTokens(rawTask);
+
+  const inWindow = index.filter((item) => {
+    if (item.tagRun) return item.tagRun === runId;
+    if (runStartMs && (item.createdMs < runStartMs - 10 * 60 * 1000 || item.createdMs > runEndMs)) {
+      return false;
+    }
+    if (taskTokens.length === 0) return true;
+    // Require primary project token (first token) OR >= 2 matching task tokens to prevent cross-project bleed
+    const primary = taskTokens[0];
+    if (primary && item.headLow.includes(primary)) return true;
+    const hits = taskTokens.filter((tok) => item.headLow.includes(tok)).length;
+    return hits >= Math.min(2, taskTokens.length);
+  });
+
+  const used = new Set(agents.map((a) => a.conversation_id).filter(Boolean));
+
+  const pickBest = (candidates, preferLatest = false) => {
+    const avail = candidates.filter((c) => !used.has(c.convId));
+    if (!avail.length) return null;
+    avail.sort((a, b) => (preferLatest ? b.createdMs - a.createdMs : a.createdMs - b.createdMs));
+    used.add(avail[0].convId);
+    return avail[0].convId;
+  };
+
+  for (const ag of agents) {
+    if (ag.conversation_id) continue;
+    // 1. Exact v5.8 live tag match (100% deterministic, works even while in-flight!)
+    if (byTag.has(ag.id)) {
+      ag.conversation_id = byTag.get(ag.id);
+      used.add(ag.conversation_id);
+      continue;
+    }
+    if (!inWindow.length) continue;
+
+    const r = String(ag.role || '').toLowerCase();
+    let matched = null;
+
+    if (r.includes('juge technique') || (r.includes('technical') && r.includes('judge'))) {
+      matched = pickBest(
+        inWindow.filter((c) => c.firstLineLow.includes('juge technique') || c.firstLineLow.includes('technical')),
+        true
+      );
+    } else if (
+      r.includes('juge qualite') ||
+      r.includes('juge qualité') ||
+      ((r.includes('juge') || r.includes('judge')) && (r.includes('design') || r.includes('skill')))
+    ) {
+      matched = pickBest(
+        inWindow.filter((c) => c.firstLineLow.includes('juge qualite') || c.firstLineLow.includes('design')),
+        true
+      );
+    } else if (r.includes('avocat du diable') || r.includes('devil') || r.includes('advocate')) {
+      matched = pickBest(
+        inWindow.filter((c) => c.firstLineLow.includes('avocat du diable') || c.firstLineLow.includes('devil')),
+        true
+      );
+    } else if (r.includes('benchmark mondial') || r.includes('world benchmark')) {
+      matched = pickBest(
+        inWindow.filter((c) => c.firstLineLow.includes('benchmark mondial') || c.firstLineLow.includes('world benchmark')),
+        true
+      );
+    } else if (r.includes('grande finale') || r.includes('fusionneur') || r.includes('synthesizer') || r.includes('champion')) {
+      matched = pickBest(
+        inWindow.filter((c) => c.firstLineLow.includes('grand finale') || c.firstLineLow.includes('lead synthesizer')),
+        true
+      );
+    } else if (r.includes('architecte') || r.includes('architect') || r.includes('directeur') || r.includes('director')) {
+      matched = pickBest(
+        inWindow.filter((c) => c.firstLineLow.includes('lead architect') || c.firstLineLow.includes('creative & technical director')),
+        false
+      );
+    } else if (r.includes('ancrage') || r.includes('grounding')) {
+      matched = pickBest(
+        inWindow.filter((c) => c.firstLineLow.includes('grounding') || c.headLow.includes('grounding specialist')),
+        false
+      );
+    } else if (r.includes('demi-finaliste') || r.includes('semifinalist')) {
+      const wm = r.match(/(\d+)/);
+      const wTag = wm ? `wave ${wm[1]}` : '';
+      matched = pickBest(
+        inWindow.filter(
+          (c) =>
+            (c.firstLineLow.includes('semifinalist') || c.firstLineLow.includes('fuse the strongest')) &&
+            (!wTag || c.firstLineLow.includes(wTag) || c.headLow.includes(wTag))
+        ),
+        false
+      );
+    } else if (ag.stage_id === 'v4_2_tournoi' || ag.stage_id === 's2_tournoi') {
+      const cleanRole = r.replace(/^v\d+\s*·\s*/i, '').replace(/\(.*?\)/g, '').trim();
+      const keyPiece = cleanRole.slice(0, 20);
+      if (keyPiece.length >= 5) {
+        matched = pickBest(
+          inWindow.filter((c) => c.firstLineLow.includes('competitor') && c.firstLineLow.includes(keyPiece)),
+          false
+        );
+      }
+    }
+
+    if (matched) ag.conversation_id = matched;
+  }
+
+  // Enrich matched agents with real transcript start/finish timestamps when absent (e.g. legacy v4 runs)
+  for (const ag of agents) {
+    const item = ag.conversation_id ? byConvId.get(ag.conversation_id) : null;
+    if (item) {
+      if (!ag.started_at && item.createdMs) ag.started_at = new Date(item.createdMs).toISOString();
+      if (!ag.finished_at && item.mtimeMs) ag.finished_at = new Date(item.mtimeMs).toISOString();
+      if (!ag.updated_at && item.mtimeMs) ag.updated_at = new Date(item.mtimeMs).toISOString();
+    }
+  }
+
+  // Mirror matched judge conversation_ids and timestamps onto verdicts so clicking a Judge row opens its real chat too!
+  for (const v of verdicts || []) {
+    const jLow = String(v.judge || '').toLowerCase();
+    const agMatch = agents.find((a) => String(a.role || '').toLowerCase() === jLow);
+    if (agMatch) {
+      if (!v.conversation_id && agMatch.conversation_id) v.conversation_id = agMatch.conversation_id;
+      if (!v.ts && (agMatch.finished_at || agMatch.updated_at || agMatch.started_at)) {
+        v.ts = agMatch.finished_at || agMatch.updated_at || agMatch.started_at;
+      }
+    }
+  }
+}
+
+export function stripLongDashes(text) {
+  if (text == null) return '';
+  return String(text).replace(/\u2014/g, '-').replace(/\u2013/g, '-');
+}
+
+export function safeJsonParse(raw, fallback = null) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export function isValidRunId(id) {
+  return typeof id === 'string' && RUN_ID_RE.test(id) && !id.includes('..');
+}
+
+export function isValidConvId(id) {
+  return typeof id === 'string' && CONV_ID_RE.test(id) && !id.includes('..');
+}
+
+function isInsideDir(baseDir, candidatePath) {
+  try {
+    const realBase = realpathSync(baseDir);
+    const realTarget = realpathSync(candidatePath);
+    const normBase = realBase.endsWith(sep) ? realBase : realBase + sep;
+    return realTarget.toLowerCase().startsWith(normBase.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CRISP ENGLISH REAL-TIME TOOL & ACTIVITY TRANSLATOR (ZERO EM-DASH)
+// ---------------------------------------------------------------------------
+const STUDIO_LABELS = {
+  apps_web_ui: 'Apps & Web/Mobile UI',
+  video_motion: 'Video & 60fps Motion',
+  '3d_webgl': '3D, WebGL & Blender',
+  games: 'Games (Godot / WebGL)',
+  ai_visuals_brand: 'AI Visuals & Brand',
+  code_strategy: 'Code, Security & Strategy',
+  general: 'General Studio',
+};
+
+const STUDIO_SHORT = {
+  apps_web_ui: 'Apps & UI',
+  video_motion: 'Video & Motion',
+  '3d_webgl': '3D & WebGL',
+  games: 'Games',
+  ai_visuals_brand: 'AI Visuals',
+  code_strategy: 'Code & Strategy',
+  general: 'Studio',
+};
+
+const DANGLING_WORDS = new Set([
+  'de', 'du', 'des', 'd', 'le', 'la', 'les', 'l', 'un', 'une', 'et', 'ou',
+  'a', 'an', 'the', 'of', 'to', 'in', 'on', 'for', 'with', 'at', 'by', 'from', 'and', 'or',
+  'au', 'aux', 'en', 'dans', 'pour', 'avec', 'sur', 'par', 'vers',
+  'sans', 'sous', 'chez', 'que', 'qui', 'ce', 'cet', 'cette', 'ces',
+  'son', 'sa', 'ses', 'notre', 'votre', 'leur', 'leurs',
+]);
+
+export function studioLabel(sid) {
+  return STUDIO_LABELS[sid] || sid || 'Studio';
+}
+export const studioLabelFr = studioLabel;
+
+export function studioShortLabel(sid) {
+  return STUDIO_SHORT[sid] || studioLabel(sid);
+}
+export const studioShortLabelFr = studioShortLabel;
+
+export function isCancelStatus(val) {
+  return /^cancell?ed$/i.test(String(val || '').trim());
+}
+
+/**
+ * Computes the 3 Jury Option A pillar scores (Engineering, Design, Polish).
+ * Independently averages real multi-judge `score_engineering`, `score_design`, and `score_polish`
+ * fields whenever present, falling back per missing pillar to deterministic legacy heuristics.
+ */
+export function computeJuryPillars(verdicts, preflight, fallbackScore) {
+  const rawList = (Array.isArray(verdicts) ? verdicts : []).filter((v) => v && typeof v === 'object');
+  const clamp = (n) => Math.max(0, Math.min(100, Math.round(n)));
+
+  const avgField = (arr, field) => {
+    const vals = arr
+      .map((v) => v?.[field])
+      .filter((x) => x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x)))
+      .map((x) => Number(x));
+    if (vals.length === 0) return null;
+    return clamp(vals.reduce((s, n) => s + n, 0) / vals.length);
+  };
+
+  const realEng = avgField(rawList, 'score_engineering');
+  const realDes = avgField(rawList, 'score_design');
+  const realPol = avgField(rawList, 'score_polish');
+
+  const scoredList = rawList.filter((v) => v.score != null && Number.isFinite(Number(v.score)));
+  if (scoredList.length === 0 && fallbackScore == null && realEng == null && realDes == null && realPol == null) {
+    return [
+      { key: 'engineering', label: 'Engineering', score: null },
+      { key: 'design', label: 'Design', score: null },
+      { key: 'polish', label: 'Polish', score: null },
+    ];
+  }
+
+  const avgScore = (arr, fb) =>
+    arr.length > 0 ? arr.reduce((sum, v) => sum + Number(v.score || 0), 0) / arr.length : fb;
+  const allAvg = avgScore(scoredList, Number(fallbackScore ?? realEng ?? realDes ?? realPol ?? 0));
+
+  const techJudges = scoredList.filter((v) => /tech|proof|preuve|code|secur|s[eé]cur|test|complet|engineer/i.test(String(v.judge || '')));
+  const designJudges = scoredList.filter((v) => /design|qualit|benchmark|world|mondial|visual|visuel|ui|skill/i.test(String(v.judge || '')));
+  const finishJudges = scoredList.filter((v) => /advocate|devil|avocat|diable|audit|polish|finition/i.test(String(v.judge || '')));
+
+  const sc = preflight?.static_checks || {};
+  const staticErrs = ['json_errors', 'py_syntax_errors', 'ruff_issues', 'secret_hits'].reduce(
+    (sum, k) => sum + (Array.isArray(sc[k]) ? sc[k].length : 0),
+    0
+  );
+  const missingVis = Array.isArray(preflight?.visual_artifacts?.missing)
+    ? preflight.visual_artifacts.missing.length
+    : 0;
+  const longDashes = Number(preflight?.disk_long_dashes?.total_count || 0);
+
+  const blockers = scoredList.reduce((sum, v) => sum + (Array.isArray(v.blocking_issues) ? v.blocking_issues.length : 0), 0);
+  const minors = scoredList.reduce((sum, v) => sum + (Array.isArray(v.minor_polish_issues) ? v.minor_polish_issues.length : 0), 0);
+  const anti = scoredList.reduce((sum, v) => sum + (Array.isArray(v.anti_patterns_triggered) ? v.anti_patterns_triggered.length : 0), 0);
+  const caps = scoredList.reduce((sum, v) => sum + (Array.isArray(v.caps_applied) ? v.caps_applied.length : 0), 0);
+
+  const engScore = realEng ?? clamp(avgScore(techJudges, allAvg) - Math.min(15, staticErrs * 5));
+  const desScore = realDes ?? clamp(avgScore(designJudges, allAvg) - Math.min(12, missingVis * 6));
+  const distinctFinish = finishJudges.filter((v) => !designJudges.includes(v));
+  const finishBase = distinctFinish.length > 0 ? avgScore(distinctFinish, allAvg) : allAvg;
+  const finishPenalty = Math.min(20, blockers * 4 + Math.min(3, minors) + anti * 3 + caps * 3 + Math.min(10, longDashes * 5));
+  const polScore = realPol ?? clamp(finishBase - finishPenalty);
+
+  return [
+    { key: 'engineering', label: 'Engineering', score: engScore },
+    { key: 'design', label: 'Design', score: desScore },
+    { key: 'polish', label: 'Polish', score: polScore },
+  ];
+}
+
+function cloneSanitizedVerdict(v) {
+  if (!v || typeof v !== 'object') return null;
+  const out = {
+    ...v,
+    judge: stripLongDashes(String(v.judge || 'Judge').trim() || 'Judge'),
+  };
+  if (typeof v.verdict === 'string') out.verdict = stripLongDashes(v.verdict);
+  if (typeof v.verdict_summary === 'string') out.verdict_summary = stripLongDashes(v.verdict_summary);
+  if (typeof v.verdict_fr === 'string') out.verdict_fr = stripLongDashes(v.verdict_fr);
+  if (Array.isArray(v.strengths)) out.strengths = v.strengths.map((x) => stripLongDashes(String(x || '')));
+  if (Array.isArray(v.points_forts_fr)) out.points_forts_fr = v.points_forts_fr.map((x) => stripLongDashes(String(x || '')));
+  if (Array.isArray(v.blocking_issues)) out.blocking_issues = v.blocking_issues.map((x) => stripLongDashes(String(x || '')));
+  if (Array.isArray(v.minor_polish_issues)) out.minor_polish_issues = v.minor_polish_issues.map((x) => stripLongDashes(String(x || '')));
+  if (Array.isArray(v.caps_applied)) out.caps_applied = [...v.caps_applied];
+  if (Array.isArray(v.anti_patterns_triggered)) {
+    out.anti_patterns_triggered = v.anti_patterns_triggered.map((x) => stripLongDashes(String(x || '')));
+  }
+  return out;
+}
+
+function buildPreviousJuryRunEntry(snap, fallbackRunNumber = 1) {
+  if (!snap || typeof snap !== 'object') return null;
+  const runId = String(snap.latest_run_id || snap.run_id || '').trim();
+  if (!runId) return null;
+
+  const rawLog = Array.isArray(snap.experiment_log)
+    ? snap.experiment_log.filter((r) => r && typeof r === 'object')
+    : [];
+  const hasSourceIds = rawLog.some((r) => Boolean(r.source_run_id));
+  const scopedRounds = hasSourceIds ? rawLog.filter((r) => r.source_run_id === runId) : rawLog;
+
+  const lastRoundWithVerdicts = [...scopedRounds]
+    .reverse()
+    .find((r) => Array.isArray(r?.verdicts) && r.verdicts.length > 0);
+  const rawVerdicts =
+    Array.isArray(snap.verdicts) && snap.verdicts.length > 0
+      ? snap.verdicts
+      : lastRoundWithVerdicts
+        ? lastRoundWithVerdicts.verdicts
+        : [];
+  const verdicts = rawVerdicts.map(cloneSanitizedVerdict).filter(Boolean);
+
+  const verdictScores = verdicts
+    .map((v) => v.score)
+    .filter((x) => x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x)))
+    .map((x) => Number(x));
+  const lastRound = scopedRounds.length > 0 ? scopedRounds[scopedRounds.length - 1] : null;
+
+  const rawMin =
+    snap.best_min_score ??
+    lastRound?.min_score ??
+    (verdictScores.length > 0 ? Math.min(...verdictScores) : null);
+  const minScore =
+    rawMin !== null && rawMin !== undefined && rawMin !== '' && Number.isFinite(Number(rawMin))
+      ? Math.round(Number(rawMin))
+      : null;
+
+  const rawAvg =
+    snap.best_avg_score ??
+    lastRound?.avg_score ??
+    (verdictScores.length > 0
+      ? Math.round((verdictScores.reduce((sum, n) => sum + n, 0) / verdictScores.length) * 10) / 10
+      : minScore);
+  const avgScore =
+    rawAvg !== null && rawAvg !== undefined && rawAvg !== '' && Number.isFinite(Number(rawAvg))
+      ? Math.round(Number(rawAvg) * 10) / 10
+      : null;
+
+  if (minScore == null && verdicts.length === 0) return null;
+
+  const targetScore =
+    snap.target_score != null && Number.isFinite(Number(snap.target_score)) && Number(snap.target_score) > 0
+      ? Math.round(Number(snap.target_score))
+      : 93;
+
+  const roundsCount =
+    scopedRounds.length > 0
+      ? scopedRounds.length
+      : typeof snap.current_run_rounds === 'number' && Number.isFinite(snap.current_run_rounds) && snap.current_run_rounds > 0
+        ? Math.floor(snap.current_run_rounds)
+        : 1;
+
+  const hasBlocking = verdicts.some((v) => Array.isArray(v.blocking_issues) && v.blocking_issues.length > 0);
+  const approved = minScore != null && minScore >= targetScore && !hasBlocking;
+
+  const pillarList = computeJuryPillars(verdicts, snap.preflight || null, minScore);
+  const pillars = {
+    engineering: pillarList.find((p) => p.key === 'engineering')?.score ?? null,
+    design: pillarList.find((p) => p.key === 'design')?.score ?? null,
+    polish: pillarList.find((p) => p.key === 'polish')?.score ?? null,
+  };
+
+  const goalTitle =
+    snap.goal_card && !snap.goal_card.is_pending && typeof snap.goal_card.title === 'string'
+      ? stripLongDashes(snap.goal_card.title).trim()
+      : '';
+  const title =
+    (goalTitle && goalTitle !== LIVE_GOAL_THINKING_TITLE ? goalTitle : '') ||
+    simplifyGoalTitle(snap.raw_task || runId, 64);
+
+  const lastVerdictTs = [...verdicts].reverse().find((v) => v.ts)?.ts || '';
+  const finishedAt =
+    String(
+      snap.live_bar?.updated_at ||
+        lastRound?.ts ||
+        lastVerdictTs ||
+        snap.updated_at ||
+        snap.live_bar?.started_at ||
+        ''
+    ).trim();
+
+  const runNumber =
+    Number.isFinite(Number(snap.run_number)) && Number(snap.run_number) > 0
+      ? Math.floor(Number(snap.run_number))
+      : Number.isFinite(Number(snap.run_order_map?.[runId])) && Number(snap.run_order_map[runId]) > 0
+        ? Math.floor(Number(snap.run_order_map[runId]))
+        : Math.max(1, Math.floor(Number(fallbackRunNumber) || 1));
+
+  return {
+    run_id: runId,
+    run_number: runNumber,
+    title,
+    finished_at: finishedAt,
+    min_score: minScore,
+    avg_score: avgScore,
+    target_score: targetScore,
+    rounds_count: roundsCount,
+    approved,
+    pillars,
+    verdicts,
+  };
+}
+
+/**
+ * Pure helper building newest-first `previous_jury_runs` entries for every run snapshot
+ * with real Jury results, excluding `excludeRunId` and deduplicating by `run_id`.
+ */
+export function extractPreviousJuryRuns(snaps, excludeRunId = '') {
+  const list = Array.isArray(snaps) ? snaps : [];
+  if (list.length === 0) return [];
+  const exclude = String(excludeRunId || '').trim();
+  const seen = new Set();
+  const out = [];
+
+  for (let i = list.length - 1; i >= 0; i--) {
+    const s = list[i];
+    if (!s || typeof s !== 'object') continue;
+    const rid = String(s.latest_run_id || s.run_id || '').trim();
+    if (!rid) continue;
+    if (exclude && (rid === exclude || String(s.run_id || '').trim() === exclude)) continue;
+    if (seen.has(rid)) continue;
+    const entry = buildPreviousJuryRunEntry(s, i + 1);
+    if (!entry) continue;
+    seen.add(rid);
+    out.push(entry);
+  }
+  return out;
+}
+
+function prependPreviousJuryRun(existingRuns, entry) {
+  const base = Array.isArray(existingRuns)
+    ? existingRuns.filter((r) => r && typeof r === 'object' && r.run_id)
+    : [];
+  if (!entry || !entry.run_id) return base;
+  return [entry, ...base.filter((r) => r.run_id !== entry.run_id)];
+}
+
+function previousJuryRunsFingerprint(runs) {
+  const arr = Array.isArray(runs) ? runs : [];
+  return `${arr.length}:${arr
+    .map((r) => `${r.run_id}|${r.min_score ?? ''}|${r.rounds_count || 0}|${(r.verdicts || []).length}`)
+    .join(',')}`;
+}
+
+/**
+ * Cleans and shortens a raw prompt/task into a crisp 1-to-2 line goal title (~64 chars max):
+ * strips Windows/Unix file paths, heavy prefixes, trailing colons, and long dashes, then cuts
+ * cleanly on a word boundary without leaving a dangling function word before the ellipsis.
+ */
+export function simplifyGoalTitle(raw, maxLen = 64) {
+  let s = stripLongDashes(String(raw || ''))
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*/gi, '')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .replace(/\s*(?:---\s*)?\[ARENA_TAG[^\]]*\]\s*/gi, '');
+
+  s =
+    s
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) || '';
+
+  s = s
+    .replace(/^\[(?:D[ÉE]MO(?:\s+EN\s+DIRECT)?|LIVE\s+DEMO)\]\s*/i, '')
+    .replace(/^AUTHORITATIVE\s+ARCHITECTURE[^:]*:\s*/i, '')
+    .replace(/\/(foxswarm|max-quality-arena|goal|swarm|grill-me|plan|boost)\b\s*/gi, '')
+    .replace(/\s*\((?:MAX QUALITY ARENA|FOXSWARM)[^)]*\)/gi, '')
+    .replace(
+      /\s*\([^()]*?(?:[A-Za-z]:\\|\\\\|file:\/\/|\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes|usr|app|src|workspace)\/)[^()]*\)/gi,
+      ''
+    )
+    .replace(
+      /(?:(?:dans\s+(?:le\s+)?|du\s+|sur\s+(?:le\s+)?|depuis\s+(?:le\s+)?|in\s+(?:the\s+)?|from\s+(?:the\s+)?)?(?:dossier|fichier|chemin|folder|directory|file|path)\s+)?[`"']?[A-Za-z]:\\[^\s`"')\]>,;]+[`"']?/gi,
+      ' '
+    )
+    .replace(
+      /(?:(?:dans\s+(?:le\s+)?|du\s+|sur\s+(?:le\s+)?|depuis\s+(?:le\s+)?|in\s+(?:the\s+)?|from\s+(?:the\s+)?)?(?:dossier|fichier|chemin|folder|directory|file|path)\s+)?(?:^|(?<=[\s(`"']))\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes|usr|app|src|workspace)\/[^\s`"')\]>,;]+[`"']?/gi,
+      ' '
+    )
+    .replace(/\(\s*(?:dossier|fichier|chemin|folder|directory|file|path)?\s*[:,-]?\s*\)/gi, ' ')
+    .replace(/\[\s*\]/g, ' ')
+    .replace(/\b(?:dans\s+le\s+dossier|du\s+dossier|dossier|in\s+folder|folder)\s*(?=[,.;:)]|$)/gi, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s:;,\-|·]+|[\s:;,\-|·]+$/g, '')
+    .trim();
+
+  if (!s) return 'FoxSwarm Session';
+
+  const letters = s.replace(/[^A-Za-zÀ-ÿ]/g, '');
+  const uppers = letters.replace(/[^A-ZÀ-Þ]/g, '').length;
+  if (letters.length > 10 && uppers / letters.length > 0.72) {
+    s = s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+  }
+
+  const limit = Math.max(16, Number(maxLen) || 64);
+  if (s.length <= limit) return s;
+
+  let cut = s.slice(0, limit - 1);
+  const sp = cut.lastIndexOf(' ');
+  if (sp >= Math.floor(limit * 0.45)) cut = cut.slice(0, sp);
+  cut = cut.replace(/[\s,;:\-(["']+$/, '').replace(/\s+(?:[dlmnst]|qu)['’]$/i, '');
+
+  const words = cut.split(/\s+/).filter(Boolean);
+  while (words.length > 2) {
+    const tailNorm = words[words.length - 1]
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/['’]$/, '');
+    if (!DANGLING_WORDS.has(tailNorm)) break;
+    words.pop();
+  }
+
+  const cleaned = words.join(' ').replace(/[\s,;:\-(["'’]+$/, '');
+  return cleaned ? `${cleaned}…` : `${s.slice(0, limit - 1).trim()}…`;
+}
+
+function stripPathsFromSubtitle(raw) {
+  return stripLongDashes(String(raw || ''))
+    .replace(/\s*\([^()]*?(?:[A-Za-z]:\\|\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/)[^()]*\)/gi, '')
+    .replace(/[`"']?[A-Za-z]:\\[^\s`"')\]>,;]+[`"']?/g, '')
+    .replace(/(?:^|(?<=[\s(`"']))\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/[^\s`"')\]>,;]+[`"']?/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s:;,\-|·]+|[\s:;,\-|·]+$/g, '')
+    .trim();
+}
+
+const CONVERSATIONAL_OPENER_RE =
+  /^(?:il\s+(?:y(?:\s+|')a\b|n'|(?:faut|faudrait|ne|me|te|se|est)\b)|y'?a\b|je\s+(?:n'|t'|(?:veux|voudrais|pense|crois|trouve|ne|suis|dois|viens|me|te|sais|vois|remarque|constate|peux|pourrais|prefere|demande)\b)|j(?:'|\s+)(?:ai|aimerais|arrive|essaie|essaye|espere|etais|avais)\b|c(?:'|\s+)est\b|ce\s+(?:n'est|serait)\b|ca\s+(?:n'|(?:ne|fait|marche|met|affiche|prend|fonctionne|donne|reste|devrait|semble|serait|veut|va)\b)|cela\s+(?:n'|(?:ne|fait|marche|met|affiche|prend|fonctionne|semble|serait)\b)|pour\s+(?:l'|d'|(?:le|la|les|ce|cette|ces|moi|nous|que|quoi)\b)|est[- ]ce\s+(?:que\b|qu')|peux[- ]tu\b|pourrais[- ]tu\b|pouvez[- ]vous\b|pouvons[- ]nous\b|tu\s+(?:peux|peut|pourrais|sais|vois|as|veux|dois)\b|t'as\b|et\s+(?:pour|aussi|si|puis|le|la|les|en|je|tu|on|ca|il)\b|en\s+fait\b|du\s+coup\b|par\s+contre\b|au\s+fait\b|dis[- ]moi\b|on\s+(?:n'|(?:peut|pourrait|dirait|a|va|doit|veut|ne)\b)|(?:un|le|ce)\s+(?:probleme|souci|bug|truc)\b|comment\s+(?:faire|ca|on|tu|je|puis|est|marche|fonctionne|corriger|avoir|savoir|verifier|se|le|la|les)\b|(?:ok|okay|d'accord|oui|non|bon|bah|ben|euh|alors|sinon|bref|voila|regarde|attends|salut|bonjour|bonsoir|coucou|merci|pourquoi|explique|mais)(?:\s|[,!?.:]|$)|i(?:'(?:ve|m|d|ll)\b|\s+(?:have|want|need|think|noticed|see|am|would|can't|cannot|don't|do\s+not|just|also|still|keep|tried|wish|wonder)\b)|there(?:'s\b|\s+(?:is|are|was|were)\b)|(?:can|could|would|will|do|did|are|should)\s+(?:you|we)\b|(?:please|pls|plz)\b|for\s+(?:the|this|that|our|my)\b|(?:why|how|what|where|when|which|who)(?:\s|'s\b|[,!?.]|$)|(?:is|are|does|do|did)\s+(?:it|this|that|there|the)\b|(?:it(?:'s\b|\s+(?:is|does|doesn't|isn't|won't|was|looks|seems|keeps)\b)|this\s+is\b|that(?:'s\b|\s+is\b))|(?:we\s+(?:have|need|should|want|can|could)\b|we'(?:re|ve)\b)|(?:a|an|the|this)\s+(?:problem|issue|bug)\b|(?:hello|hey|hi|thanks|thank\s+you|well|actually|so|also|and|but|wait|hmm|uh|let's|lets)(?:\s|[,!?.:]|$))/i;
+
+const CONVERSATIONAL_MID_RE =
+  /\b(?:il\s+y(?:\s+|')a\b|c'est\s+que\b|je\s+(?:n'|(?:ne|sais\s+pas|veux|pense|crois|trouve|vois)\b)|j'ai\s+(?:un|une|le|la|des|pas)\b|ca\s+(?:ne\b|n')|est[- ]ce\s+(?:que\b|qu')|peux[- ]tu\b|tu\s+peux\b|pourrais[- ]tu\b|there(?:'s\b|\s+(?:is|are)\s+(?:a|an|some|no)\b)|(?:can|could|would)\s+you\b|please\b|i\s+(?:don't|can't|cannot|think|noticed|have\s+an?)\b)/i;
+
+const CONVERSATIONAL_DEICTIC_RE =
+  /^(?:(?:mets?|mettre|fais|faire|applique[rz]?|active[rz]?|lance[rz]?|garde[rz]?|prends?|choisis?|implemente[rz]?|corrige[rz]?|regle[rz]?|do|apply|implement|build|ship|run|pick|choose|use|enable|fix|go\s+with)\s+(?:en\s+place\s+)?(?:(?:le|la|les|l'|ce|cet|cette|ces|the|this|that|these|those|options?|choix|lots?|points?|numeros?|num|#)\s*)*(?:(?:\d+|[a-e])(?:\s*(?:,|et|and|&|\/|\+)\s*(?:(?:le|la|les|options?|#)\s*)*(?:\d+|[a-e]))*|ca|cela|le|la|les|tout|tous|toutes|it|this|that|all|both|them|(?:probleme|souci|bug|issue|problem))(?:\s+(?:en\s+place|s'?il\s+te\s+plait|stp|svp|please|now|pls))?|(?:(?:options?|choix|lots?|points?|numeros?|num)\s+)?(?:#?\d+|[a-e])(?:\s*(?:,|et|and|&|\/|\+)\s*(?:(?:le|la|les|options?|#)\s*)*(?:#?\d+|[a-e]))*|(?:continue[rz]?|vas?[- ]y|go(?:\s+ahead)?|lance[rz]?(?:[- ]le|[- ]la|[- ]tout)?|pareil|idem|tout|les\s+deux|all(?:\s+of\s+them)?|both|proceed|keep\s+going|same|fais[- ](?:le|la|les|ca|tout)|mets?[- ](?:le|la|les|ca|tout)(?:\s+en\s+place)?))[\s.!,]*$/i;
+
+const LIVE_GOAL_THINKING_TITLE = 'Defining goal for your request';
+const LIVE_GOAL_THINKING_SUBTITLE = 'Analyzing instructions and scoping next steps...';
+
+/** Pure deterministic detector for raw conversational chat prose (FR/EN) vs crisp goal titles. */
+export function isConversationalPrompt(text) {
+  if (typeof text !== 'string') return false;
+  const normalized = stripLongDashes(text)
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*/gi, '')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .replace(/\s*(?:---\s*)?\[ARENA_TAG[^\]]*\]\s*/gi, ' ')
+    .replace(/(?:^|\s)\/(?:foxswarm|max-quality-arena|goal|swarm|grill-me|plan|boost)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  if (normalized.length > 56) return true;
+  if (normalized.includes('?')) return true;
+  if (/[.!]\s+[A-Za-zÀ-ÿ]{2,}/.test(normalized)) return true;
+
+  const fold = normalized
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  return CONVERSATIONAL_OPENER_RE.test(fold) || CONVERSATIONAL_MID_RE.test(fold) || CONVERSATIONAL_DEICTIC_RE.test(fold);
+}
+
+function cleanLiveGoalCandidate(raw, maxLen = 64) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const simplified = simplifyGoalTitle(raw, maxLen);
+  return simplified && simplified !== 'FoxSwarm Session' ? simplified : '';
+}
+
+function sameGoalCopy(a, b) {
+  const na = stripPathsFromSubtitle(a).toLowerCase().replace(/…$/, '').trim();
+  const nb = stripPathsFromSubtitle(b).toLowerCase().replace(/…$/, '').trim();
+  return Boolean(na && nb && na === nb);
+}
+
+function pickDistinctSubtitle(titleText, candidates, fallback) {
+  for (const cand of candidates) {
+    const cleaned = stripPathsFromSubtitle(cand);
+    if (cleaned && !sameGoalCopy(cleaned, titleText)) return cleaned;
+  }
+  return sameGoalCopy(fallback, titleText) ? 'Orchestrator active' : fallback;
+}
+
+function extractStepGoalContext(steps) {
+  const norm = (Array.isArray(steps) ? steps : [])
+    .map((s) => ({
+      title: stripLongDashes(String(s?.title || s?.name || s?.step || '').trim()),
+      status: normalizeTaskStatus(s?.status),
+    }))
+    .filter((s) => s.title.length > 0);
+  const active =
+    norm.find((s) => s.status === 'in_progress') ||
+    norm.find((s) => s.status === 'pending') ||
+    norm[0] ||
+    null;
+  const activeTitle = active ? cleanLiveGoalCandidate(active.title, 64) : '';
+  const next = norm.find((s) => s !== active && (s.status === 'in_progress' || s.status === 'pending'));
+  const nextClean = next ? cleanLiveGoalCandidate(next.title, 64) : '';
+  return { activeTitle, nextLabel: nextClean ? `Next: ${nextClean}` : '' };
+}
+
+/** Resolves live GOAL card with 4-tier precedence: workflowGoalTitle -> focus/steps (if conversational) -> thinking/idle -> simplifyGoalTitle. */
+export function resolveLiveGoalCard({
+  rawTask = '',
+  chatTitle = '',
+  workflowGoalTitle = '',
+  workflowGoalSubtitle = '',
+  latestFocusFr = '',
+  latestActivityFr = '',
+  steps = null,
+  activeSubagent = null,
+  inactiveSubsCount = 0,
+  effectiveRunning = false,
+  isCancelled = false,
+  queuedRequests = [],
+} = {}) {
+  const wfTitle = sanitizeGoalOverride(workflowGoalTitle, 96);
+  const wfSub = sanitizeGoalOverride(workflowGoalSubtitle, 88);
+  const focusClean = cleanLiveGoalCandidate(latestFocusFr, 64);
+  const { activeTitle: activeStepTitle, nextLabel: nextStepLabel } = extractStepGoalContext(steps);
+  const activeSubText = activeSubagent
+    ? stripLongDashes(
+        `${activeSubagent.role || 'Sub-agent'}: ${activeSubagent.live_action_fr || activeSubagent.detail_fr || ''}`
+      ).replace(/:\s*$/, '')
+    : '';
+  const idleSub = stripLongDashes(
+    latestActivityFr
+      ? `Last action: ${latestActivityFr}`
+      : inactiveSubsCount > 0
+        ? `${inactiveSubsCount} inactive sub-agent${inactiveSubsCount > 1 ? 's' : ''}`
+        : 'Waiting for your next request'
+  );
+  const resolveSub = (titleText, runCandidates, idleFallback = idleSub) => {
+    if (isCancelled) return 'Cancelled by user';
+    if (wfSub && !sameGoalCopy(wfSub, titleText)) return wfSub;
+    if (effectiveRunning) return pickDistinctSubtitle(titleText, runCandidates, 'Live coordination');
+    return pickDistinctSubtitle(titleText, [idleFallback], 'Waiting for your next request');
+  };
+
+  const conversational = isConversationalPrompt(rawTask);
+  let title = '';
+  let rawSub = '';
+  let isPending = false;
+
+  if (wfTitle) {
+    title = wfTitle;
+    rawSub = resolveSub(title, [latestFocusFr, activeSubText, latestActivityFr]);
+  } else if (conversational && (focusClean || activeStepTitle)) {
+    title = focusClean || activeStepTitle;
+    const stepSub =
+      focusClean && activeStepTitle && !sameGoalCopy(activeStepTitle, title) ? activeStepTitle : nextStepLabel;
+    rawSub = resolveSub(title, [activeSubText, stepSub, latestActivityFr]);
+  } else if (conversational) {
+    if (effectiveRunning && !isCancelled) {
+      title = LIVE_GOAL_THINKING_TITLE;
+      rawSub = wfSub || LIVE_GOAL_THINKING_SUBTITLE;
+      isPending = true;
+    } else {
+      const cleanChat =
+        chatTitle && !isConversationalPrompt(chatTitle) ? cleanLiveGoalCandidate(chatTitle, 64) : '';
+      title = cleanChat || 'FoxSwarm Session';
+      rawSub = isCancelled ? 'Cancelled by user' : wfSub || idleSub;
+    }
+  } else {
+    title = simplifyGoalTitle(rawTask);
+    rawSub = resolveSub(title, [latestFocusFr, activeSubText, latestActivityFr]);
+  }
+
+  return {
+    title,
+    subtitle: stripPathsFromSubtitle(rawSub).slice(0, 88),
+    queued_requests: Array.isArray(queuedRequests) ? queuedRequests : [],
+    is_pending: isPending,
+  };
+}
+
+export function toMentionHandle(roleOrId, stageId = '') {
+  const raw = String(roleOrId || '').trim();
+  const low = raw.toLowerCase();
+  const st = String(stageId || '').toLowerCase();
+
+  if (low === 'tous' || low === '@tous' || low === 'all' || low === '@all') return '@all';
+  if (low === 'pistes' || low === '@pistes' || low === 'tracks' || low === '@tracks') return '@tracks';
+  if (
+    low === 'live_lead' ||
+    low === '@chef' ||
+    low === '@orchestrator' ||
+    low.includes('chef d') ||
+    low.includes('orchestr') ||
+    low.includes('directeur') ||
+    low.includes('director') ||
+    low.includes('affûteur') ||
+    low.includes('affuteur') ||
+    low.includes('sharpen') ||
+    low.includes('coordinat')
+  ) {
+    return '@orchestrator';
+  }
+  if (
+    low.includes('détecteur') ||
+    low.includes('detecteur') ||
+    low.includes('routeur') ||
+    low.includes('router') ||
+    low.includes('studios') ||
+    st === 's0_init' ||
+    st === 'v4_0_studios'
+  ) {
+    return '@studios';
+  }
+  if (
+    low.includes('ancrage') ||
+    low.includes('mobbin') ||
+    low.includes('référence') ||
+    low.includes('reference') ||
+    low.includes('ground') ||
+    st === 'v4_05_refs'
+  ) {
+    return '@grounding';
+  }
+  if (
+    low.includes('sélecteur') ||
+    low.includes('selecteur') ||
+    low.includes('selector') ||
+    low.includes('visuel') ||
+    low.includes('visual') ||
+    low.includes('a/b')
+  ) {
+    return '@visual';
+  }
+  if (
+    low.includes('fusion') ||
+    low.includes('finale') ||
+    low.includes('champion') ||
+    low.includes('synth') ||
+    st === 's3_fusion_ab' ||
+    st === 'v4_3_finale'
+  ) {
+    return '@champion';
+  }
+  if (low.includes('avocat') || low.includes('diable') || low.includes('devil') || low.includes('advocate')) {
+    return '@advocate';
+  }
+  if (low.includes('juge') || low.includes('judge') || low.includes('jury') || low.includes('benchmark') || st.includes('jury') || st === 'v4_5_audit') {
+    return '@jury';
+  }
+
+  const clean = raw
+    .replace(/^@+/, '')
+    .replace(/^R\d+\s*·\s*/i, '')
+    .replace(/^V\d+\s*·\s*/i, '')
+    .replace(/\(.*?\)/g, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return '@agent';
+  const two = tokens.slice(0, 2).join('-');
+  const slug = two.length <= 20 ? two : tokens[0].slice(0, 16);
+  return `@${slug || 'agent'}`;
+}
+
+function sanitizeBoardBodyFr(raw, fallback = '') {
+  let s = stripLongDashes(String(raw || ''))
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*/gi, '')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .replace(/\s*(?:---\s*)?\[ARENA_TAG[^\]]*\]\s*/gi, '')
+    .replace(/^\[(?:D[ÉE]MO(?:\s+EN\s+DIRECT)?|LIVE\s+DEMO)\]\s*/i, '')
+    .trim();
+
+  if (!s || /^[\[{][\s\S]*[\]}]$/.test(s) || /^\s*\{\s*"[^"]+"\s*:/.test(s)) {
+    s = stripLongDashes(String(fallback || '')).trim();
+  }
+
+  s = s
+    .replace(/\{[^{}]{24,}\}/g, ' ')
+    .replace(/\s*\([^()]*?(?:[A-Za-z]:\\|\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/)[^()]*\)/gi, '')
+    .replace(/[`"']?[A-Za-z]:\\[^\s`"')\]>,;]+[`"']?/g, '')
+    .replace(/(?:^|(?<=[\s(`"']))\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/[^\s`"')\]>,;]+[`"']?/g, '')
+    .replace(/\b(?:sous\s+le\s+)?seuil\s+\d{2,3}(?:\/100)?\s*[·:,-]?\s*/gi, '')
+    .replace(/^(APPROVE|REVISE|REJECT)\s*:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([,.;!?])/g, '$1')
+    .replace(/^[\s:;,\-|·]+|[\s:;,|·]+$/g, '')
+    .trim();
+
+  if (!s) s = stripLongDashes(String(fallback || 'Update shared with the squad.')).trim();
+  if (s.length <= 210) return s;
+  let cut = s.slice(0, 209);
+  const sp = cut.lastIndexOf(' ');
+  if (sp >= 120) cut = cut.slice(0, sp);
+  return `${cut.replace(/[\s,;:\-]+$/, '')}…`;
+}
+
+function normalizeBoardMentions(list) {
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const t = String(raw || '').trim();
+    if (!t) continue;
+    const h = t.startsWith('@')
+      ? `@${t
+          .slice(1)
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '')
+          .slice(0, 20)}`
+      : toMentionHandle(t);
+    if (h.length > 1 && !out.includes(h)) out.push(h);
+  }
+  return out;
+}
+
+function finalizeBoardPosts(rawPosts) {
+  const validKinds = new Set(['brief', 'handoff', 'verdict', 'update', 'steering']);
+  const indexed = [];
+  for (let i = 0; i < (rawPosts || []).length; i++) {
+    const p = rawPosts[i];
+    if (!p || typeof p !== 'object') continue;
+    const body = sanitizeBoardBodyFr(p.body_fr, '');
+    if (!body) continue;
+    const tsRaw = String(p.ts || '').trim();
+    const tsMs = tsRaw ? Date.parse(tsRaw) : NaN;
+    const authorId = String(p.author_id || 'agent').trim() || 'agent';
+    const kind = validKinds.has(p.kind) ? p.kind : 'update';
+    indexed.push({
+      _idx: i,
+      _tsMs: Number.isFinite(tsMs) ? tsMs : null,
+      _runScope: String(p._runScope || ''),
+      author_id: authorId,
+      author_role: stripLongDashes(String(p.author_role || 'Agent').trim()) || 'Agent',
+      author_conversation_id: p.author_conversation_id || null,
+      author_status: String(p.author_status || 'done'),
+      kind,
+      mentions: normalizeBoardMentions(p.mentions),
+      ts: tsRaw,
+      body_fr: body,
+    });
+  }
+
+  indexed.sort((a, b) => {
+    if (a._tsMs != null && b._tsMs != null && a._tsMs !== b._tsMs) return a._tsMs - b._tsMs;
+    return a._idx - b._idx;
+  });
+
+  const seen = new Set();
+  const result = [];
+  for (const item of indexed) {
+    const dedupKey = `${item._runScope}|${item.author_id}|${item.kind}|${item.body_fr.slice(0, 64).toLowerCase()}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    const seq = result.length + 1;
+    const idSlug = item.author_id.replace(/[^A-Za-z0-9_-]+/g, '').slice(0, 24) || 'ag';
+    result.push({
+      id: `bp_${seq}_${idSlug}`,
+      seq,
+      ts: item.ts,
+      author_id: item.author_id,
+      author_role: item.author_role,
+      author_conversation_id: item.author_conversation_id,
+      author_status: item.author_status,
+      kind: item.kind,
+      mentions: item.mentions,
+      body_fr: item.body_fr,
+    });
+  }
+  return result;
+}
+
+function boardPostsFingerprint(posts) {
+  const arr = Array.isArray(posts) ? posts : [];
+  const last = arr[arr.length - 1];
+  return `${arr.length}:${last ? `${last.id}|${last.author_status}|${last.body_fr.slice(0, 48)}` : ''}`;
+}
+
+export function translateToolCall(toolName, rawArgs = {}) {
+  let args = rawArgs;
+  if (typeof args === 'string') args = safeJsonParse(args, {}) || {};
+  let effectiveName = String(toolName || '').trim();
+
+  if (effectiveName === 'call_mcp_tool' && args && args.ToolName) {
+    if (args && args.ToolName) {
+      effectiveName = String(args.ToolName).replace(/^"+|"+$/g, '').trim();
+    }
+    if (typeof args.Arguments === 'string') {
+      const inner = safeJsonParse(args.Arguments, null);
+      if (inner && typeof inner === 'object') args = { ...args, ...inner };
+    } else if (args.Arguments && typeof args.Arguments === 'object') {
+      args = { ...args, ...args.Arguments };
+    }
+  }
+
+  const low = effectiveName.replace(/^"+|"+$/g, '').trim().toLowerCase();
+
+  if (low === 'send_message' || low === 'post_message') {
+    return { category: 'done', icon: 'check-circle', text: 'Handing off results to Orchestrator' };
+  }
+  if (low === 'generate_image') {
+    return { category: 'visual', icon: 'image', text: 'Generating visual mockup' };
+  }
+
+  if (low.includes('search_screens') || low.includes('search_flows') || low.includes('search_sections')) {
+    return { category: 'design', icon: 'layout', text: 'Searching real UI references on Mobbin' };
+  }
+  if (low.includes('get_design_code') || low.includes('audit_my_ui') || low.includes('compare_designs')) {
+    return { category: 'design', icon: 'sparkles', text: 'Auditing layout and tokens on Mobbin' };
+  }
+  if (low.startsWith('60fps_')) {
+    return { category: 'motion', icon: 'activity', text: 'Fetching measured 60fps spring curves' };
+  }
+  if (low.includes('screenshot') || low.includes('take_snapshot') || low.includes('browser_snapshot')) {
+    return { category: 'visual', icon: 'camera', text: 'Capturing silent screenshot for visual QA' };
+  }
+  if (low.includes('lighthouse')) {
+    return { category: 'audit', icon: 'gauge', text: 'Running Lighthouse performance and a11y audit' };
+  }
+  if (low === 'browser_close') {
+    return { category: 'visual', icon: 'check', text: 'Finishing headless visual verification' };
+  }
+  if (low.includes('browser_navigate') || low.includes('navigate_page') || low.includes('new_page')) {
+    return { category: 'visual', icon: 'globe', text: 'Opening page in headless browser' };
+  }
+  if (low.includes('console_messages') || low.includes('network_request')) {
+    return { category: 'audit', icon: 'shield', text: 'Checking console and network logs for errors' };
+  }
+  if (low.includes('resolve-library-id') || low.includes('query-docs')) {
+    const lib = args.libraryName || args.libraryId || '';
+    return {
+      category: 'docs',
+      icon: 'book',
+      text: lib
+        ? `Checking official docs (${String(lib).slice(0, 32)})`
+        : 'Checking up-to-date official docs (Context7)',
+    };
+  }
+  if (low.includes('codegraph')) {
+    return { category: 'code', icon: 'git-branch', text: 'Exploring codebase graph and dependencies' };
+  }
+  if (low.includes('gflow_') || low.includes('pomelli_')) {
+    return { category: 'visual', icon: 'image', text: 'Generating or inspecting studio visuals' };
+  }
+  if (low.includes('blender') || low.includes('gemcad') || low.includes('orcaslicer') || low.includes('openscad')) {
+    return { category: '3d', icon: 'box', text: 'Building or inspecting 3D model headlessly' };
+  }
+  if (low.includes('ffmpeg') || low === 'probe' || low === 'loudness') {
+    return { category: 'video', icon: 'film', text: 'Checking video frames and loudness (-14 LUFS)' };
+  }
+  const cleanPathArg = (v) => String(v || '').replace(/^["'\s]+|["'\s]+$/g, '');
+  if (low === 'read_file' || low === 'view_file') {
+    const p = cleanPathArg(args.Path || args.path);
+    const ext = extname(p).toLowerCase();
+    const base = basename(p);
+    if (IMAGE_EXTS.has(ext)) {
+      return { category: 'visual', icon: 'eye', text: `Inspecting screenshot (${base})` };
+    }
+    if (base.toLowerCase() === 'skill.md') {
+      const parent = basename(resolve(p, '..'));
+      return { category: 'skill', icon: 'book', text: `Reading ${parent} skill playbook` };
+    }
+    return { category: 'code', icon: 'file', text: base ? `Reading ${base}` : 'Reading project file' };
+  }
+  if (low === 'edit_file' || low === 'write_file') {
+    const p = cleanPathArg(args.Path || args.path);
+    const base = basename(p);
+    return {
+      category: 'code',
+      icon: 'edit',
+      text: base ? `Updating ${base}` : 'Updating project files',
+    };
+  }
+  if (low === 'run_command') {
+    const cmd = String(args.CommandLine || args.command || '');
+    const summary = stripLongDashes(cleanPathArg(args.toolSummary));
+    const cmdLow = cmd.toLowerCase();
+    if (/pytest|unittest|npm test|vitest|jest|node --test/.test(cmdLow)) {
+      return { category: 'test', icon: 'check', text: 'Running automated test suite' };
+    }
+    if (/tsc\b|ruff\b|eslint|pyright|typecheck/.test(cmdLow)) {
+      return { category: 'test', icon: 'check', text: 'Checking types and lint rules' };
+    }
+    if (/gitleaks/.test(cmdLow)) {
+      return { category: 'audit', icon: 'shield', text: 'Scanning repository for exposed secrets' };
+    }
+    if (/npm run build|vite build|package:win/.test(cmdLow)) {
+      return { category: 'build', icon: 'cpu', text: 'Building production bundle' };
+    }
+    if (/git\s/.test(cmdLow)) {
+      return { category: 'git', icon: 'git-branch', text: 'Checking Git status and checkpoint' };
+    }
+    return {
+      category: 'cmd',
+      icon: 'terminal',
+      text: summary ? summary.slice(0, 78) : 'Running silent local verification',
+    };
+  }
+  if (low === 'search_web') {
+    return { category: 'docs', icon: 'globe', text: 'Searching live references on the web' };
+  }
+  if (low === 'finish') {
+    return { category: 'done', icon: 'check-circle', text: 'Submitting final structured deliverable' };
+  }
+  if (low === 'manage_task') {
+    return { category: 'meta', icon: 'activity', text: 'Checking background workflow status' };
+  }
+  if (low === 'update_focus' || low === 'update_steps') {
+    return { category: 'meta', icon: 'activity', text: 'Updating live task progress' };
+  }
+
+  return {
+    category: 'tool',
+    icon: 'wrench',
+    text: `Using ${effectiveName || 'internal tool'}`,
+  };
+}
+export const translateToolCallFr = translateToolCall;
+
+// ---------------------------------------------------------------------------
+// REAL AGENT TRANSCRIPT PARSER (brain/<convId>/.system_generated/logs/transcript.jsonl)
+// ---------------------------------------------------------------------------
+export function readAgentTranscript(convId, maxEvents = 80) {
+  if (!isValidConvId(convId)) {
+    return { exists: false, convId, events: [], currentActivity: null, stepCount: 0 };
+  }
+  const transcriptPath = join(BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  const tk = statKey(transcriptPath);
+  if (!tk || !isInsideDir(BRAIN_DIR, transcriptPath)) {
+    return { exists: false, convId, events: [], currentActivity: null, stepCount: 0 };
+  }
+  const tHit = _transcriptCache.get(convId);
+  if (tHit && tHit.k === tk) {
+    return { ...tHit.val, events: tHit.val.events.slice(-maxEvents) };
+  }
+
+  let raw = '';
+  try {
+    const st = statSync(transcriptPath);
+    if (st.size > 4 * 1024 * 1024) {
+      raw = readTailBytes(transcriptPath, 2 * 1024 * 1024);
+    } else {
+      raw = readFileSync(transcriptPath, 'utf8');
+    }
+  } catch {
+    return { exists: false, convId, events: [], currentActivity: null, stepCount: 0 };
+  }
+
+  const lines = raw.split(/\r?\n/).filter(Boolean);
+  const events = [];
+  let latestActivity = null;
+  let lastModel = '';
+  let lastStatus = 'DONE';
+  let finalAnswer = '';
+
+  for (const ln of lines) {
+    const step = safeJsonParse(ln);
+    if (!step || typeof step !== 'object') continue;
+    if (step.model) lastModel = step.model;
+    if (step.status) lastStatus = step.status;
+    const ts = step.created_at || '';
+
+    if (step.type === 'USER_INPUT' && step.content) {
+      const cleaned = stripLongDashes(String(step.content).replace(/<\/?USER_REQUEST>/g, '').trim());
+      events.push({
+        kind: 'brief',
+        ts,
+        title: 'Brief received by agent',
+        text: cleaned.slice(0, 650),
+        fullText: cleaned.slice(0, 3500),
+      });
+      continue;
+    }
+
+    if (step.type === 'PLANNER_RESPONSE') {
+      if (step.thinking && typeof step.thinking === 'string') {
+        const firstLine = stripLongDashes(step.thinking.trim().split(/\r?\n/)[0] || '').slice(0, 220);
+        if (firstLine) {
+          latestActivity = {
+            category: 'thinking',
+            icon: 'brain',
+            text: `Thinking: ${firstLine.slice(0, 110)}`,
+            ts,
+          };
+          events.push({
+            kind: 'thinking',
+            ts,
+            title: 'Internal reasoning',
+            text: stripLongDashes(step.thinking.trim()).slice(0, 420),
+          });
+        }
+      }
+
+      if (Array.isArray(step.tool_calls) && step.tool_calls.length > 0) {
+        for (const tc of step.tool_calls) {
+          const translated = translateToolCall(tc.name, tc.args);
+          latestActivity = { ...translated, ts, rawTool: tc.name };
+          const argPreview = tc.args ? stripLongDashes(JSON.stringify(tc.args)).slice(0, 260) : '';
+          events.push({
+            kind: 'tool',
+            ts,
+            category: translated.category,
+            icon: translated.icon,
+            title: translated.text,
+            rawTool: tc.name,
+            detail: argPreview,
+          });
+          if (tc.name === 'finish' && tc.args) {
+            finalAnswer = stripLongDashes(
+              typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args, null, 2)
+            ).slice(0, 4000);
+          }
+        }
+      }
+
+      if (step.content && typeof step.content === 'string' && step.content.trim()) {
+        const txt = stripLongDashes(step.content.trim());
+        finalAnswer = txt.slice(0, 4000);
+        events.push({
+          kind: 'message',
+          ts,
+          title: 'Agent response',
+          text: txt.slice(0, 900),
+          fullText: txt.slice(0, 4000),
+        });
+      }
+      continue;
+    }
+
+    if (step.type === 'GENERIC' && step.content) {
+      const snippet = stripLongDashes(String(step.content).trim());
+      const isErr = step.status === 'ERROR' || /error|traceback|failed|exception/i.test(snippet.slice(0, 220));
+      events.push({
+        kind: isErr ? 'tool_error' : 'tool_result',
+        ts,
+        title: isErr ? 'Tool error returned' : 'Tool result received',
+        text: snippet.slice(0, 320),
+        status: step.status || 'DONE',
+      });
+    }
+  }
+
+  const fullParsed = {
+    exists: true,
+    source: 'transcript_jsonl',
+    convId,
+    model: lastModel,
+    lastStatus,
+    stepCount: lines.length,
+    currentActivity: latestActivity,
+    finalAnswer,
+    events: events.slice(-120),
+  };
+  _transcriptCache.set(convId, { k: tk, val: fullParsed });
+  return { ...fullParsed, events: fullParsed.events.slice(-maxEvents) };
+}
+
+// ---------------------------------------------------------------------------
+// FAST MTIME+SIZE IN-MEMORY CACHES (ZERO REDUNDANT DISK PARSING -> < 1 MS)
+// ---------------------------------------------------------------------------
+function readLiveEventsFile(runDir) {
+  const p = join(runDir, 'live_events.jsonl');
+  const k = statKey(p);
+  if (!k) return [];
+  const hit = _liveEventsCache.get(p);
+  if (hit && hit.k === k) return hit.val;
+  try {
+    const raw = readFileSync(p, 'utf8');
+    const out = [];
+    for (const ln of raw.split(/\r?\n/)) {
+      if (!ln.trim()) continue;
+      const obj = safeJsonParse(ln);
+      if (obj) out.push(obj);
+    }
+    _liveEventsCache.set(p, { k, val: out });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function readArenaStateFile(runDir) {
+  const p = join(runDir, 'arena_state.json');
+  const k = statKey(p);
+  if (!k) return null;
+  const hit = _arenaStateCache.get(p);
+  if (hit && hit.k === k) return hit.val;
+  try {
+    const val = safeJsonParse(readFileSync(p, 'utf8'), null);
+    _arenaStateCache.set(p, { k, val });
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+function extractReadableTask(runId, startEv, state, latestPtr) {
+  const firstLine = (s) =>
+    stripLongDashes(String(s || ''))
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 8) || '';
+
+  const candidates = [
+    startEv?.raw_task,
+    state?.sharpened_pack?.sharpened_task,
+    state?.director_pack?.sharpened_task,
+    state?.prompt_pack?.raw_task,
+    state?.prompt_pack?.sharpened_task,
+    state?.architect_plan?.refined_brief,
+    latestPtr?.run_id === runId ? latestPtr.raw_task : '',
+  ];
+  for (const c of candidates) {
+    const clean = firstLine(c);
+    if (clean) return clean.slice(0, 180);
+  }
+  return runId.replace(/^\d{8}_\d{6}_/, '').replace(/_/g, ' ');
+}
+
+function translatePhaseCodeFr(phaseCode) {
+  const map = {
+    phase_0: 'Initialization complete',
+    phase_0_5: 'References ready',
+    phase_1: 'Plan ready',
+    phase_2: 'Tracks completed',
+    phase_3: 'Champion assembled',
+    phase_4_round_1: 'Jury · Round 1 complete',
+    phase_4_round_2: 'Jury · Round 2 complete',
+    phase_4_round_3: 'Jury · Round 3 complete',
+    stage_1: 'Plan and references ready',
+    stage_2: 'Champion assembled',
+    stage_3_round_1: 'Jury · Round 1 complete',
+    stage_3_round_2: 'Jury · Round 2 complete',
+    stage_3_round_3: 'Jury · Round 3 complete',
+    done: 'Run completed',
+    cancelled: 'Run cancelled',
+    canceled: 'Run cancelled',
+  };
+  return map[phaseCode] || 'Session paused';
+}
+
+function cleanUserPromptTitle(raw) {
+  const cleaned = stripLongDashes(String(raw || ''))
+    .replace(/<USER_REQUEST>/gi, '')
+    .replace(/<\/USER_REQUEST>/gi, '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*/gi, '')
+    .replace(/\s*(?:---\s*)?\[ARENA_TAG[^\]]*\]\s*/gi, '')
+    .replace(/\/(foxswarm|max-quality-arena|goal|swarm|grill-me|plan|boost)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > 72 ? cleaned.slice(0, 71) + '…' : cleaned;
+}
+
+function cleanQueuedPrompt(raw) {
+  const txt = stripPathsFromSubtitle(
+    stripLongDashes(String(raw || ''))
+      .replace(/<USER_REQUEST>/gi, '')
+      .replace(/<\/USER_REQUEST>/gi, '')
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*/gi, '')
+      .replace(/\s*(?:---\s*)?\[ARENA_TAG[^\]]*\]\s*/gi, '')
+      .replace(/\/(foxswarm|max-quality-arena|goal|swarm|grill-me|plan|boost)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+  if (!txt || /^(?:The following is|\[SYSTEM\b)/i.test(txt)) return '';
+  return txt.length > 220 ? txt.slice(0, 219) + '…' : txt;
+}
+
+/**
+ * Walks up Antigravity's local parent conversation links (`conversation_summaries.parent_conversation_id`
+ * and `conversation_parents.parent_id`) so opening ANY sub-agent child chat keeps Arena Studio UI
+ * stably anchored to its parent conversation (`Nettoyage`, `ViralAppRadar`, etc.)!
+ */
+export function resolveRootConversationId(convId) {
+  if (!convId || !isValidConvId(convId)) return convId || '';
+  if (!_sqliteModule?.DatabaseSync || !existsSync(SUMMARIES_DB_PATH)) return convId;
+  let cur = convId;
+  const seen = new Set([cur]);
+  try {
+    if (!_summariesDb) {
+      _summariesDb = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+    }
+    const stmtSum = _summariesDb.prepare(
+      'SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ? LIMIT 1'
+    );
+    const stmtPar = _summariesDb.prepare(
+      'SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1'
+    );
+    for (let hop = 0; hop < 6; hop++) {
+      const r1 = stmtSum.get(cur);
+      let parent = r1 && typeof r1.parent_conversation_id === 'string' ? r1.parent_conversation_id.trim() : '';
+      if (!parent) {
+        const r2 = stmtPar.get(cur);
+        parent = r2 && typeof r2.parent_id === 'string' ? r2.parent_id.trim() : '';
+      }
+      if (!parent || !isValidConvId(parent) || seen.has(parent)) break;
+      seen.add(parent);
+      cur = parent;
+    }
+  } catch {
+    _summariesDb = null;
+  }
+  return cur;
+}
+
+function extractSubagentRoleFromRawSummary(rawBuf, agentName) {
+  if (!rawBuf || !rawBuf.length) return '';
+  try {
+    const buf = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf);
+    const marker = Buffer.from(String(agentName || ''), 'utf8');
+    // In Antigravity's protobuf SubagentSpec submessage: field 1 = agent_name (0x0a len str), field 2 = role (0x12 len str)
+    if (marker.length > 0) {
+      let idx = buf.lastIndexOf(marker);
+      while (idx !== -1) {
+        const after = idx + marker.length;
+        if (after + 2 < buf.length && buf[after] === 0x12) {
+          const rLen = buf[after + 1];
+          if (rLen >= 2 && rLen <= 80 && after + 2 + rLen <= buf.length) {
+            const candidate = buf.subarray(after + 2, after + 2 + rLen).toString('utf8').trim();
+            if (candidate && /^[\x20-\x7E\u00C0-\u024F]+$/.test(candidate)) {
+              return stripLongDashes(candidate);
+            }
+          }
+        }
+        idx = idx > 0 ? buf.lastIndexOf(marker, idx - 1) : -1;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function getRecentChildSubagentsFromDb(parentConvId, limit = 6) {
+  if (!parentConvId || !isValidConvId(parentConvId) || !_sqliteModule?.DatabaseSync) return [];
+  if (!existsSync(SUMMARIES_DB_PATH)) return [];
+  try {
+    if (!_summariesDb) {
+      _summariesDb = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+    }
+    const rows = _summariesDb
+      .prepare(
+        'SELECT conversation_id, title, step_count, last_modified_time, status, agent_name, not_fully_idle, raw_summary FROM conversation_summaries WHERE parent_conversation_id = ? AND killed = 0 ORDER BY last_modified_time DESC LIMIT ?'
+      )
+      .all(parentConvId, limit);
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    _summariesDb = null;
+    return [];
+  }
+}
+
+/**
+ * Reads live conversation metadata (`title`, `status`, `not_fully_idle`) directly from
+ * Antigravity's local read-only SQLite summary DB (same truth as the Antigravity UI!).
+ */
+function getConversationDbStatus(convId) {
+  if (!convId || !isValidConvId(convId) || !_sqliteModule?.DatabaseSync) return null;
+  if (!existsSync(SUMMARIES_DB_PATH)) return null;
+  try {
+    if (!_summariesDb) {
+      _summariesDb = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+    }
+    const row = _summariesDb
+      .prepare('SELECT title, status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
+      .get(convId);
+    return row || null;
+  } catch {
+    _summariesDb = null;
+    return null;
+  }
+}
+
+function summarizeSubagentMissionFr(role, rawPrompt) {
+  const r = String(role || '').toLowerCase();
+  const p = String(rawPrompt || '').toLowerCase();
+  if (r.includes('sprite') || r.includes('mascot') || p.includes('sprite sheet') || p.includes('mascot')) {
+    return 'Creating and refining pixel-art mascot sprite sheets.';
+  }
+  if (r.includes('logo') || p.includes('logo')) {
+    return 'Designing theme-matched logo concepts.';
+  }
+  if (r.includes('focus') || r.includes('island') || p.includes('dynamic island')) {
+    return 'Designing visual concepts for the live Dynamic Island.';
+  }
+  if (r.includes('backup') || r.includes('timeline') || p.includes('sauvegarde') || p.includes('checkpoint')) {
+    return 'Designing the automatic backup timeline view.';
+  }
+  if (r.includes('designer') || r.includes('ui') || r.includes('card') || r.includes('graph') || p.includes('mockup') || p.includes('comparison board')) {
+    return 'Designing comparative UI mockups to validate layout and polish.';
+  }
+  if (r.includes('research') || r.includes('audit') || p.includes('audit') || p.includes('research')) {
+    return 'Inspecting project files and gathering key findings.';
+  }
+  if (r.includes('browser') || p.includes('navigate')) {
+    return 'Inspecting and verifying a live web page headlessly.';
+  }
+  const clean = stripLongDashes(String(rawPrompt || '')).replace(/\s+/g, ' ').trim();
+  if (!clean) return 'Executing a specialized task for the Orchestrator.';
+  return clean.length > 130 ? clean.slice(0, 129) + '…' : clean;
+}
+
+/**
+ * Safely parses tool arguments that Antigravity may serialize as JSON strings inside transcript.jsonl.
+ */
+export function parseToolArg(val, fallback = null) {
+  if (val == null) return fallback;
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  if (!trimmed) return fallback;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return trimmed.replace(/^"+|"+$/g, '');
+  }
+}
+
+function hashRoleStr(s) {
+  let h = 7;
+  const txt = String(s || '');
+  for (let i = 0; i < txt.length; i++) h = (h * 31 + txt.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+export function inferMascotKey(role, stageId = '') {
+  const r = String(role || '').toLowerCase();
+  const st = String(stageId || '').toLowerCase();
+  if (r.includes('diable') || r.includes('avocat') || r.includes('devil') || r.includes('advocate')) return 'avocat_diable';
+  if ((r.includes('juge') || r.includes('judge')) && (r.includes('design') || r.includes('qualit') || r.includes('skill'))) return 'juge_design';
+  if (r.includes('benchmark') || r.includes('mondial') || r.includes('world') || r.includes('audit')) return 'juge_mondial';
+  if (r.includes('juge') || r.includes('judge') || st.includes('jury')) return 'juge_tech';
+  if (
+    r.includes('directeur') ||
+    r.includes('director') ||
+    r.includes('chef d') ||
+    r.includes('orchestr') ||
+    r.includes('coordinat') ||
+    r.includes('affûteur') ||
+    r.includes('affuteur') ||
+    r.includes('sharpen')
+  ) {
+    return 'directeur';
+  }
+  if (r.includes('détecteur') || r.includes('detecteur') || r.includes('routeur') || r.includes('router') || r.includes('studios') || st === 's0_init') {
+    return 'studios';
+  }
+  if (r.includes('ancrage') || r.includes('ground') || r.includes('mobbin') || r.includes('référence') || r.includes('reference') || r.includes('research') || r.includes('explor')) {
+    return 'ancrage';
+  }
+  if (r.includes('sélecteur') || r.includes('selecteur') || r.includes('selector') || r.includes('a/b') || r.includes('visuel') || r.includes('visual') || r.includes('browser')) {
+    return 'visuel_ab';
+  }
+  if (r.includes('fusion') || r.includes('finale') || r.includes('champion') || r.includes('demi-finaliste') || r.includes('semifinal') || r.includes('synth')) {
+    return 'fusionneur';
+  }
+  if (r.includes('architect') || r.includes('code') || r.includes('backend') || r.includes('sqlite') || r.includes('engine') || r.includes('pipeline') || r.includes('debug') || r.includes('test') || r.includes('engineer')) {
+    return 'codeur';
+  }
+  if (r.includes('motion') || r.includes('design') || r.includes('ressort') || r.includes('spring') || r.includes('ui') || r.includes('craft')) {
+    return 'designer';
+  }
+  const pool = ['codeur', 'designer', 'ancrage', 'visuel_ab', 'studios'];
+  return pool[hashRoleStr(r || st) % pool.length];
+}
+
+function normalizeTaskStatus(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'done' || s === 'completed' || s === 'complete') return 'done';
+  if (s === 'in_progress' || s === 'running' || s === 'active') return 'in_progress';
+  if (s === 'failed' || s === 'error') return 'failed';
+  if (s === 'skipped') return 'skipped';
+  return 'pending';
+}
+
+function inspectChildSubagent(childCid, dbRow = null) {
+  const row = dbRow || getConversationDbStatus(childCid);
+  const dbRunning = Boolean(
+    row && (String(row.status || '').includes('RUNNING') || Number(row.not_fully_idle || 0) === 1)
+  );
+  const childTr = join(BRAIN_DIR, childCid, '.system_generated', 'logs', 'transcript.jsonl');
+  const tk = isInsideDir(BRAIN_DIR, childTr) ? statKey(childTr) : '';
+  if (!tk) {
+    return {
+      running: dbRunning,
+      mtimeMs: 0,
+      tk: '',
+      stepCount: Number(row?.step_count || 1),
+      latestActivityFr: '',
+      startedIso: '',
+      lastStepIso: '',
+      firstPrompt: '',
+    };
+  }
+  const mtimeMs = Number(tk.split(':')[0]) || 0;
+  let startedIso = '';
+  let firstPrompt = '';
+  const head = readHeadBytes(childTr, 3072);
+  const firstLine = head.split(/\r?\n/)[0] || '';
+  const st0 = safeJsonParse(firstLine, null);
+  if (st0?.created_at) startedIso = st0.created_at;
+  if (st0?.content) firstPrompt = String(st0.content).slice(0, 180);
+
+  const tailTxt = readTailBytes(childTr, 32768);
+  const tailParsed = tailTxt
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => safeJsonParse(l, null))
+    .filter(Boolean);
+
+  const ended = tailParsed.length ? transcriptTurnEnded(tailParsed) : true;
+  const running = dbRunning || (!ended && Date.now() - mtimeMs < 10 * 60 * 1000);
+  let latestActivityFr = '';
+  let finalSnippetFr = '';
+  for (let i = tailParsed.length - 1; i >= 0; i--) {
+    const o = tailParsed[i];
+    if (!finalSnippetFr && o.type === 'PLANNER_RESPONSE' && typeof o.content === 'string' && o.content.trim()) {
+      finalSnippetFr = stripLongDashes(o.content.trim()).replace(/\s+/g, ' ').slice(0, 220);
+    }
+    if (!latestActivityFr && o.type === 'PLANNER_RESPONSE' && Array.isArray(o.tool_calls) && o.tool_calls.length > 0) {
+      const tc = o.tool_calls[o.tool_calls.length - 1];
+      if (tc?.name) {
+        const tr = translateToolCallFr(tc.name, tc.args || {});
+        if (tr?.text) {
+          latestActivityFr = tr.text;
+        }
+      }
+    }
+    if (latestActivityFr && (running || finalSnippetFr)) break;
+  }
+  const lastStep = tailParsed[tailParsed.length - 1];
+  const stepCount = Number(lastStep?.step_index || tailParsed.length || row?.step_count || 1);
+  const lastStepIso = typeof lastStep?.created_at === 'string' ? lastStep.created_at : '';
+  return {
+    running,
+    mtimeMs,
+    tk,
+    stepCount,
+    latestActivityFr,
+    finalSnippetFr,
+    startedIso,
+    lastStepIso,
+    firstPrompt,
+  };
+}
+
+function sanitizeGoalOverride(raw, maxLen = 96) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = stripPathsFromSubtitle(raw);
+  return cleaned ? (cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned) : '';
+}
+
+function extractWorkflowGoalFromCall(tcArgs) {
+  const callObj = parseToolArg(tcArgs, null);
+  if (!callObj || typeof callObj !== 'object') return { title: '', subtitle: '' };
+  let wfArgs = parseToolArg(callObj.Args ?? callObj.args, null);
+  if (typeof wfArgs === 'string') wfArgs = safeJsonParse(wfArgs, null);
+  const argsObj = wfArgs && typeof wfArgs === 'object' ? wfArgs : {};
+  const unwrap = (v) => {
+    if (typeof v !== 'string') return '';
+    const t = v.trim();
+    if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+      const inner = safeJsonParse(t, null);
+      if (typeof inner === 'string') return inner;
+    }
+    return t;
+  };
+  const title = sanitizeGoalOverride(unwrap(argsObj.goal_title ?? argsObj.goalTitle), 96);
+  const subtitle = sanitizeGoalOverride(unwrap(argsObj.goal_subtitle ?? argsObj.goalSubtitle), 88);
+  if (title) return { title, subtitle };
+  const rawDesc = parseToolArg(callObj.Description ?? callObj.description, '');
+  if (typeof rawDesc === 'string') {
+    const stripped = rawDesc.replace(/^FoxSwarm:\s*/i, '').trim();
+    if (stripped && !/^foxswarm$/i.test(stripped)) {
+      const descTitle = simplifyGoalTitle(stripped, 72);
+      if (descTitle && descTitle !== 'FoxSwarm Session') return { title: descTitle, subtitle };
+    }
+  }
+  return { title: '', subtitle };
+}
+
+function buildTournamentGoalAndTasks(rawTask, agents, activeStudios, targetScore, experimentLog, status = '', goalOverrides = null) {
+  const shortStudios = (activeStudios || []).map(studioShortLabel).filter(Boolean);
+  const hasRunning = (agents || []).some((a) => a.status === 'running');
+  const roundPart =
+    status === 'cancelled'
+      ? 'Cancelled'
+      : experimentLog && experimentLog.length > 0
+        ? `${experimentLog.length} round${experimentLog.length > 1 ? 's' : ''}`
+        : hasRunning
+          ? 'In progress'
+          : '';
+  const subParts = [shortStudios.slice(0, 2).join(' · '), roundPart].filter(Boolean);
+  const overrideTitle = sanitizeGoalOverride(goalOverrides?.goal_title ?? goalOverrides?.title, 96);
+  const overrideSubtitle = sanitizeGoalOverride(goalOverrides?.goal_subtitle ?? goalOverrides?.subtitle, 88);
+  const isPending = Boolean(status === 'running' && !overrideTitle && isConversationalPrompt(rawTask));
+  const goal_card = {
+    title: overrideTitle || simplifyGoalTitle(rawTask),
+    subtitle: overrideSubtitle || stripPathsFromSubtitle(subParts.join(' · ') || 'FoxSwarm coordination').slice(0, 88),
+    queued_requests: [],
+    is_pending: isPending,
+  };
+  const tasks = (agents || []).map((ag) => ({
+    id: ag.id,
+    title: stripLongDashes(ag.role || ag.id),
+    summary: stripLongDashes(ag.live_action_fr || ag.detail_fr || ag.summary_fr || '').slice(0, 140),
+    status:
+      ag.status === 'running'
+        ? 'in_progress'
+        : ag.status === 'done'
+          ? 'done'
+          : ag.status === 'error'
+            ? 'failed'
+            : 'pending',
+    agent_role: stripLongDashes(ag.role || 'Agent'),
+    mascot_key: inferMascotKey(ag.role, ag.stage_id),
+  }));
+  return { goal_card, tasks };
+}
+
+function hasIncompleteSteps(steps) {
+  return (
+    Array.isArray(steps) &&
+    steps.some((s) => {
+      const st = normalizeTaskStatus(s?.status);
+      return st === 'in_progress' || st === 'pending';
+    })
+  );
+}
+
+/**
+ * Inspects a parent conversation's transcript.jsonl tail for real cancellation signals
+ * (`GOAL_CANCELLED` or `Tool execution was canceled` on the matching `run_workflow` call).
+ * Strictly ignores `USER_INPUT` and `PLANNER_RESPONSE.thinking`/`.content` prose to prevent false positives.
+ */
+export function detectParentTranscriptCancellation(parentConvId, runId = '', runStartMs = 0) {
+  if (!parentConvId || !isValidConvId(parentConvId)) return { cancelled: false, ts: '' };
+  const trPath = join(BRAIN_DIR, parentConvId, '.system_generated', 'logs', 'transcript.jsonl');
+  const tk = isInsideDir(BRAIN_DIR, trPath) ? statKey(trPath) : '';
+  if (!tk) return { cancelled: false, ts: '' };
+
+  const cKey = `${parentConvId}|${runId || ''}|${Math.floor((Number(runStartMs) || 0) / 1000)}`;
+  const hit = _parentCancelCache.get(cKey);
+  if (hit && hit.k === tk) return hit.result;
+
+  const tailTxt = readTailBytes(trPath, 220000);
+  const parsed = tailTxt
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => safeJsonParse(l, null))
+    .filter(Boolean);
+
+  let matchedWorkflowCall = false;
+  let lastWorkflowWasRecent = false;
+  const trackedTaskIds = new Set();
+  let cancelled = false;
+  let cancelTs = '';
+  let cancelMs = 0;
+
+  for (const step of parsed) {
+    if (!step || typeof step !== 'object') continue;
+    const stepMs = step.created_at ? Date.parse(step.created_at) : 0;
+    const afterRunStart = !runStartMs || !stepMs || stepMs >= runStartMs - 15000;
+
+    if (step.type === 'USER_INPUT') continue;
+
+    if (step.type === 'PLANNER_RESPONSE') {
+      lastWorkflowWasRecent = false;
+      if (Array.isArray(step.tool_calls)) {
+        for (const tc of step.tool_calls) {
+          if (tc?.name !== 'run_workflow') continue;
+          const sp = String(tc.args?.ScriptPath || '');
+          const desc = String(tc.args?.Description || '');
+          const rawArgsTxt = `${sp} ${desc} ${JSON.stringify(tc.args || {})}`.toLowerCase();
+          const isMatch =
+            rawArgsTxt.includes('max_quality_arena') ||
+            rawArgsTxt.includes('foxswarm') ||
+            (runId && rawArgsTxt.includes(String(runId).toLowerCase()));
+          if (isMatch && (!runStartMs || !stepMs || stepMs >= runStartMs - 120000)) {
+            matchedWorkflowCall = true;
+            lastWorkflowWasRecent = true;
+            if (cancelled && stepMs && cancelMs && stepMs > cancelMs + 1000) {
+              cancelled = false;
+              cancelTs = '';
+              cancelMs = 0;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (step.type === 'GOAL_CANCELLED' || isCancelStatus(step.status)) {
+      if (afterRunStart) {
+        cancelled = true;
+        cancelTs = step.created_at || '';
+        cancelMs = stepMs || Date.now();
+      }
+      continue;
+    }
+
+    if (step.type === 'GENERIC' || step.type === 'SYSTEM_MESSAGE' || step.type === 'ERROR') {
+      const txt = String(step.content || '');
+      if (lastWorkflowWasRecent && step.type === 'GENERIC') {
+        const mTask = txt.match(/([0-9a-f-]{8,64}\/task-\d+|\btask-\d+\b)/i);
+        if (mTask) trackedTaskIds.add(mTask[1]);
+      }
+      if (!afterRunStart) continue;
+      const hasCancelText = /Tool execution was cancel(?:l)?ed|\bGOAL_CANCELLED\b/i.test(txt);
+      if (hasCancelText) {
+        const explicitGoalCancel = /\bGOAL_CANCELLED\b/.test(txt);
+        const matchesRun = Boolean(runId && txt.includes(runId));
+        const matchesTask = [...trackedTaskIds].some((tid) => txt.includes(tid));
+        if (explicitGoalCancel || matchesRun || matchesTask || matchedWorkflowCall || lastWorkflowWasRecent) {
+          cancelled = true;
+          cancelTs = step.created_at || '';
+          cancelMs = stepMs || Date.now();
+        }
+      }
+      if (step.type === 'GENERIC') lastWorkflowWasRecent = false;
+    }
+  }
+
+  const result = { cancelled, ts: cancelTs };
+  _parentCancelCache.set(cKey, { k: tk, result });
+  return result;
+}
+
+/**
+ * Extracts overlaid/queued USER_INPUT follow-up prompts written to the parent transcript
+ * while a tournament run is actively running.
+ */
+function extractParentQueuedFollowUps(parentConvId, runStartMs = 0, primaryTaskRaw = '') {
+  if (!parentConvId || !isValidConvId(parentConvId)) return [];
+  const trPath = join(BRAIN_DIR, parentConvId, '.system_generated', 'logs', 'transcript.jsonl');
+  const tk = isInsideDir(BRAIN_DIR, trPath) ? statKey(trPath) : '';
+  if (!tk) return [];
+
+  const qKey = `${parentConvId}|${Math.floor((Number(runStartMs) || 0) / 1000)}`;
+  const hit = _parentQueueCache.get(qKey);
+  if (hit && hit.k === tk) return hit.queued;
+
+  const tailTxt = readTailBytes(trPath, 220000);
+  const parsed = tailTxt
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => safeJsonParse(l, null))
+    .filter(Boolean);
+
+  const primaryClean = cleanQueuedPrompt(primaryTaskRaw).toLowerCase();
+  const primaryShort = simplifyGoalTitle(primaryTaskRaw).toLowerCase();
+  const queued = [];
+
+  for (const step of parsed) {
+    if (!step || step.type !== 'USER_INPUT' || !step.content) continue;
+    const stepMs = step.created_at ? Date.parse(step.created_at) : 0;
+    if (runStartMs > 0 && (!stepMs || stepMs <= runStartMs + 1000)) continue;
+    const cleaned = cleanQueuedPrompt(step.content);
+    if (!cleaned || cleaned.length < 2) continue;
+    const low = cleaned.toLowerCase();
+    if (low === primaryClean || low === primaryShort) continue;
+    if (queued.some((q) => q.toLowerCase() === low)) continue;
+    queued.push(cleaned);
+  }
+
+  const out = queued.slice(-5);
+  _parentQueueCache.set(qKey, { k: tk, queued: out });
+  return out;
+}
+
+/**
+ * Pure monotonic single-pass reducer over parsed transcript.jsonl steps.
+ * Preserves active incomplete `update_steps` tasks when a mid-turn USER_INPUT follow-up arrives,
+ * stacking overlaid follow-ups into `queuedRequests` instead of wiping the checklist.
+ * Clears stale steps only when ALL prior steps were already done and a brand-new turn begins.
+ */
+export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
+  const convId = opts.convId || '';
+  const isRunning = Boolean(opts.isRunning);
+  const dbChildMap = opts.dbChildMap instanceof Map ? opts.dbChildMap : new Map();
+
+  let modelName = opts.initialModel || 'Gemini 4';
+  let primaryUserTitle = '';
+  let latestUserTitle = '';
+  let lastArenaTitle = '';
+  let workflowGoalTitle = '';
+  let workflowGoalSubtitle = '';
+  let latestActivityFr = '';
+  let latestFocusFr = '';
+  let turnStartedAtIso = '';
+  let rawUpdateSteps = null;
+  let isCancelled = false;
+  let cancelTs = '';
+  const queuedRequests = [];
+  const pendingSubRoles = [];
+  const sendMsgCounts = new Map();
+  const sendMsgLastTs = new Map();
+  const subagents = [];
+  const liveBoardRaw = [];
+  const subRoleByCid = new Map();
+  const briefedCids = new Set();
+
+  const stepsArr = Array.isArray(parsed) ? parsed : [];
+  for (let i = 0; i < stepsArr.length; i++) {
+    const o = stepsArr[i];
+    if (!o || typeof o !== 'object') continue;
+    if (o.model) modelName = String(o.model);
+
+    if (o.type === 'USER_INPUT') {
+      const c = String(o.content || '');
+      const cleanedPrompt = cleanUserPromptTitle(c);
+      const cleanedQueued = cleanQueuedPrompt(c);
+      const hasSteps = Array.isArray(rawUpdateSteps) && rawUpdateSteps.length > 0;
+      const prevEnded = i === 0 ? true : transcriptTurnEnded(stepsArr.slice(0, i));
+      const keepActiveTurn = !isCancelled && (hasSteps ? hasIncompleteSteps(rawUpdateSteps) : Boolean(primaryUserTitle) && !prevEnded);
+
+      isCancelled = false;
+      cancelTs = '';
+
+      if (keepActiveTurn) {
+        // Overlaid / queued follow-up mid-turn: NEVER wipe active incomplete update_steps!
+        if (
+          cleanedQueued &&
+          cleanedQueued.length >= 2 &&
+          cleanedQueued.toLowerCase() !== primaryUserTitle.toLowerCase() &&
+          cleanedQueued.toLowerCase() !== simplifyGoalTitle(primaryUserTitle).toLowerCase() &&
+          !queuedRequests.some((q) => q.toLowerCase() === cleanedQueued.toLowerCase())
+        ) {
+          queuedRequests.push(cleanedQueued);
+          if (queuedRequests.length > 5) queuedRequests.shift();
+        }
+      } else {
+        // All previous steps are terminal (or brand-new turn): start fresh cleanly
+        pendingSubRoles.length = 0;
+        rawUpdateSteps = null;
+        queuedRequests.length = 0;
+        workflowGoalTitle = '';
+        workflowGoalSubtitle = '';
+        latestFocusFr = '';
+        latestActivityFr = '';
+        if (o.created_at) turnStartedAtIso = o.created_at;
+        if (cleanedPrompt && cleanedPrompt.length >= 4) {
+          primaryUserTitle = cleanedPrompt;
+          latestUserTitle = cleanedPrompt;
+        }
+        const cLow = c.toLowerCase();
+        if ((cLow.includes('/foxswarm') || cLow.includes('/max-quality-arena')) && cleanedPrompt) {
+          lastArenaTitle = cleanedPrompt;
+        }
+      }
+      continue;
+    }
+
+    if (o.type === 'GOAL_CANCELLED' || (o.type !== 'PLANNER_RESPONSE' && isCancelStatus(o.status))) {
+      isCancelled = true;
+      cancelTs = o.created_at || '';
+      pendingSubRoles.length = 0;
+      continue;
+    }
+
+    if (
+      pendingSubRoles.length > 0 &&
+      (o.is_error === true ||
+        o.status === 'error' ||
+        (o.type === 'GENERIC' && typeof o.content === 'string' && /failed to create subagent|error invoking subagent/i.test(o.content)))
+    ) {
+      pendingSubRoles.shift();
+    }
+
+    if (
+      (o.type === 'GENERIC' || o.type === 'SYSTEM_MESSAGE' || o.type === 'ERROR') &&
+      typeof o.content === 'string' &&
+      /Tool execution was cancel(?:l)?ed|\bGOAL_CANCELLED\b/i.test(o.content)
+    ) {
+      isCancelled = true;
+      cancelTs = o.created_at || '';
+      pendingSubRoles.length = 0;
+      continue;
+    }
+
+    if (o.type === 'PLANNER_RESPONSE' && Array.isArray(o.tool_calls)) {
+      if (o.tool_calls.length > 0) {
+        isCancelled = false;
+        cancelTs = '';
+      }
+      for (const tc of o.tool_calls) {
+        if (!tc?.name) continue;
+        const tr = translateToolCall(tc.name, tc.args || {});
+        if (tr?.text) latestActivityFr = tr.text;
+
+        if (tc.name === 'update_focus') {
+          const fVal = parseToolArg(tc.args?.focus, '');
+          if (typeof fVal === 'string' && fVal.trim()) {
+            latestFocusFr = stripLongDashes(fVal.trim());
+          }
+        } else if (tc.name === 'update_steps') {
+          const stepsVal = parseToolArg(tc.args?.steps, null);
+          if (Array.isArray(stepsVal) && stepsVal.length > 0) {
+            rawUpdateSteps = stepsVal;
+          }
+        } else if (tc.name === 'run_workflow') {
+          const wfGoal = extractWorkflowGoalFromCall(tc.args);
+          if (wfGoal.title) {
+            workflowGoalTitle = wfGoal.title;
+            workflowGoalSubtitle = wfGoal.subtitle;
+          } else if (wfGoal.subtitle) {
+            workflowGoalSubtitle = wfGoal.subtitle;
+          }
+        } else if (tc.name === 'send_message') {
+          const rec = String(parseToolArg(tc.args?.Recipient, '') || '').trim();
+          const msgRaw = String(parseToolArg(tc.args?.Message, '') || '').trim();
+          if (rec) {
+            sendMsgCounts.set(rec, (sendMsgCounts.get(rec) || 0) + 1);
+            if (o.created_at) sendMsgLastTs.set(rec, o.created_at);
+            const recRole = subRoleByCid.get(rec) || '';
+            liveBoardRaw.push({
+              _recCid: rec,
+              ts: o.created_at || '',
+              author_id: 'live_lead',
+              author_role: 'Orchestrator',
+              author_conversation_id: convId,
+              author_status: isRunning ? 'running' : 'paused',
+              kind: 'handoff',
+              mentions: [recRole ? toMentionHandle(recRole) : '@agent'],
+              body_fr: sanitizeBoardBodyFr(msgRaw, 'Sending follow-up instructions to sub-agent.'),
+            });
+          }
+        } else if (tc.name === 'invoke_subagent') {
+          const roleRaw = String(
+            parseToolArg(tc.args?.Role, '') || parseToolArg(tc.args?.TypeName, '') || 'Sub-agent'
+          ).trim();
+          const promptRaw = String(parseToolArg(tc.args?.Prompt, '') || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const cleanRole = stripLongDashes(roleRaw || 'Sub-agent');
+          const cleanPrompt = stripLongDashes(promptRaw).slice(0, 160);
+          const handle = toMentionHandle(cleanRole);
+          liveBoardRaw.push({
+            ts: o.created_at || '',
+            author_id: 'live_lead',
+            author_role: 'Orchestrator',
+            author_conversation_id: convId,
+            author_status: isRunning ? 'running' : 'paused',
+            kind: 'brief',
+            mentions: [handle],
+            body_fr: sanitizeBoardBodyFr(
+              summarizeSubagentMissionFr(cleanRole, cleanPrompt),
+              `Task assigned to ${cleanRole}.`
+            ),
+          });
+          pendingSubRoles.push({
+            role: cleanRole,
+            prompt: cleanPrompt,
+            ts: o.created_at || '',
+            handle,
+          });
+        }
+      }
+    }
+
+    if (o.type === 'GENERIC' && typeof o.content === 'string' && o.content.includes('Created the following subagent:')) {
+      const mCid = o.content.match(/"conversationId"\s*:\s*"([0-9a-f-]{8,64})"/i);
+      if (mCid) {
+        const childCid = mCid[1];
+        const meta = pendingSubRoles.shift() || { role: 'Sub-agent', prompt: '', ts: o.created_at || '' };
+        const childInfo = inspectChildSubagent(childCid, dbChildMap.get(childCid) || null);
+        const childRunning = childInfo.running;
+        const childMtimeMs = childInfo.mtimeMs;
+        const subStartedAt =
+          meta.ts || childInfo.startedIso || o.created_at || (childMtimeMs ? new Date(childMtimeMs).toISOString() : '');
+        const subUpdatedAt =
+          childInfo.lastStepIso ||
+          (childMtimeMs ? new Date(childMtimeMs).toISOString() : '') ||
+          o.created_at ||
+          meta.ts ||
+          '';
+        const startMs = subStartedAt ? Date.parse(subStartedAt) : 0;
+        const endMs = childInfo.lastStepIso ? Date.parse(childInfo.lastStepIso) : childMtimeMs;
+        let durS = null;
+        if (!childRunning && Number.isFinite(startMs) && startMs > 0 && Number.isFinite(endMs) && endMs > startMs) {
+          const diffS = Math.round((endMs - startMs) / 1000);
+          if (diffS >= 1 && diffS <= 3600) durS = diffS;
+        }
+        const missionFr = summarizeSubagentMissionFr(meta.role, meta.prompt || childInfo.firstPrompt);
+        const exchCount = 1 + (sendMsgCounts.get(childCid) || 0) + (childRunning ? 0 : 1);
+        subRoleByCid.set(childCid, meta.role);
+        briefedCids.add(childCid);
+        subagents.push({
+          id: `sub_${childCid.slice(0, 8)}`,
+          stage_id: 's2_tournoi',
+          raw_stage: 'subagent',
+          role: meta.role,
+          model: modelName,
+          status: childRunning ? 'running' : 'done',
+          started_at: subStartedAt,
+          finished_at: childRunning ? null : subUpdatedAt,
+          updated_at: subUpdatedAt,
+          duration_s: durS,
+          conversation_id: childCid,
+          live_action_fr: childRunning ? childInfo.latestActivityFr || 'Working in background' : '',
+          detail_fr: childRunning && childInfo.latestActivityFr ? childInfo.latestActivityFr : missionFr,
+          summary_fr: missionFr,
+          final_snippet_fr: childInfo.finalSnippetFr || '',
+          step_count: childInfo.stepCount || 1,
+          exchange_count: exchCount,
+        });
+        liveBoardRaw.push({
+          ts: subUpdatedAt || subStartedAt,
+          author_id: `sub_${childCid.slice(0, 8)}`,
+          author_role: meta.role,
+          author_conversation_id: childCid,
+          author_status: childRunning ? 'running' : 'done',
+          kind: childRunning ? 'update' : 'handoff',
+          mentions: ['@orchestrator'],
+          body_fr: sanitizeBoardBodyFr(
+            childRunning
+              ? childInfo.latestActivityFr || 'Working in background on assigned task.'
+              : childInfo.finalSnippetFr || missionFr,
+            childRunning
+              ? 'Working in background on assigned task.'
+              : 'Task completed and results handed off to Orchestrator.'
+          ),
+        });
+      }
+    }
+  }
+
+  return {
+    modelName,
+    primaryUserTitle,
+    latestUserTitle,
+    lastArenaTitle,
+    workflowGoalTitle,
+    workflowGoalSubtitle,
+    latestActivityFr,
+    latestFocusFr,
+    turnStartedAtIso,
+    latestSteps: rawUpdateSteps,
+    rawUpdateSteps,
+    queuedRequests,
+    pendingSubRoles,
+    sendMsgCounts,
+    sendMsgLastTs,
+    subagents,
+    liveBoardRaw,
+    subRoleByCid,
+    briefedCids,
+    isCancelled,
+    cancelTs,
+  };
+}
+
+/**
+ * Exact Swarm `turnEnded()` algorithm on parsed transcript steps:
+ * A turn ONLY ended when the newest non-GENERIC step is a PLANNER_RESPONSE
+ * with ZERO tool_calls AND no trailing GENERIC tool results.
+ * Anything else (USER_INPUT, PLANNER_RESPONSE with tool_calls, trailing GENERIC
+ * tool results waiting for the next planner step) means the agent is ACTIVELY WORKING!
+ */
+export function transcriptTurnEnded(parsed) {
+  if (!Array.isArray(parsed) || parsed.length === 0) return true;
+  let trailingResults = 0;
+  for (let i = parsed.length - 1; i >= 0; i--) {
+    const step = parsed[i];
+    if (!step || typeof step !== 'object') return false;
+    if (step.type === 'GENERIC') {
+      trailingResults += 1;
+      continue;
+    }
+    if (step.type !== 'PLANNER_RESPONSE') return false;
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    return calls.length === 0 && trailingResults === 0;
+  }
+  return true;
+}
+
+/**
+ * Builds an instant live snapshot directly from the active conversation's own
+ * transcript.jsonl + Antigravity live DB status (100 % Swarm-grade real-time detection!),
+ * strictly isolated to `convId` (never leaking any other chat).
+ */
+export function buildLiveConversationSnapshot(convId) {
+  if (!convId || !isValidConvId(convId)) return null;
+  const trPath = join(BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  const tk = isInsideDir(BRAIN_DIR, trPath) ? statKey(trPath) : '';
+  const dbRow = getConversationDbStatus(convId);
+  const dbRunning = Boolean(
+    dbRow &&
+      (String(dbRow.status || '').includes('RUNNING') || Number(dbRow.not_fully_idle || 0) === 1)
+  );
+  const chatTitle = getConversationTitle(convId);
+  const dbKey = existsSync(SUMMARIES_DB_PATH) ? statKey(SUMMARIES_DB_PATH) : '';
+  const dbChildren = getRecentChildSubagentsFromDb(convId, 10);
+  const dbChildMap = new Map(dbChildren.map((r) => [String(r.conversation_id || '').trim(), r]));
+
+  const prevHit = _liveChatCache.get(convId);
+  const knownChildIds = new Set([
+    ...dbChildMap.keys(),
+    ...(prevHit?.subConvIds || []),
+  ]);
+  const childSigParts = [];
+  for (const cid of [...knownChildIds].sort()) {
+    if (!cid || !isValidConvId(cid)) continue;
+    const cTr = join(BRAIN_DIR, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const cTk = isInsideDir(BRAIN_DIR, cTr) ? statKey(cTr) : '';
+    const cRow = dbChildMap.get(cid);
+    const cDb = cRow ? `${cRow.status || ''}:${cRow.not_fully_idle || 0}` : '';
+    childSigParts.push(`${cid}=${cTk}|${cDb}`);
+  }
+  const childSig = childSigParts.join(',');
+  const cacheKey = `${tk}|${dbRunning ? 'R' : 'I'}|${chatTitle}|${dbKey}|${childSig}`;
+  if (prevHit && prevHit.key === cacheKey) return prevHit.snap;
+
+  let mtimeMs = 0;
+  let headTitle = '';
+  let lastArenaTitle = '';
+  let latestUserTitle = '';
+  let workflowGoalTitle = '';
+  let workflowGoalSubtitle = '';
+  let latestActivityFr = '';
+  let latestFocusFr = '';
+  let isRunning = dbRunning;
+  let isCancelled = false;
+  let turnEnded = true;
+  let stepCount = 0;
+  let modelName = 'Gemini 4';
+  let startedAtIso = new Date().toISOString();
+  let turnStartedAtIso = '';
+  let lastStepAtIso = '';
+  let rawUpdateSteps = null;
+  let queuedRequests = [];
+  let sendMsgCounts = new Map();
+  let sendMsgLastTs = new Map();
+  let subagents = [];
+  let liveBoardRaw = [];
+  let subRoleByCid = new Map();
+  let briefedCids = new Set();
+
+  if (tk) {
+    mtimeMs = Number(tk.split(':')[0]) || 0;
+    const headTxt = readHeadBytes(trPath, 6144);
+    const firstLine = headTxt.split(/\r?\n/)[0] || '';
+    const step0 = safeJsonParse(firstLine, null);
+    if (step0?.created_at) startedAtIso = step0.created_at;
+    if (step0?.content) headTitle = cleanUserPromptTitle(step0.content);
+
+    const tailTxt = readTailBytes(trPath, 220000);
+    const lines = tailTxt.split(/\r?\n/).filter((l) => l.trim());
+    const parsed = [];
+    for (const ln of lines) {
+      const o = safeJsonParse(ln, null);
+      if (o) parsed.push(o);
+    }
+
+    if (parsed.length > 0) {
+      const last = parsed[parsed.length - 1];
+      stepCount = Number(last.step_index || parsed.length);
+      lastStepAtIso = last.created_at || (mtimeMs ? new Date(mtimeMs).toISOString() : '');
+      const recentAgeMs = Date.now() - mtimeMs;
+      turnEnded = transcriptTurnEnded(parsed);
+      // Match Swarm identically: active if DB says RUNNING OR transcript turn hasn't ended (within 10 min safety window)
+      isRunning = dbRunning || (!turnEnded && recentAgeMs < 10 * 60 * 1000);
+
+      const tel = extractLiveTranscriptTelemetry(parsed, {
+        convId,
+        isRunning,
+        dbChildMap,
+        initialModel: modelName,
+      });
+      modelName = tel.modelName;
+      latestUserTitle = tel.latestUserTitle;
+      lastArenaTitle = tel.lastArenaTitle;
+      workflowGoalTitle = tel.workflowGoalTitle || '';
+      workflowGoalSubtitle = tel.workflowGoalSubtitle || '';
+      latestActivityFr = tel.latestActivityFr;
+      latestFocusFr = tel.latestFocusFr;
+      turnStartedAtIso = tel.turnStartedAtIso;
+      rawUpdateSteps = tel.rawUpdateSteps;
+      queuedRequests = tel.queuedRequests;
+      sendMsgCounts = tel.sendMsgCounts;
+      sendMsgLastTs = tel.sendMsgLastTs || new Map();
+      subagents = tel.subagents;
+      liveBoardRaw = tel.liveBoardRaw;
+      subRoleByCid = tel.subRoleByCid;
+      briefedCids = tel.briefedCids;
+      isCancelled = Boolean(tel.isCancelled && !dbRunning);
+      if (isCancelled) {
+        isRunning = false;
+      }
+
+      // Immediate lookahead: materialize in-flight invoke_subagent calls before GENERIC confirmation arrives
+      if (!isCancelled && tel.pendingSubRoles.length > 0 && (isRunning || !turnEnded)) {
+        tel.pendingSubRoles.forEach((meta, idx) => {
+          const missionFr = summarizeSubagentMissionFr(meta.role, meta.prompt);
+          subagents.push({
+            id: `sub_pending_${idx}`,
+            stage_id: 's2_tournoi',
+            raw_stage: 'subagent_pending',
+            role: meta.role,
+            model: modelName,
+            status: 'running',
+            started_at: meta.ts || lastStepAtIso || new Date().toISOString(),
+            finished_at: null,
+            updated_at: lastStepAtIso || meta.ts || new Date().toISOString(),
+            duration_s: null,
+            conversation_id: null,
+            live_action_fr: 'Starting sub-agent...',
+            detail_fr: missionFr,
+            summary_fr: missionFr,
+            step_count: 1,
+            exchange_count: 1,
+            is_pending_launch: true,
+          });
+        });
+      }
+    }
+  }
+
+  // Always merge real child sub-agents directly from Antigravity's conversation_summaries.db
+  // so sub-agents never disappear when transcript.jsonl grows past 220 KB or compacts!
+  const seenSubCids = new Set(subagents.map((s) => s.conversation_id).filter(Boolean));
+  for (const row of [...dbChildren].reverse()) {
+    const childCid = String(row.conversation_id || '').trim();
+    if (!childCid || seenSubCids.has(childCid)) continue;
+    seenSubCids.add(childCid);
+    const roleFromBlob = extractSubagentRoleFromRawSummary(row.raw_summary, row.agent_name);
+    const roleLabel =
+      roleFromBlob ||
+      stripLongDashes(String(row.title || '').trim()) ||
+      stripLongDashes(String(row.agent_name || 'Sub-agent').trim());
+    const childInfo = inspectChildSubagent(childCid, row);
+    const childRunning = !isCancelled && childInfo.running;
+    const rawMod = String(row.last_modified_time || '').trim().replace(' ', 'T');
+    const parsedMod = rawMod ? Date.parse(rawMod) : NaN;
+    const startedIso = childInfo.startedIso;
+    const updatedIso =
+      childInfo.lastStepIso ||
+      (childInfo.mtimeMs
+        ? new Date(childInfo.mtimeMs).toISOString()
+        : Number.isFinite(parsedMod)
+          ? new Date(parsedMod).toISOString()
+          : startedIso || new Date().toISOString());
+    const startMs = startedIso ? Date.parse(startedIso) : NaN;
+    const lastStepMs = childInfo.lastStepIso ? Date.parse(childInfo.lastStepIso) : NaN;
+    const endMs = Number.isFinite(lastStepMs) ? lastStepMs : childInfo.mtimeMs || parsedMod;
+    let durS = null;
+    if (!childRunning && Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      const diffS = Math.round((endMs - startMs) / 1000);
+      if (diffS >= 1 && diffS <= 3600) durS = diffS;
+    }
+    const missionFr = summarizeSubagentMissionFr(roleLabel, childInfo.firstPrompt);
+    const exchCount = 1 + (sendMsgCounts.get(childCid) || 0) + (childRunning ? 0 : 1);
+    subRoleByCid.set(childCid, roleLabel);
+    if (!briefedCids.has(childCid)) {
+      briefedCids.add(childCid);
+      liveBoardRaw.push({
+        ts: startedIso || updatedIso,
+        author_id: 'live_lead',
+        author_role: 'Orchestrator',
+        author_conversation_id: convId,
+        author_status: isRunning ? 'running' : 'paused',
+        kind: 'brief',
+        mentions: [toMentionHandle(roleLabel)],
+        body_fr: sanitizeBoardBodyFr(missionFr, `Task assigned to ${roleLabel}.`),
+      });
+    }
+    liveBoardRaw.push({
+      ts: updatedIso,
+      author_id: `sub_${childCid.slice(0, 8)}`,
+      author_role: roleLabel,
+      author_conversation_id: childCid,
+      author_status: childRunning ? 'running' : 'done',
+      kind: childRunning ? 'update' : 'handoff',
+      mentions: ['@orchestrator'],
+      body_fr: sanitizeBoardBodyFr(
+        childRunning
+          ? childInfo.latestActivityFr || 'Working in background on assigned task.'
+          : childInfo.finalSnippetFr || missionFr,
+        childRunning
+          ? 'Working in background on assigned task.'
+          : 'Task completed and results handed off to Orchestrator.'
+      ),
+    });
+    subagents.push({
+      id: `sub_${childCid.slice(0, 8)}`,
+      stage_id: 's2_tournoi',
+      raw_stage: 'subagent',
+      role: roleLabel,
+      model: modelName,
+      status: childRunning ? 'running' : isCancelled && childInfo.running ? 'paused' : 'done',
+      started_at: startedIso || updatedIso,
+      finished_at: childRunning ? null : updatedIso,
+      updated_at: updatedIso,
+      duration_s: durS,
+      conversation_id: childCid,
+      live_action_fr: childRunning ? childInfo.latestActivityFr || 'Working in background' : '',
+      detail_fr: childRunning && childInfo.latestActivityFr ? childInfo.latestActivityFr : missionFr,
+      summary_fr: missionFr,
+      step_count: childInfo.stepCount || Number(row.step_count || 1),
+      exchange_count: exchCount,
+    });
+  }
+
+  // Materialize reactivated subagents targeted via send_message even if they originated in an earlier run
+  for (const [recCid] of sendMsgCounts.entries()) {
+    if (!recCid || recCid === convId || !isValidConvId(recCid) || seenSubCids.has(recCid)) continue;
+    const childInfo = inspectChildSubagent(recCid, dbChildMap.get(recCid) || null);
+    if (!childInfo.tk) continue;
+    seenSubCids.add(recCid);
+    const childRunning = !isCancelled && childInfo.running;
+    const msgTs = sendMsgLastTs.get(recCid) || '';
+    const startedIso = childInfo.startedIso || msgTs;
+    const updatedIso =
+      childInfo.lastStepIso ||
+      (childInfo.mtimeMs ? new Date(childInfo.mtimeMs).toISOString() : '') ||
+      msgTs ||
+      startedIso ||
+      new Date().toISOString();
+    const startMs = startedIso ? Date.parse(startedIso) : NaN;
+    const lastStepMs = childInfo.lastStepIso ? Date.parse(childInfo.lastStepIso) : NaN;
+    const endMs = Number.isFinite(lastStepMs) ? lastStepMs : childInfo.mtimeMs;
+    let durS = null;
+    if (!childRunning && Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      const diffS = Math.round((endMs - startMs) / 1000);
+      if (diffS >= 1 && diffS <= 3600) durS = diffS;
+    }
+    const roleLabel =
+      subRoleByCid.get(recCid) ||
+      getConversationTitle(recCid) ||
+      'Sub-agent';
+    const missionFr = summarizeSubagentMissionFr(roleLabel, childInfo.firstPrompt);
+    const exchCount = 1 + (sendMsgCounts.get(recCid) || 0) + (childRunning ? 0 : 1);
+    subRoleByCid.set(recCid, roleLabel);
+    liveBoardRaw.push({
+      ts: updatedIso,
+      author_id: `sub_${recCid.slice(0, 8)}`,
+      author_role: roleLabel,
+      author_conversation_id: recCid,
+      author_status: childRunning ? 'running' : 'done',
+      kind: childRunning ? 'update' : 'handoff',
+      mentions: ['@orchestrator'],
+      body_fr: sanitizeBoardBodyFr(
+        childRunning
+          ? childInfo.latestActivityFr || 'Working in background on assigned task.'
+          : childInfo.finalSnippetFr || missionFr,
+        childRunning
+          ? 'Working in background on assigned task.'
+          : 'Task completed and results handed off to Orchestrator.'
+      ),
+    });
+    subagents.push({
+      id: `sub_${recCid.slice(0, 8)}`,
+      stage_id: 's2_tournoi',
+      raw_stage: 'subagent',
+      role: roleLabel,
+      model: modelName,
+      status: childRunning ? 'running' : isCancelled && childInfo.running ? 'paused' : 'done',
+      started_at: startedIso || updatedIso,
+      finished_at: childRunning ? null : updatedIso,
+      updated_at: updatedIso,
+      last_messaged_at: msgTs,
+      duration_s: durS,
+      conversation_id: recCid,
+      live_action_fr: childRunning ? childInfo.latestActivityFr || 'Working in background' : '',
+      detail_fr: childRunning && childInfo.latestActivityFr ? childInfo.latestActivityFr : missionFr,
+      summary_fr: missionFr,
+      final_snippet_fr: childInfo.finalSnippetFr || '',
+      step_count: childInfo.stepCount || 1,
+      exchange_count: exchCount,
+    });
+  }
+
+  // If the turn was cancelled, park any previously running sub-agents cleanly to paused
+  if (isCancelled) {
+    for (const s of subagents) {
+      if (s.status === 'running') {
+        s.status = 'paused';
+        s.live_action_fr = '';
+        if (!s.detail_fr) s.detail_fr = 'Stopped when run was cancelled';
+      }
+    }
+  }
+
+  // Recompute exact exchange counts AFTER scanning all parent messages (including send_message emitted after GENERIC)
+  for (const s of subagents) {
+    if (s.conversation_id) {
+      const sent = sendMsgCounts.get(s.conversation_id) || 0;
+      s.exchange_count = 1 + sent + (s.status === 'running' ? 0 : 1);
+      const lastMsg = sendMsgLastTs.get(s.conversation_id);
+      if (lastMsg && !s.last_messaged_at) s.last_messaged_at = lastMsg;
+    }
+  }
+
+  // Never drop active running subagents when trimming history
+  const runningSubs = subagents.filter((s) => s.status === 'running');
+  const otherSubs = subagents.filter((s) => s.status !== 'running');
+  const keepInactiveCount = Math.max(0, 12 - runningSubs.length);
+  const recentSubs = [...runningSubs, ...otherSubs.slice(-keepInactiveCount)];
+
+  const anySubRunning = !isCancelled && runningSubs.length > 0;
+  const effectiveRunning = !isCancelled && (isRunning || anySubRunning);
+  const status = isCancelled ? 'cancelled' : effectiveRunning ? 'running' : 'paused';
+  const leadUpdatedAt = lastStepAtIso || (mtimeMs ? new Date(mtimeMs).toISOString() : new Date().toISOString());
+
+  const leadAgent = {
+    id: 'live_lead',
+    stage_id: 's1_director',
+    raw_stage: 'coordinator',
+    role: 'Orchestrator',
+    model: modelName,
+    status: effectiveRunning ? 'running' : 'paused',
+    started_at: startedAtIso,
+    updated_at: leadUpdatedAt,
+    conversation_id: convId,
+    live_action_fr: effectiveRunning
+      ? latestFocusFr || latestActivityFr || 'Analyzing request and planning next steps'
+      : '',
+    detail_fr: isCancelled
+      ? 'Stopped when run was cancelled'
+      : effectiveRunning
+        ? latestFocusFr || latestActivityFr || 'Analyzing request and planning next steps'
+        : latestActivityFr
+          ? `Last action: ${latestActivityFr}`
+          : 'Ready · waiting for your next request',
+    summary_fr: latestFocusFr || latestActivityFr || 'Orchestrator active in this conversation',
+    step_count: stepCount || 1,
+    exchange_count: Math.max(1, recentSubs.reduce((acc, s) => acc + (s.exchange_count || 1), 0)),
+  };
+
+  const agents = [leadAgent, ...recentSubs];
+  const rawTask = latestUserTitle || lastArenaTitle || headTitle || chatTitle || 'FoxSwarm Session';
+  const headlineFr = isCancelled
+    ? 'Run cancelled'
+    : effectiveRunning
+      ? latestFocusFr || latestActivityFr || 'Orchestrator active'
+      : recentSubs.length > 0
+        ? 'Idle · ready to resume'
+        : 'Ready · no active sub-agents';
+
+  const activeSubForGoal = runningSubs[runningSubs.length - 1] || null;
+  const goal_card = resolveLiveGoalCard({
+    rawTask,
+    chatTitle,
+    workflowGoalTitle,
+    workflowGoalSubtitle,
+    latestFocusFr,
+    latestActivityFr,
+    steps: rawUpdateSteps,
+    activeSubagent: activeSubForGoal,
+    inactiveSubsCount: recentSubs.length,
+    effectiveRunning,
+    isCancelled,
+    queuedRequests,
+  });
+
+  const inferTaskRoleAndMascot = (titleText, existingRole) => {
+    const low = String(titleText || '').toLowerCase();
+    const hasSpecificRole = existingRole && existingRole !== 'Orchestrator' && existingRole !== "Chef d'orchestre";
+    if (hasSpecificRole) {
+      return { role: existingRole, key: inferMascotKey(existingRole) };
+    }
+    if (/piste|track|champion|fusion|exécut|execut|tournoi|synth|merge/.test(low)) {
+      return { role: 'Lead Synthesizer', key: 'fusionneur' };
+    }
+    if (/avocat|diable|devil|advocate|faille|sécurité|securit/.test(low)) {
+      return { role: "Devil's Advocate", key: 'avocat_diable' };
+    }
+    if (/jury|juge|judge|vérif|verif|symétri|symetri|test|audit|bilan|contrôl|control|valid|playwright/.test(low)) {
+      return { role: 'Technical & Proof Judge', key: 'juge_tech' };
+    }
+    if (/visuel|visual|design|mascot|graphe|graph|onglet|tab|interface|thème|theme|ui\b|css|capture|screenshot/.test(low)) {
+      return { role: 'UI Designer', key: 'designer' };
+    }
+    if (/code|api|backend|script|bug|fix|corrig|compil|build|réinitialis|reinitialis/.test(low)) {
+      return { role: 'Code Engineer', key: 'codeur' };
+    }
+    if (/cherch|search|référen|referen|mobbin|doc|ancrage|ground|explor|inspect/.test(low)) {
+      return { role: 'Grounding & Research', key: 'ancrage' };
+    }
+    return { role: 'Orchestrator', key: 'directeur' };
+  };
+
+  let tasks = [];
+  if (Array.isArray(rawUpdateSteps) && rawUpdateSteps.length > 0) {
+    tasks = rawUpdateSteps.map((item, idx) => {
+      const tTitle = stripLongDashes(String(item?.title || item?.name || item?.step || `Step ${idx + 1}`).trim());
+      const tSummary = stripLongDashes(String(item?.summary || item?.detail || '').trim());
+      const rawSt = normalizeTaskStatus(item?.status);
+      const tStatus = isCancelled && rawSt === 'in_progress' ? 'pending' : rawSt;
+      let assignedRole = stripLongDashes(String(item?.agent_role || '').trim());
+      if (!assignedRole) {
+        if (tStatus === 'in_progress' && activeSubForGoal) {
+          assignedRole = activeSubForGoal.role;
+        } else {
+          const titleLow = tTitle.toLowerCase();
+          const matchedSub = recentSubs.find((s) => {
+            const words = String(s.role || '').toLowerCase().split(/\s+/).filter((w) => w.length >= 4);
+            return words.some((w) => titleLow.includes(w));
+          });
+          assignedRole = matchedSub ? matchedSub.role : 'Orchestrator';
+        }
+      }
+      const inferred = inferTaskRoleAndMascot(tTitle, assignedRole);
+      const mKey = String(item?.mascot_key || '').trim() || inferred.key;
+      return {
+        id: `step_${idx}`,
+        title: tTitle,
+        summary: tSummary,
+        status: tStatus,
+        agent_role: assignedRole === 'Orchestrator' || assignedRole === "Chef d'orchestre" ? inferred.role : assignedRole,
+        mascot_key: mKey,
+      };
+    });
+  } else if (recentSubs.length > 0 && !turnStartedAtIso) {
+    tasks = recentSubs.map((s) => ({
+      id: s.id,
+      title: stripLongDashes(s.role),
+      summary: stripLongDashes(s.live_action_fr || s.detail_fr || '').slice(0, 140),
+      status: s.status === 'running' ? 'in_progress' : s.status === 'error' ? 'failed' : 'done',
+      agent_role: stripLongDashes(s.role),
+      mascot_key: inferMascotKey(s.role, s.stage_id),
+    }));
+  }
+
+  const effectiveTurnStartIso = turnStartedAtIso || startedAtIso;
+  const turnStartMs = effectiveTurnStartIso ? Date.parse(effectiveTurnStartIso) : NaN;
+  const turnEndMs = effectiveRunning ? Date.now() : (lastStepAtIso ? Date.parse(lastStepAtIso) : mtimeMs || Date.now());
+  const turnElapsedS =
+    Number.isFinite(turnStartMs) && Number.isFinite(turnEndMs) && turnEndMs > turnStartMs
+      ? Math.min(7200, Math.round((turnEndMs - turnStartMs) / 1000))
+      : 0;
+
+  const leadStatusNow = effectiveRunning ? 'running' : 'paused';
+  for (const bp of liveBoardRaw) {
+    if (bp.author_id === 'live_lead') bp.author_status = leadStatusNow;
+    if (bp._recCid && subRoleByCid.has(bp._recCid)) {
+      bp.mentions = [toMentionHandle(subRoleByCid.get(bp._recCid))];
+    }
+  }
+  const board_posts = finalizeBoardPosts(liveBoardRaw);
+
+  const subConvIds = [...new Set(recentSubs.map((s) => s.conversation_id).filter(Boolean))];
+  const liveEtag = createHash('sha256')
+    .update(
+      JSON.stringify([
+        convId,
+        tk,
+        status,
+        effectiveRunning,
+        chatTitle,
+        childSig,
+        goal_card,
+        tasks.map((t) => `${t.title}:${t.status}:${t.mascot_key}`),
+        recentSubs.map((s) => `${s.id}:${s.status}:${s.live_action_fr || ''}:${s.exchange_count || 1}:${s.updated_at || ''}:${s.last_messaged_at || ''}`),
+        boardPostsFingerprint(board_posts),
+        0,
+        0,
+      ])
+    )
+    .digest('hex')
+    .slice(0, 20);
+
+  const snap = {
+    run_id: `live_${convId}`,
+    parent_conversation_id: convId,
+    chat_title: chatTitle || null,
+    is_live_chat: true,
+    is_demo: false,
+    is_legacy_v4: false,
+    engine_version: '5.8-studio-proof-live',
+    status,
+    raw_task: rawTask,
+    goal_card,
+    tasks,
+    board_posts,
+    profile: 'studio',
+    active_studios: [],
+    active_studio_names: [],
+    is_hybrid: false,
+    free_ram_gb: null,
+    git_enabled: false,
+    require_visual_proof: false,
+    visual_ab_enabled: false,
+    target_score: 93,
+    max_rounds: 2,
+    live_bar: {
+      headline_fr: stripLongDashes(headlineFr).slice(0, 64),
+      progress_pct: tasks.length
+        ? Math.round((tasks.filter((t) => t.status === 'done').length / tasks.length) * 100)
+        : 0,
+      active_agents_count: agents.filter((a) => a.status === 'running').length,
+      total_agents_count: agents.length,
+      started_at: effectiveTurnStartIso,
+      updated_at: leadUpdatedAt,
+      elapsed_s: turnElapsedS,
+      wave: null,
+    },
+    stages: buildStageDefinitions(false),
+    agents,
+    phase_timings: [],
+    verdicts: [],
+    experiment_log: [],
+    current_run_rounds: 0,
+    preflight: null,
+    ab_decision: null,
+    artifacts: [],
+    skills_used: [],
+    mcp_servers_used: [],
+    best_min_score: null,
+    best_avg_score: null,
+    current_run_jury_done: false,
+    hide_overview_score: true,
+    previous_jury_runs: [],
+    live_events_tail: [],
+    etag: `live_${liveEtag}`,
+  };
+
+  _liveChatCache.set(convId, { key: cacheKey, subConvIds, snap });
+  return snap;
+}
+
+/**
+ * Strictly resolve Arena runs belonging ONLY to `convId` (never leaking other chats' runs,
+ * exactly like native Swarm!).
+ * Matches:
+ * 1. Exact `parent_conversation_id === convId` (all v5.8+ runs)
+ * 2. `convId` is a sub-agent conversation of a run (works when viewing a worker chat too!)
+ * 3. Legacy v4 runs whose `run_workflow(ScriptPath=...max_quality_arena.py)` tool_call was
+ *    actually invoked inside `convId`'s own transcript.jsonl (never mere mentions!).
+ * 4. Instant Swarm-style live session (`live_<convId>`) showing the Chef d'orchestre and
+ *    any direct sub-agents of THIS chat immediately, even before tournament sub-agents exist!
+ */
+function findArenaRunsForConversation(rawConvId) {
+  if (!rawConvId || !isValidConvId(rawConvId)) return { rootConvId: '', runs: [] };
+  const resolvedRoot = resolveRootConversationId(rawConvId);
+  const convId = resolvedRoot || rawConvId;
+  const allRuns = listRuns();
+  if (!allRuns.length) return { rootConvId: convId, runs: [] };
+
+  // 1. Direct v5.8+ parent_conversation_id match (on root OR raw convId)
+  const direct = allRuns.filter(
+    (r) => r.parent_conversation_id === convId || r.parent_conversation_id === rawConvId
+  );
+  if (direct.length) {
+    const effectiveRoot = direct[0].parent_conversation_id || convId;
+    return { rootConvId: effectiveRoot, runs: direct };
+  }
+
+  // 2. Check if rawConvId itself is a workflow sub-agent (attach to its parent chat's continuous stream)
+  const brainIdx = getArenaBrainIndex();
+  const selfEntry = brainIdx.find((b) => b.convId === rawConvId || b.convId === convId);
+  if (selfEntry) {
+    let hit = selfEntry.tagRun ? allRuns.find((r) => r.run_id === selfEntry.tagRun) : null;
+    if (!hit) {
+      for (const r of allRuns) {
+        const snap = buildRawRunSnapshot(r.run_id);
+        if (snap && (snap.agents || []).some((a) => a.conversation_id === rawConvId || a.conversation_id === convId)) {
+          hit = r;
+          break;
+        }
+      }
+    }
+    if (hit) {
+      const parentRoot = hit.parent_conversation_id;
+      if (parentRoot && isValidConvId(parentRoot)) {
+        const siblings = allRuns.filter((r) => r.parent_conversation_id === parentRoot);
+        return { rootConvId: parentRoot, runs: siblings.length ? siblings : [hit] };
+      }
+      return { rootConvId: convId, runs: [hit] };
+    }
+  }
+
+  // 3. Legacy v4 exact parent verification: check whether convId actually invoked run_workflow(max_quality_arena.py)
+  const trPath = join(BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  const tk = statKey(trPath);
+  if (!tk || !isInsideDir(BRAIN_DIR, trPath)) return { rootConvId: convId, runs: [] };
+
+  const cached = _parentRunsCache.get(convId);
+  if (cached && cached.k === tk) {
+    const idSet = new Set(cached.runIds);
+    return { rootConvId: convId, runs: allRuns.filter((r) => idSet.has(r.run_id)) };
+  }
+
+  const matchedIds = [];
+  try {
+    const st = statSync(trPath);
+    if (st.size <= 35 * 1024 * 1024) {
+      const raw = readFileSync(trPath, 'utf8');
+      if (raw.includes('run_workflow') && (raw.includes('max_quality_arena.py') || raw.includes('foxswarm'))) {
+        const launchTimes = [];
+        const launchTasks = [];
+        for (const ln of raw.split(/\r?\n/)) {
+          if (!ln.includes('"run_workflow"') || (!ln.includes('max_quality_arena.py') && !ln.includes('foxswarm'))) continue;
+          const step = safeJsonParse(ln, null);
+          if (!step || step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) continue;
+          for (const tc of step.tool_calls) {
+            if (tc?.name !== 'run_workflow') continue;
+            const sp = String(tc.args?.ScriptPath || '');
+            if (!sp.includes('max_quality_arena.py') && !sp.includes('foxswarm')) continue;
+            const tMs = step.created_at ? Date.parse(step.created_at) : 0;
+            if (Number.isFinite(tMs) && tMs > 0) launchTimes.push(tMs);
+            const taskTxt = String(tc.args?.Args?.task || tc.args?.Description || '').toLowerCase();
+            if (taskTxt) launchTasks.push(taskTxt);
+          }
+        }
+        for (const r of allRuns) {
+          const rStart = parseRunStartMs(r.run_id);
+          const toks = extractTaskTokens(r.raw_task);
+          const primary = toks[0] || '';
+          const timeHit = launchTimes.some((lt) => Math.abs(lt - rStart) <= 180 * 1000);
+          const taskHit = primary && launchTasks.some((lt) => lt.includes(primary));
+          if (timeHit || taskHit) matchedIds.push(r.run_id);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  _parentRunsCache.set(convId, { k: tk, runIds: matchedIds });
+  const idSet = new Set(matchedIds);
+  return { rootConvId: convId, runs: allRuns.filter((r) => idSet.has(r.run_id)) };
+}
+
+export function conversationHasFoxSwarmActivity(convId) {
+  if (!convId || !isValidConvId(convId)) return false;
+  const trPath = join(BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!isInsideDir(BRAIN_DIR, trPath)) return false;
+  const k = statKey(trPath);
+  if (!k) return false;
+  const cached = _foxswarmTriggerCache.get(convId);
+  if (cached && cached.k === k) return cached.hasTrigger;
+
+  let hasTrigger = false;
+  try {
+    const st = statSync(trPath);
+    const sample =
+      st.size <= 512 * 1024
+        ? readFileSync(trPath, 'utf8')
+        : `${readHeadBytes(trPath, 262144)}\n${readTailBytes(trPath, 262144)}`;
+    for (const ln of sample.split(/\r?\n/)) {
+      if (!ln) continue;
+      if (
+        !ln.includes('foxswarm') &&
+        !ln.includes('max-quality-arena') &&
+        !ln.includes('max_quality_arena') &&
+        !ln.includes('ARENA_TAG')
+      ) {
+        continue;
+      }
+      const step = safeJsonParse(ln, null);
+      if (!step) continue;
+      if (step.type === 'USER_INPUT') {
+        const rawTxt = String(step.content || step.text || '').replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, '');
+        if (/(?:^|[\s>])\/(?:foxswarm|max-quality-arena)\b/i.test(rawTxt) || rawTxt.includes('[ARENA_TAG')) {
+          hasTrigger = true;
+          break;
+        }
+      } else if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
+        for (const tc of step.tool_calls) {
+          if (tc?.name === 'run_workflow') {
+            const sp = String(tc.args?.ScriptPath || '');
+            if (sp.includes('foxswarm') || sp.includes('max_quality_arena')) {
+              hasTrigger = true;
+              break;
+            }
+          }
+        }
+        if (hasTrigger) break;
+      }
+    }
+  } catch {
+    hasTrigger = false;
+  }
+
+  _foxswarmTriggerCache.set(convId, { k, hasTrigger });
+  return hasTrigger;
+}
+
+export function resolveRunsForConversation(rawConvId) {
+  if (!rawConvId || !isValidConvId(rawConvId)) return [];
+  const { rootConvId, runs } = findArenaRunsForConversation(rawConvId);
+  const convId = rootConvId || resolveRootConversationId(rawConvId) || rawConvId;
+
+  const liveFallback = () => {
+    // Strict Swarm parity: only show an active live session if /foxswarm was actually invoked here.
+    // Brand-new or regular conversations without /foxswarm return [] so the calm empty state appears.
+    if (!conversationHasFoxSwarmActivity(convId) && !conversationHasFoxSwarmActivity(rawConvId)) {
+      return [];
+    }
+    const snap = buildLiveConversationSnapshot(convId);
+    if (!snap) return [];
+    return [
+      {
+        run_id: snap.run_id,
+        parent_conversation_id: convId,
+        chat_title: snap.chat_title || null,
+        is_live_chat: true,
+        raw_task: snap.raw_task,
+        profile: snap.profile,
+        engine_version: snap.engine_version,
+        status: snap.status,
+        active_studios: [],
+        active_studio_names: [],
+        best_min_score: null,
+        updated_at: snap.live_bar.started_at,
+        mtimeMs: Date.now(),
+        has_live_stream: true,
+      },
+    ];
+  };
+
+  if (!runs.length) return liveFallback();
+
+  const chatTitle = getConversationTitle(convId) || getConversationTitle(rawConvId) || '';
+  const runsWithTitle = chatTitle
+    ? runs.map((r) => ({ ...r, chat_title: r.chat_title || chatTitle }))
+    : runs;
+  const contSnap = buildContinuousChatSnapshot(convId, runsWithTitle);
+  const maxMtime = runsWithTitle.reduce((m, r) => Math.max(m, Number(r.mtimeMs || 0)), 0);
+
+  const continuousEntry = {
+    run_id: `chat_${convId}`,
+    parent_conversation_id: convId,
+    chat_title: chatTitle || runsWithTitle[0]?.chat_title || null,
+    is_continuous_chat: true,
+    runs_count: runsWithTitle.length,
+    raw_task: contSnap?.raw_task || runsWithTitle[0].raw_task,
+    profile: contSnap?.profile || runsWithTitle[0].profile || 'studio',
+    engine_version: contSnap?.engine_version || runsWithTitle[0].engine_version || '5.8-studio-proof-live',
+    status: contSnap?.status || runsWithTitle[0].status,
+    active_studios: contSnap?.active_studios || runsWithTitle[0].active_studios || [],
+    active_studio_names: contSnap?.active_studio_names || runsWithTitle[0].active_studio_names || [],
+    best_min_score: contSnap ? contSnap.best_min_score : (runsWithTitle[0].best_min_score ?? null),
+    updated_at: contSnap?.live_bar?.updated_at || runsWithTitle[0].updated_at,
+    mtimeMs: maxMtime,
+    has_live_stream: true,
+  };
+
+  return [continuousEntry, ...runsWithTitle];
+}
+
+export function listRuns(preferredConvId = '') {
+  const existingRoots = RUNS_DIRS.filter((d) => existsSync(d));
+  if (existingRoots.length === 0) return [];
+
+  const sigParts = [];
+  const validDirs = [];
+  const seenRunIds = new Set();
+  const latestPtrs = [];
+
+  for (const root of existingRoots) {
+    const ptrPath = join(root, 'latest_run.json');
+    const ptrKey = statKey(ptrPath);
+    sigParts.push(`${root}|ptr=${ptrKey}`);
+    if (ptrKey) {
+      const parsedPtr = safeJsonParse(readFileSync(ptrPath, 'utf8'), null);
+      if (parsedPtr) latestPtrs.push(parsedPtr);
+    }
+    const dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory());
+    for (const d of dirs) {
+      if (!isValidRunId(d.name) || seenRunIds.has(d.name)) continue;
+      const full = join(root, d.name);
+      const evK = statKey(join(full, 'live_events.jsonl'));
+      const stK = statKey(join(full, 'arena_state.json'));
+      if (!evK && !stK) continue;
+      seenRunIds.add(d.name);
+      sigParts.push(`${d.name}|${evK}|${stK}`);
+      validDirs.push({ name: d.name, full, hasLive: Boolean(evK), hasState: Boolean(stK) });
+    }
+  }
+
+  // Include parent transcript statKey for potentially running runs so live cancellation invalidates cache immediately
+  for (const d of validDirs) {
+    const evs = d.hasLive ? readLiveEventsFile(d.full) : [];
+    const st = d.hasState ? readArenaStateFile(d.full) : null;
+    const startEv = evs.find((e) => e.type === 'run_started')?.data || {};
+    const finishEv = [...evs].reverse().find((e) => e.type === 'run_finished')?.data || null;
+    const pCid = startEv.parent_conversation_id || st?.parent_conversation_id || '';
+    if (!finishEv && st?.phase_completed !== 'done' && pCid && isValidConvId(pCid)) {
+      const pTr = join(BRAIN_DIR, pCid, '.system_generated', 'logs', 'transcript.jsonl');
+      sigParts.push(`p:${d.name}:${statKey(pTr)}`);
+    }
+  }
+
+  const cacheSig = sigParts.join('\n');
+  if (_runsListCache.key === cacheSig && _runsListCache.runs.length > 0) {
+    if (!preferredConvId) return _runsListCache.runs;
+    return [..._runsListCache.runs].sort((a, b) => {
+      const aMatch = a.parent_conversation_id === preferredConvId ? 1 : 0;
+      const bMatch = b.parent_conversation_id === preferredConvId ? 1 : 0;
+      return bMatch - aMatch;
+    });
+  }
+
+  const runs = [];
+
+  for (const d of validDirs) {
+    const full = d.full;
+    const evPath = join(full, 'live_events.jsonl');
+    const stPath = join(full, 'arena_state.json');
+    const hasLive = d.hasLive;
+    const hasState = d.hasState;
+
+    let mtimeMs = 0;
+    try {
+      const s1 = hasLive ? statSync(evPath).mtimeMs : 0;
+      const s2 = hasState ? statSync(stPath).mtimeMs : 0;
+      mtimeMs = Math.max(s1, s2);
+    } catch {
+      mtimeMs = 0;
+    }
+
+    const events = hasLive ? readLiveEventsFile(full) : [];
+    const state = hasState ? readArenaStateFile(full) : null;
+    const latestPtr = latestPtrs.find((p) => p?.run_id === d.name) || null;
+
+    const startEv = events.find((e) => e.type === 'run_started')?.data || {};
+    const finishEv = [...events].reverse().find((e) => e.type === 'run_finished')?.data || null;
+    const parentConvId = startEv.parent_conversation_id || state?.parent_conversation_id || null;
+
+    const artifactCancelled =
+      events.some((e) => e && /^run_cancell?ed$/i.test(String(e.type || ''))) ||
+      isCancelStatus(finishEv?.status) ||
+      isCancelStatus(state?.status) ||
+      isCancelStatus(state?.phase_completed) ||
+      (latestPtr?.run_id === d.name && isCancelStatus(latestPtr?.status));
+
+    const isFailed =
+      !artifactCancelled &&
+      (finishEv?.status === 'failed' ||
+        state?.status === 'failed' ||
+        state?.status === 'interrupted' ||
+        (latestPtr?.run_id === d.name && latestPtr?.status === 'failed'));
+
+    const isDone =
+      !artifactCancelled &&
+      (isFailed ||
+        Boolean(finishEv) ||
+        state?.phase_completed === 'done' ||
+        (latestPtr?.run_id === d.name && latestPtr?.status === 'done'));
+
+    const runStartMs = (events[0]?.ts ? Date.parse(events[0].ts) : 0) || parseRunStartMs(d.name) || 0;
+    const parentCancel =
+      !artifactCancelled && !isDone && parentConvId
+        ? detectParentTranscriptCancellation(parentConvId, d.name, runStartMs)
+        : { cancelled: false, ts: '' };
+
+    const isCancelled = artifactCancelled || parentCancel.cancelled;
+    const isRunning = !isCancelled && !isDone && Date.now() - mtimeMs < 10 * 60 * 1000;
+
+    const rawTask = extractReadableTask(d.name, startEv, state, latestPtr);
+    const activeStudios = startEv.active_studios || state?.active_studios || [];
+
+    const bestMin =
+      finishEv?.best_min_score ??
+      state?.final_summary?.best_min_score ??
+      state?.best_min_score ??
+      (state?.experiment_log?.length ? state.experiment_log[state.experiment_log.length - 1].min_score : null);
+
+    const engineVersion =
+      startEv.engine_version ||
+      state?.final_summary?.engine_version ||
+      (hasLive ? '5.7-studio-proof-live' : '4.x');
+
+    runs.push({
+      run_id: d.name,
+      parent_conversation_id: parentConvId,
+      raw_task: rawTask,
+      profile: startEv.profile || state?.final_summary?.profile || 'studio',
+      engine_version: engineVersion,
+      status: isCancelled ? 'cancelled' : isRunning ? 'running' : isFailed ? 'failed' : isDone ? 'done' : 'paused',
+      active_studios: activeStudios,
+      active_studio_names: activeStudios.map(studioLabel),
+      best_min_score: bestMin,
+      updated_at: state?.updated_at || new Date(mtimeMs).toISOString(),
+      mtimeMs,
+      has_live_stream: hasLive,
+    });
+  }
+
+  // Anti-zombie guard: at most ONE run per parent_conversation_id can remain 'running' (supersede older ghosts)
+  const newestRunStartByParent = new Map();
+  for (const r of runs) {
+    if (!r.parent_conversation_id) continue;
+    const stMs = parseRunStartMs(r.run_id) || Number(r.mtimeMs || 0);
+    const prev = newestRunStartByParent.get(r.parent_conversation_id) || 0;
+    if (stMs > prev) newestRunStartByParent.set(r.parent_conversation_id, stMs);
+  }
+  for (const r of runs) {
+    if (r.status !== 'running' || !r.parent_conversation_id) continue;
+    const stMs = parseRunStartMs(r.run_id) || Number(r.mtimeMs || 0);
+    const newestMs = newestRunStartByParent.get(r.parent_conversation_id) || 0;
+    if (newestMs > stMs) {
+      r.status = 'failed';
+    }
+  }
+
+  runs.sort((a, b) => {
+    if (a.status === 'running' && b.status !== 'running') return -1;
+    if (b.status === 'running' && a.status !== 'running') return 1;
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  _runsListCache = { key: cacheSig, runs };
+  if (!preferredConvId) return runs;
+  return [...runs].sort((a, b) => {
+    const aMatch = a.parent_conversation_id === preferredConvId ? 1 : 0;
+    const bMatch = b.parent_conversation_id === preferredConvId ? 1 : 0;
+    return bMatch - aMatch;
+  });
+}
+
+function mapStageBucket(stageId, isLegacyV4) {
+  const s = String(stageId || '').toLowerCase();
+  if (isLegacyV4) {
+    if (s.includes('sharpen') || s.includes('reframe')) return 'v4_m1_sharpen';
+    if (s.includes('studio') || s.includes('skill')) return 'v4_0_studios';
+    if (s.includes('ground')) return 'v4_05_refs';
+    if (s.includes('arch') || s.includes('director')) return 'v4_1_arch';
+    if (s.includes('compete') || s.includes('semi')) return 'v4_2_tournoi';
+    if (s.includes('synth') || s.includes('finale')) return 'v4_3_finale';
+    if (s.includes('judge') || s.includes('improve') || s.includes('round')) return 'v4_4_jury';
+    if (s.includes('blind') || s.includes('audit')) return 'v4_5_audit';
+    return 'v4_4_jury';
+  }
+  if (s.includes('stage_1_director') || s.includes('stage_1_grounding') || s === 'stage_1') return 's1_director';
+  if (s.includes('stage_2_compete') || s.includes('stage_2_semi')) return 's2_tournoi';
+  if (s.includes('stage_2_synth') || s.includes('stage_2_visual_ab')) return 's3_fusion_ab';
+  if (s.includes('stage_3') || s.includes('judge') || s.includes('improve') || s.includes('preflight')) return 's4_jury_vision';
+  return 's1_director';
+}
+
+const PHASE_TIMING_DEFS = [
+  { id: 'prep', label: 'Prep' },
+  { id: 'builders', label: 'Builders' },
+  { id: 'groups', label: 'Groups' },
+  { id: 'integrator', label: 'Integrator' },
+  { id: 'jury', label: 'Jury' },
+  { id: 'improver', label: 'Improver' },
+];
+
+const DIRECT_PHASE_IDS = new Set(PHASE_TIMING_DEFS.map((p) => p.id));
+
+function phaseBucketOfAgent(ag) {
+  if (!ag || typeof ag !== 'object') return null;
+  if (ag.is_planned || ag.is_historical || ag.is_solo_turn) return null;
+  if (ag.status === 'pending') return null;
+
+  const idStr = String(ag.id || '').toLowerCase();
+  const rawSt = String(ag.raw_stage || '').toLowerCase();
+  const stId = String(ag.stage_id || '').toLowerCase();
+  const role = String(ag.role || '').toLowerCase();
+
+  // Skip synthetic 0-token Stage 0 router and live chat coordinator
+  if (
+    idStr === 'stage_0_core' ||
+    idStr === 'live_lead' ||
+    rawSt === 'stage_0' ||
+    rawSt === 'coordinator' ||
+    rawSt === 'historical_coordinator'
+  ) {
+    return null;
+  }
+
+  if (DIRECT_PHASE_IDS.has(rawSt)) return rawSt;
+  if (DIRECT_PHASE_IDS.has(stId)) return stId;
+
+  const stageCombined = `${rawSt} ${stId}`;
+
+  // 1. Authoritative explicit raw_stage / stage_id routing (immune to track names containing "jury"/"improver")
+  if (rawSt.includes('improve') || stId.includes('improve')) return 'improver';
+  if (
+    rawSt.includes('stage_2_semi') ||
+    stId.includes('stage_2_semi') ||
+    /(?:^|[_\-\s])semi(?:$|[_\-\s\d])/.test(stageCombined) ||
+    stageCombined.includes('group_synth')
+  ) {
+    return 'groups';
+  }
+  if (
+    rawSt.includes('stage_2_compete') ||
+    stId.includes('stage_2_compete') ||
+    rawSt === 'subagent' ||
+    rawSt === 'subagent_pending'
+  ) {
+    return 'builders';
+  }
+  if (
+    rawSt.includes('stage_2_synth') ||
+    stId.includes('stage_2_synth') ||
+    rawSt.includes('visual_ab') ||
+    stId.includes('visual_ab')
+  ) {
+    return 'integrator';
+  }
+  if (
+    rawSt.includes('judge') ||
+    stId.includes('judge') ||
+    rawSt.includes('stage_3') ||
+    stId.includes('stage_3')
+  ) {
+    return 'jury';
+  }
+  if (
+    rawSt.includes('stage_1') ||
+    stId.includes('stage_1') ||
+    rawSt.includes('director') ||
+    rawSt.includes('grounding') ||
+    rawSt.includes('sharpen')
+  ) {
+    return 'prep';
+  }
+
+  // 2. Bucket stage_id routing (demo / legacy v4 / minimal snapshots)
+  if (stId === 's4_jury_vision' || stId === 'v4_4_jury' || stId === 'v4_5_audit') {
+    return role.includes('improv') ? 'improver' : 'jury';
+  }
+  if (stId === 's3_fusion_ab' || stId === 'v4_3_finale') {
+    if (
+      idStr.startsWith('v4_semi_') ||
+      role.includes('semifinal') ||
+      role.includes('demi-finaliste') ||
+      role.includes('group synth') ||
+      role.includes('group integrator')
+    ) {
+      return 'groups';
+    }
+    return 'integrator';
+  }
+  if (stId === 's2_tournoi' || stId === 'v4_2_tournoi') {
+    if (
+      role.includes('group synth') ||
+      role.includes('group integrator') ||
+      role.includes('semifinal') ||
+      role.includes('demi-finaliste') ||
+      role.includes('wave synth')
+    ) {
+      return 'groups';
+    }
+    return 'builders';
+  }
+  if (
+    stId === 's1_director' ||
+    stId === 's0_init' ||
+    stId === 'v4_m1_sharpen' ||
+    stId === 'v4_0_studios' ||
+    stId === 'v4_05_refs' ||
+    stId === 'v4_1_arch'
+  ) {
+    return 'prep';
+  }
+
+  // 3. Fallback role-based routing when stage metadata is absent
+  if (role.includes('improv')) return 'improver';
+  if (
+    role.includes('group synth') ||
+    role.includes('group integrator') ||
+    role.includes('semifinal') ||
+    role.includes('demi-finaliste') ||
+    role.includes('wave synth')
+  ) {
+    return 'groups';
+  }
+  if (
+    /^[vw]\d+\s*·/.test(role) ||
+    role.includes('builder') ||
+    role.includes('track') ||
+    role.includes('piste') ||
+    role.includes('specialist')
+  ) {
+    return 'builders';
+  }
+  if (
+    role.includes('integrat') ||
+    role.includes('synthesiz') ||
+    role.includes('fusion') ||
+    role.includes('champion') ||
+    role.includes('finale') ||
+    role.includes('visual a/b') ||
+    role.includes('selector')
+  ) {
+    return 'integrator';
+  }
+  if (
+    role.includes('judge') ||
+    role.includes('juge') ||
+    role.includes('jury') ||
+    role.includes('advocate') ||
+    role.includes('devil') ||
+    role.includes('benchmark')
+  ) {
+    return 'jury';
+  }
+  if (
+    role.includes('director') ||
+    role.includes('directeur') ||
+    role.includes('ground') ||
+    role.includes('ancrage') ||
+    role.includes('sharpen') ||
+    role.includes('architect')
+  ) {
+    return 'prep';
+  }
+  return null;
+}
+
+/**
+ * Computes true wall-clock duration per FoxSwarm phase in chronological order
+ * (Prep, Builders, Groups, Integrator, Jury, Improver) without summing parallel CPU durations.
+ * Uses max(finished_at) - min(started_at) per phase, falling back to max(duration_s).
+ * Returns [{ id, label, duration_s }] strictly for phases >= 1s.
+ */
+export function computePhaseTimings(agents) {
+  if (!Array.isArray(agents) || agents.length === 0) return [];
+  const buckets = new Map();
+  for (const ag of agents) {
+    const phaseId = phaseBucketOfAgent(ag);
+    if (!phaseId) continue;
+    let b = buckets.get(phaseId);
+    if (!b) {
+      b = { minStartMs: Infinity, maxFinishMs: -Infinity, maxDurS: 0 };
+      buckets.set(phaseId, b);
+    }
+    const startMs = ag.started_at ? Date.parse(String(ag.started_at)) : NaN;
+    const finishMs = ag.finished_at ? Date.parse(String(ag.finished_at)) : NaN;
+    if (Number.isFinite(startMs) && startMs > 0 && startMs < b.minStartMs) {
+      b.minStartMs = startMs;
+    }
+    if (Number.isFinite(finishMs) && finishMs > 0 && finishMs > b.maxFinishMs) {
+      b.maxFinishMs = finishMs;
+    }
+    const dur = Number(ag.duration_s);
+    if (Number.isFinite(dur) && dur > b.maxDurS) {
+      b.maxDurS = dur;
+    }
+  }
+
+  const out = [];
+  for (const def of PHASE_TIMING_DEFS) {
+    const b = buckets.get(def.id);
+    if (!b) continue;
+    const hasWallSpan =
+      Number.isFinite(b.minStartMs) &&
+      Number.isFinite(b.maxFinishMs) &&
+      b.maxFinishMs > b.minStartMs;
+    const spanSec = hasWallSpan ? (b.maxFinishMs - b.minStartMs) / 1000 : 0;
+    const rawSec = spanSec >= 1 ? spanSec : b.maxDurS;
+    if (!Number.isFinite(rawSec) || rawSec < 1) continue;
+    out.push({
+      id: def.id,
+      label: def.label,
+      duration_s: Math.round(rawSec),
+    });
+  }
+  return out;
+}
+
+function buildStageDefinitions(isLegacyV4) {
+  if (isLegacyV4) {
+    return [
+      { id: 'v4_m1_sharpen', code: '-1', label: 'Sharpen', explain: 'Refines the initial request with precise domain terminology without inflating scope.' },
+      { id: 'v4_0_studios', code: '0', label: 'Studios', explain: 'Automatically detects active studios (UI, 3D, Video, Code) and selects relevant skills.' },
+      { id: 'v4_05_refs', code: '0.5', label: 'References', explain: 'Collects real examples (Mobbin, 60fps, Context7, project files) before building.' },
+      { id: 'v4_1_arch', code: '1', label: 'Architect', explain: 'Defines measurable criteria, required checks, and competing tracks.' },
+      { id: 'v4_2_tournoi', code: '2', label: 'Tournament', explain: 'Runs multiple specialist tracks in parallel to explore distinct approaches.' },
+      { id: 'v4_3_finale', code: '3', label: 'Grand Finale', explain: 'Fuses the strongest breakthroughs from all tracks into one cohesive Champion.' },
+      { id: 'v4_4_jury', code: '4', label: '4-Judge Jury', explain: 'Specialized judges score out of 100, enforce quality caps when needed, and guide fixes.' },
+      { id: 'v4_5_audit', code: '5', label: 'Final Audit', explain: 'Independent final audit before approval and durable lesson capture.' },
+    ];
+  }
+  return [
+    { id: 's0_init', code: '0', label: 'Studios & Probes', explain: 'Detects active studios, filters relevant skills, checks free RAM, and prepares the Git checkpoint.' },
+    { id: 's1_director', code: '1', label: 'Director & Grounding', explain: 'Sharpens the brief in parallel with collecting real visual, motion, and documentation references.' },
+    { id: 's2_tournoi', code: '2', label: 'Parallel Tracks', explain: 'Multiple specialist agents explore distinct approaches simultaneously in a single wave.' },
+    { id: 's3_fusion_ab', code: '3', label: 'Synthesis & Visual A/B', explain: 'Assembles Champion v1 and compares silent visual PNG variants on real pixels.' },
+    { id: 's4_jury_vision', code: '4', label: 'Jury & Vision-First', explain: 'Zero-token disk probes, hybrid multi-judge Jury, Vision-First improver, and Git Keep/Revert checkpoints.' },
+  ];
+}
+
+function collectRunArtifacts(runId, state, events, runDirOverride = null) {
+  const candidates = [];
+  const pushArt = (p, label, source) => {
+    if (!p || typeof p !== 'string') return;
+    const trimmed = p.trim();
+    if (!trimmed) return;
+    const ext = extname(trimmed).toLowerCase();
+    if (!IMAGE_EXTS.has(ext)) return;
+    if (!existsSync(trimmed)) return;
+    if (candidates.some((c) => c.path.toLowerCase() === trimmed.toLowerCase())) return;
+    candidates.push({
+      id: `art_${candidates.length}`,
+      label: stripLongDashes(label || basename(trimmed)),
+      filename: basename(trimmed),
+      source,
+      path: trimmed,
+    });
+  };
+
+  for (const p of state?.best_champion?.rendered_artifacts || []) {
+    pushArt(p, basename(p), 'Final Champion');
+  }
+  for (const p of state?.champion_v1?.rendered_artifacts || []) {
+    pushArt(p, basename(p), 'Champion v1');
+  }
+  for (const ab of state?.best_champion?.ab_variants || state?.champion_v1?.ab_variants || []) {
+    if (ab?.artifact_path) pushArt(ab.artifact_path, `Variant ${ab.label || ''}: ${ab.concept || ''}`, 'A/B Compare');
+  }
+  for (const ev of events) {
+    if (ev.type === 'round_judged' && Array.isArray(ev.data?.rendered_artifacts)) {
+      for (const p of ev.data.rendered_artifacts) pushArt(p, `Round ${ev.data.round}: ${basename(p)}`, `Round ${ev.data.round}`);
+    }
+    if (ev.type === 'ab_decision' && Array.isArray(ev.data?.variants)) {
+      for (const v of ev.data.variants) pushArt(v.artifact_path, `Variant ${v.label}: ${v.concept}`, 'A/B Compare');
+    }
+  }
+
+  const resolvedRunDir = runDirOverride || findRunDir(runId);
+  const abDir = resolvedRunDir ? join(resolvedRunDir, 'visual_ab') : '';
+  if (abDir && existsSync(abDir)) {
+    try {
+      for (const f of readdirSync(abDir)) {
+        pushArt(join(abDir, f), f, 'Visual A/B');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return candidates;
+}
+
+function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv, finishEv, rawTask) {
+  const byId = new Map((agents || []).map((a) => [a.id, a]));
+  const findByRole = (role) => {
+    const low = String(role || '').toLowerCase();
+    return (agents || []).find((a) => String(a.role || '').toLowerCase() === low) || null;
+  };
+  const posts = [];
+
+  if (Array.isArray(events) && events.length > 0) {
+    const startedRunningSeen = new Set();
+    for (const ev of events) {
+      if (!ev || !ev.type) continue;
+      const d = ev.data || {};
+      const ts = ev.ts || '';
+
+      if (ev.type === 'run_started') {
+        const goalShort = simplifyGoalTitle(d.raw_task || rawTask, 56);
+        const goalPunct = /[…!.?]$/.test(goalShort) ? '' : '.';
+        const studiosTxt = (d.active_studios || []).map(studioShortLabel).filter(Boolean).slice(0, 2).join(' · ');
+        posts.push({
+          ts,
+          author_id: 'stage_0_core',
+          author_role: 'Orchestrator',
+          author_conversation_id: d.parent_conversation_id || null,
+          author_status: (agents || []).some((a) => a.status === 'running') ? 'running' : 'done',
+          kind: 'brief',
+          mentions: ['@grounding', '@tracks'],
+          body_fr: sanitizeBoardBodyFr(
+            studiosTxt
+              ? `Run started (${studiosTxt}): ${goalShort}${goalPunct}`
+              : `Run started: ${goalShort}${goalPunct}`,
+            'New FoxSwarm run launched and dispatched across the squad.'
+          ),
+        });
+      } else if (ev.type === 'agent_finished') {
+        const ag = byId.get(d.agent_key) || findByRole(d.role) || null;
+        const stRaw = String(d.stage_id || ag?.raw_stage || ag?.stage_id || '').toLowerCase();
+        const role = stripLongDashes(d.role || ag?.role || d.agent_key || 'Agent');
+        let kind = 'handoff';
+        let mentions = ['@orchestrator'];
+        let fallback = 'Step completed and handed off to the next stage.';
+
+        if (stRaw.includes('director') || stRaw.includes('arch') || stRaw.includes('sharpen')) {
+          kind = 'brief';
+          mentions = ['@grounding', '@tracks'];
+          fallback = 'Brief sharpened and competing tracks ready for launch.';
+        } else if (stRaw.includes('ground') || stRaw.includes('refs')) {
+          kind = 'handoff';
+          mentions = ['@tracks', '@champion'];
+          fallback = 'Verified real-world references shared with specialist tracks.';
+        } else if (stRaw.includes('compete') || stRaw.includes('semi') || stRaw.includes('tournoi')) {
+          kind = 'handoff';
+          mentions = ['@champion'];
+          fallback = 'Track proposal completed and handed off to Lead Synthesizer.';
+        } else if (stRaw.includes('visual_ab')) {
+          kind = 'handoff';
+          mentions = ['@champion', '@jury'];
+          fallback = 'Visual variants compared and selected on rendered pixels.';
+        } else if (stRaw.includes('synth') || stRaw.includes('finale') || stRaw.includes('fusion')) {
+          kind = 'handoff';
+          mentions = startEv?.visual_ab_enabled ? ['@visual', '@jury'] : ['@jury'];
+          fallback = 'Champion assembled and submitted to the Jury for evaluation.';
+        } else if (stRaw.includes('judge') || stRaw.includes('jury') || stRaw.includes('audit')) {
+          kind = 'verdict';
+          mentions = ['@champion', '@orchestrator'];
+          fallback = 'Jury evaluation complete and reported to Orchestrator.';
+        } else if (stRaw.includes('improve')) {
+          kind = 'handoff';
+          mentions = ['@jury'];
+          fallback = 'Targeted improvements applied and returned to the Jury.';
+        }
+
+        posts.push({
+          ts,
+          author_id: ag?.id || d.agent_key || 'agent',
+          author_role: role,
+          author_conversation_id: ag?.conversation_id || d.conversation_id || null,
+          author_status: ag?.status || (d.ok ? 'done' : 'error'),
+          kind,
+          mentions,
+          body_fr: sanitizeBoardBodyFr(d.summary_fr || ag?.summary_fr || ag?.detail_fr, fallback),
+        });
+      } else if (ev.type === 'agent_started') {
+        const ag = byId.get(d.agent_key);
+        if (ag && ag.status === 'running' && !startedRunningSeen.has(ag.id)) {
+          startedRunningSeen.add(ag.id);
+          posts.push({
+            ts,
+            author_id: ag.id,
+            author_role: ag.role,
+            author_conversation_id: ag.conversation_id || null,
+            author_status: 'running',
+            kind: 'update',
+            mentions: ['@orchestrator'],
+            body_fr: sanitizeBoardBodyFr(
+              ag.live_action_fr || d.detail_fr,
+              `${ag.role} is currently working on its stage.`
+            ),
+          });
+        }
+      } else if (ev.type === 'followup_injected') {
+        const rawList = Array.isArray(d.messages)
+          ? d.messages
+          : d.message
+            ? [d.message]
+            : d.text
+              ? [d.text]
+              : [];
+        const stageRaw = String(d.stage_id || '').toLowerCase();
+        const targetMentions = stageRaw.includes('improve')
+          ? ['@champion', '@jury']
+          : stageRaw.includes('synth') || stageRaw.includes('champion')
+            ? ['@champion']
+            : ['@orchestrator'];
+        for (const msg of rawList) {
+          const cleanBody = sanitizeBoardBodyFr(msg, '');
+          if (!cleanBody) continue;
+          posts.push({
+            ts,
+            author_id: 'user_steering',
+            author_role: 'User',
+            author_conversation_id: startEv?.parent_conversation_id || null,
+            author_status: 'done',
+            kind: 'steering',
+            mentions: targetMentions,
+            body_fr: cleanBody,
+          });
+        }
+      } else if (ev.type === 'ab_decision') {
+        const abAg = (agents || []).find((a) => String(a.role || '').toLowerCase().includes('a/b') || String(a.raw_stage || '').includes('visual_ab'));
+        posts.push({
+          ts,
+          author_id: abAg?.id || 'ab_selector',
+          author_role: abAg?.role || 'Visual A/B Selector',
+          author_conversation_id: abAg?.conversation_id || null,
+          author_status: abAg?.status || 'done',
+          kind: 'handoff',
+          mentions: ['@champion', '@jury'],
+          body_fr: sanitizeBoardBodyFr(
+            d.winner_label
+              ? `Variant ${d.winner_label} selected: ${d.visual_rationale_fr || 'stronger clarity verified on real captures.'}`
+              : d.visual_rationale_fr,
+            'Visual variant selected from rendered captures.'
+          ),
+        });
+      } else if (ev.type === 'round_judged' && Array.isArray(d.verdicts)) {
+        const roundNum = d.round || 1;
+        for (const v of d.verdicts) {
+          const jAg = findByRole(v.judge);
+          const needsWork =
+            (Array.isArray(v.blocking_issues) && v.blocking_issues.length > 0) ||
+            String(v.verdict || '').toUpperCase().startsWith('REVISE');
+          const scorePrefix = v.score != null ? `Round ${roundNum} · ${v.score}/100: ` : `Round ${roundNum}: `;
+          const verdictBody = v.verdict_summary || v.verdict_fr || v.verdict || (needsWork ? 'Polish requested before approval.' : 'Approved.');
+          posts.push({
+            ts: v.ts || ts,
+            author_id: jAg?.id || `judge_${roundNum}_${toMentionHandle(v.judge).slice(1)}`,
+            author_role: stripLongDashes(v.judge || 'Judge'),
+            author_conversation_id: v.conversation_id || jAg?.conversation_id || null,
+            author_status: jAg?.status || 'done',
+            kind: 'verdict',
+            mentions: needsWork ? ['@champion', '@orchestrator'] : ['@orchestrator'],
+            body_fr: sanitizeBoardBodyFr(
+              `${scorePrefix}${verdictBody}`,
+              `${scorePrefix}${needsWork ? 'Polish requested before approval.' : 'Approved.'}`
+            ),
+          });
+        }
+      } else if (ev.type === 'run_cancelled' || ev.type === 'run_canceled') {
+        posts.push({
+          ts,
+          author_id: 'stage_0_core',
+          author_role: 'Orchestrator',
+          author_conversation_id: startEv?.parent_conversation_id || null,
+          author_status: 'paused',
+          kind: 'update',
+          mentions: ['@all'],
+          body_fr: 'Run cancelled by user. Completed work and agent chats remain available.',
+        });
+      } else if (ev.type === 'run_finished') {
+        const sc = d.best_min_score;
+        const wasCancelled = isCancelStatus(d.status);
+        posts.push({
+          ts,
+          author_id: 'stage_0_core',
+          author_role: 'Orchestrator',
+          author_conversation_id: startEv?.parent_conversation_id || null,
+          author_status: wasCancelled ? 'paused' : 'done',
+          kind: wasCancelled ? 'update' : 'verdict',
+          mentions: ['@all'],
+          body_fr: sanitizeBoardBodyFr(
+            wasCancelled
+              ? 'Run cancelled by user. Completed work and agent chats remain available.'
+              : sc != null
+                ? `Run completed and deliverable finalized (${sc}/100).`
+                : 'FoxSwarm run completed.',
+            'FoxSwarm run completed.'
+          ),
+        });
+      }
+    }
+  } else {
+    // Legacy v4 fallback reconstructed cleanly from agents + verdicts
+    for (const ag of agents || []) {
+      const st = String(ag.stage_id || '').toLowerCase();
+      if (st.includes('jury')) continue;
+      let kind = 'handoff';
+      let mentions = ['@champion'];
+      if (st.includes('sharpen') || st.includes('arch') || st.includes('director')) {
+        kind = 'brief';
+        mentions = ['@grounding', '@tracks'];
+      } else if (st.includes('studios')) {
+        kind = 'update';
+        mentions = ['@orchestrator'];
+      } else if (st.includes('refs')) {
+        kind = 'handoff';
+        mentions = ['@tracks', '@champion'];
+      } else if (st.includes('finale') || st.includes('fusion')) {
+        kind = 'handoff';
+        mentions = ['@jury'];
+      }
+      posts.push({
+        ts: ag.finished_at || ag.updated_at || ag.started_at || '',
+        author_id: ag.id,
+        author_role: ag.role,
+        author_conversation_id: ag.conversation_id || null,
+        author_status: ag.status || 'done',
+        kind,
+        mentions,
+        body_fr: sanitizeBoardBodyFr(ag.summary_fr || ag.detail_fr, `${ag.role} completed its stage.`),
+      });
+    }
+    for (const v of verdicts || []) {
+      const jAg = findByRole(v.judge);
+      const needsWork =
+        (Array.isArray(v.blocking_issues) && v.blocking_issues.length > 0) ||
+        String(v.verdict || '').toUpperCase().startsWith('REVISE');
+      const vText = v.verdict_summary || v.verdict_fr || v.verdict || '';
+      posts.push({
+        ts: v.ts || jAg?.finished_at || '',
+        author_id: jAg?.id || `judge_${toMentionHandle(v.judge).slice(1)}`,
+        author_role: stripLongDashes(v.judge || 'Judge'),
+        author_conversation_id: v.conversation_id || jAg?.conversation_id || null,
+        author_status: jAg?.status || 'done',
+        kind: 'verdict',
+        mentions: needsWork ? ['@champion', '@orchestrator'] : ['@orchestrator'],
+        body_fr: sanitizeBoardBodyFr(
+          v.score != null ? `Score ${v.score}/100: ${vText}` : vText,
+          needsWork ? 'Polish requested before approval.' : 'Approved by judge.'
+        ),
+      });
+    }
+  }
+
+  return finalizeBoardPosts(posts);
+}
+
+function applyCancelledStateToSnapshot(snap, cancelTs = '') {
+  if (!snap) return snap;
+  const cleanedAgents = (snap.agents || [])
+    .filter((a) => a && !a.is_planned)
+    .map((a) => {
+      if (a.status !== 'running') return a;
+      return {
+        ...a,
+        status: 'paused',
+        live_action_fr: '',
+        detail_fr:
+          a.detail_fr && !/^(Working|En cours)$/i.test(String(a.detail_fr).trim())
+            ? a.detail_fr
+            : 'Stopped when run was cancelled',
+      };
+    });
+
+  const cleanedTasks = (snap.tasks || []).map((t) =>
+    t && t.status === 'in_progress' ? { ...t, status: 'pending' } : t
+  );
+
+  const nextGoalCard = snap.goal_card
+    ? {
+        ...snap.goal_card,
+        queued_requests: Array.isArray(snap.goal_card.queued_requests) ? snap.goal_card.queued_requests : [],
+      }
+    : snap.goal_card;
+
+  const nextSnap = {
+    ...snap,
+    status: 'cancelled',
+    current_run_jury_done: false,
+    hide_overview_score: true,
+    goal_card: nextGoalCard,
+    agents: cleanedAgents,
+    tasks: cleanedTasks,
+    live_bar: {
+      ...snap.live_bar,
+      headline_fr: 'Run cancelled',
+      active_agents_count: 0,
+      total_agents_count: cleanedAgents.length,
+      updated_at: cancelTs || snap.live_bar?.updated_at || new Date().toISOString(),
+    },
+  };
+
+  nextSnap.etag = createHash('sha256')
+    .update(`${snap.etag || ''}|cancelled|${cancelTs || ''}|${cleanedAgents.length}`)
+    .digest('hex')
+    .slice(0, 20);
+  return nextSnap;
+}
+
+function buildRawRunSnapshot(runId) {
+  if (!isValidRunId(runId)) return null;
+  const runDir = findRunDir(runId);
+  if (!runDir || !existsSync(runDir)) return null;
+
+  const evK = statKey(join(runDir, 'live_events.jsonl'));
+  const stK = statKey(join(runDir, 'arena_state.json'));
+
+  const events = readLiveEventsFile(runDir);
+  const state = readArenaStateFile(runDir) || {};
+  const isLegacyV4 = events.length === 0 && !String(state?.final_summary?.engine_version || '').startsWith('5.');
+
+  const startEv = events.find((e) => e.type === 'run_started')?.data || {};
+  const finishEv = [...events].reverse().find((e) => e.type === 'run_finished')?.data || null;
+  const parentConvId = startEv.parent_conversation_id || state.parent_conversation_id || null;
+  const parentTrPath =
+    parentConvId && isValidConvId(parentConvId)
+      ? join(BRAIN_DIR, parentConvId, '.system_generated', 'logs', 'transcript.jsonl')
+      : '';
+  const parentTk = parentTrPath && isInsideDir(BRAIN_DIR, parentTrPath) ? statKey(parentTrPath) : '';
+
+  const snapKey = `${evK}|${stK}|${parentTk}`;
+  const cached = _snapshotCache.get(runId);
+  if (cached && cached.key === snapKey && cached.snap.status !== 'running') {
+    return cached.snap;
+  }
+
+  const latestPhaseEv = [...events].reverse().find((e) => e.type === 'phase_started')?.data || null;
+  const latestWaveEv = [...events].reverse().find((e) => e.type === 'wave_progress')?.data || null;
+  const latestGoalEv = [...events].reverse().find((e) => e.type === 'goal_updated')?.data || null;
+  const latestPreflight = [...events].reverse().find((e) => e.type === 'preflight_done')?.data || state.preflight_final || null;
+  const abDecision = [...events].reverse().find((e) => e.type === 'ab_decision')?.data || state.ab_visual_decision || null;
+
+  const stages = buildStageDefinitions(isLegacyV4);
+  const agentsMap = new Map();
+
+  for (const ev of events) {
+    if (ev.type === 'agent_started' && ev.data) {
+      const d = ev.data;
+      agentsMap.set(d.agent_key, {
+        id: d.agent_key,
+        stage_id: mapStageBucket(d.stage_id, isLegacyV4),
+        raw_stage: d.stage_id,
+        role: stripLongDashes(d.role || d.agent_key),
+        model: d.model || 'inherit',
+        studio_id: d.studio_id || '',
+        status: 'running',
+        started_at: ev.ts,
+        finished_at: null,
+        duration_s: null,
+        conversation_id: null,
+        detail_fr: stripLongDashes(d.detail_fr || 'Working'),
+        summary_fr: '',
+        error: null,
+        stalled_count: 0,
+        last_stall_kind: null,
+        recovered_from_stall: false,
+        stalled: false,
+      });
+    } else if (ev.type === 'agent_stalled' && ev.data) {
+      const d = ev.data;
+      const existing = agentsMap.get(d.agent_key) || {
+        id: d.agent_key,
+        stage_id: mapStageBucket(d.stage_id, isLegacyV4),
+        raw_stage: d.stage_id,
+        role: stripLongDashes(d.role || d.agent_key),
+        model: d.model || 'inherit',
+        studio_id: d.studio_id || '',
+        status: 'running',
+        started_at: ev.ts,
+        finished_at: null,
+        duration_s: null,
+        conversation_id: null,
+        detail_fr: '',
+        summary_fr: '',
+        error: null,
+        stalled_count: 0,
+        last_stall_kind: null,
+        recovered_from_stall: false,
+        stalled: false,
+      };
+      existing.stalled_count = (existing.stalled_count || 0) + 1;
+      existing.last_stall_kind = d.kind ? stripLongDashes(String(d.kind)) : existing.last_stall_kind || 'stall';
+      const recAttempt = Number(d.recovery_attempt || 0);
+      if (recAttempt > 0) {
+        existing.status = 'running';
+        existing.detail_fr =
+          existing.last_stall_kind === 'hard_timeout'
+            ? `Recovering after timeout (attempt ${recAttempt})`
+            : `Recovering after stall (attempt ${recAttempt})`;
+      } else {
+        existing.detail_fr =
+          existing.last_stall_kind === 'hard_timeout'
+            ? 'Timed out after hard limit'
+            : 'Stalled with no progress';
+      }
+      agentsMap.set(d.agent_key, existing);
+    } else if (ev.type === 'agent_finished' && ev.data) {
+      const d = ev.data;
+      const existing = agentsMap.get(d.agent_key) || {
+        id: d.agent_key,
+        stage_id: mapStageBucket(d.stage_id, isLegacyV4),
+        raw_stage: d.stage_id,
+        role: stripLongDashes(d.role || d.agent_key),
+        model: d.model || 'inherit',
+        studio_id: d.studio_id || '',
+        started_at: ev.ts,
+        detail_fr: '',
+        stalled_count: 0,
+        last_stall_kind: null,
+        recovered_from_stall: false,
+        stalled: false,
+      };
+      existing.status = d.ok ? 'done' : 'error';
+      existing.finished_at = ev.ts;
+      existing.duration_s = d.duration_s ?? existing.duration_s;
+      existing.conversation_id = d.conversation_id || existing.conversation_id;
+      existing.summary_fr = stripLongDashes(d.summary_fr || existing.summary_fr || '');
+      const recAttemptsPayload = Number(d.stall_recovery_attempts || 0);
+      const priorStallCount = Number(existing.stalled_count || 0);
+      existing.recovered_from_stall = Boolean(d.ok && (d.recovered_from_stall || priorStallCount > 0));
+      existing.stalled = Boolean(!d.ok && (d.stalled || priorStallCount > 0));
+      existing.stalled_count = Math.max(
+        priorStallCount,
+        Number.isFinite(recAttemptsPayload) && recAttemptsPayload > 0 ? recAttemptsPayload : 0,
+        existing.recovered_from_stall || existing.stalled ? 1 : 0
+      );
+      if (d.detail_fr) {
+        existing.detail_fr = stripLongDashes(d.detail_fr);
+      } else if (
+        !existing.detail_fr ||
+        /^(Working|En cours de travail|Recovering after )/i.test(String(existing.detail_fr).trim())
+      ) {
+        existing.detail_fr =
+          existing.summary_fr ||
+          (d.ok ? 'Completed' : existing.stalled ? 'Stalled and timed out' : 'Isolated error');
+      }
+      existing.error = d.error ? stripLongDashes(d.error) : null;
+      agentsMap.set(d.agent_key, existing);
+    }
+  }
+
+  const telCalls = state?.telemetry?.agent_calls || [];
+  if (agentsMap.size === 0 && telCalls.length > 0) {
+    telCalls.forEach((c, idx) => {
+      const key = `tel_${idx}`;
+      agentsMap.set(key, {
+        id: key,
+        stage_id: mapStageBucket(c.phase, isLegacyV4),
+        raw_stage: c.phase,
+        role: stripLongDashes(c.role || c.phase),
+        model: c.model || 'inherit',
+        studio_id: '',
+        status: c.ok ? 'done' : 'error',
+        started_at: state.updated_at || '',
+        finished_at: state.updated_at || '',
+        duration_s: c.duration_s ?? null,
+        conversation_id: c.conversation_id || null,
+        detail_fr: c.ok ? 'Completed successfully' : 'Isolated error',
+        summary_fr: '',
+        error: c.error || null,
+        stalled_count: c.stalled || c.recovered_from_stall ? 1 : 0,
+        last_stall_kind: c.stalled ? 'stall' : null,
+        recovered_from_stall: Boolean(c.ok && c.recovered_from_stall),
+        stalled: Boolean(!c.ok && c.stalled),
+      });
+    });
+  } else if (agentsMap.size === 0 && isLegacyV4) {
+    const sh = state.sharpened_pack || state.prompt_pack;
+    if (sh) {
+      agentsMap.set('v4_sharpen', {
+        id: 'v4_sharpen',
+        stage_id: 'v4_m1_sharpen',
+        role: 'Brief Sharpener (Reframe + Sharpen)',
+        model: 'Gemini 4 Flagship',
+        studio_id: (state.active_studios || [])[0] || '',
+        status: 'done',
+        duration_s: null,
+        conversation_id: null,
+        detail_fr: `${(sh.expert_terms || []).length} expert terms and proof criteria defined`,
+        summary_fr: stripLongDashes(String(sh.sharpened_task || '')).slice(0, 220),
+      });
+    }
+    if (state.skills_pack) {
+      const skCount = (state.skills_pack.selected_skills || []).length;
+      const mcpCount = (state.skills_pack.selected_mcp_servers || []).length;
+      agentsMap.set('v4_skills', {
+        id: 'v4_skills',
+        stage_id: 'v4_0_studios',
+        role: 'Studio & Skills Router',
+        model: 'Gemini 4 Flagship',
+        studio_id: (state.active_studios || [])[0] || '',
+        status: 'done',
+        duration_s: null,
+        conversation_id: null,
+        detail_fr: `${(state.active_studios || []).map(studioLabel).join(' + ')} · ${skCount} skills · ${mcpCount} MCP`,
+        summary_fr: stripLongDashes((state.skills_pack.compliance_checks || []).slice(0, 2).join('; ')).slice(0, 220),
+      });
+    }
+    if (state.grounding_dossier) {
+      const refCount = (state.grounding_dossier.verified_references || []).length;
+      agentsMap.set('v4_ground', {
+        id: 'v4_ground',
+        stage_id: 'v4_05_refs',
+        role: 'Studio Grounding & References',
+        model: 'flash',
+        studio_id: (state.active_studios || [])[0] || '',
+        status: 'done',
+        duration_s: null,
+        conversation_id: null,
+        detail_fr: `${refCount} reference${refCount === 1 ? '' : 's'} verified before generation`,
+        summary_fr: stripLongDashes((state.grounding_dossier.verified_references || []).slice(0, 2).join('; ')).slice(0, 220),
+      });
+    }
+    const plan = state.architect_plan || state.director_pack || state.plan_pack;
+    if (plan) {
+      agentsMap.set('v4_arch', {
+        id: 'v4_arch',
+        stage_id: 'v4_1_arch',
+        role: 'Lead Architect & Plan',
+        model: 'Gemini 4 Flagship',
+        studio_id: (state.active_studios || [])[0] || '',
+        status: 'done',
+        duration_s: null,
+        conversation_id: null,
+        detail_fr: `${(plan.angles || []).length} competing tracks · ${(plan.must_haves || []).length} must-haves`,
+        summary_fr: stripLongDashes((plan.must_haves || []).slice(0, 2).join('; ')).slice(0, 220),
+      });
+      const angles = plan.angles || [];
+      angles.forEach((ang, i) => {
+        agentsMap.set(`v4_comp_${i}`, {
+          id: `v4_comp_${i}`,
+          stage_id: 'v4_2_tournoi',
+          role: stripLongDashes(ang.name || `Track ${i + 1}`).slice(0, 56),
+          model: 'Gemini 4 Flagship',
+          studio_id: (state.active_studios || [])[i % Math.max(1, (state.active_studios || []).length)] || '',
+          status: state.total_succeeded_competitors > 0 || state.semifinalists?.length ? 'done' : 'pending',
+          duration_s: null,
+          conversation_id: null,
+          detail_fr: stripLongDashes(ang.strategy || 'Parallel track exploration').slice(0, 140),
+          summary_fr: stripLongDashes(ang.strategy || '').slice(0, 220),
+        });
+      });
+    }
+    if (Array.isArray(state.semifinalists) && state.semifinalists.length > 0) {
+      state.semifinalists.forEach((sf, i) => {
+        agentsMap.set(`v4_semi_${i}`, {
+          id: `v4_semi_${i}`,
+          stage_id: 'v4_3_finale',
+          role: `Semifinalist · ${stripLongDashes(sf.wave_name || `Wave ${i + 1}`)}`,
+          model: 'Gemini 4 Flagship',
+          studio_id: (state.active_studios || [])[0] || '',
+          status: 'done',
+          duration_s: null,
+          conversation_id: null,
+          detail_fr: `${(sf.key_breakthroughs || []).length} breakthrough(s) merged`,
+          summary_fr: stripLongDashes(sf.summary || '').slice(0, 220),
+        });
+      });
+    }
+    if (state.best_champion || state.champion_v1) {
+      const ch = state.best_champion || state.champion_v1;
+      agentsMap.set('v4_finale', {
+        id: 'v4_finale',
+        stage_id: 'v4_3_finale',
+        role: 'Grand Finale (Champion)',
+        model: 'Gemini 4 Flagship',
+        studio_id: (state.active_studios || [])[0] || '',
+        status: 'done',
+        duration_s: null,
+        conversation_id: null,
+        detail_fr: `Merged ${(ch.merged_from || []).length} source(s) · ${(ch.files_touched || []).length} file(s)`,
+        summary_fr: stripLongDashes(ch.summary || '').slice(0, 240),
+      });
+    }
+    for (const [jIdx, v] of (state.best_verdicts || []).entries()) {
+      const hasCap = Array.isArray(v.caps_applied) && v.caps_applied.length > 0;
+      agentsMap.set(`v4_judge_${jIdx}`, {
+        id: `v4_judge_${jIdx}`,
+        stage_id: 'v4_4_jury',
+        role: stripLongDashes(v.judge || `Judge ${jIdx + 1}`),
+        model: 'Gemini 4 Flagship',
+        studio_id: (state.active_studios || [])[0] || '',
+        status: 'done',
+        duration_s: null,
+        conversation_id: null,
+        detail_fr: `Score ${v.score}/100${hasCap ? ' · Cap applied' : ''} · ${(v.blocking_issues || []).length} blocker(s)`,
+        summary_fr: stripLongDashes((v.blocking_issues || [])[0] || v.verdict_summary || v.verdict || '').slice(0, 220),
+      });
+    }
+  }
+
+  const roundEvents = events.filter((e) => e.type === 'round_judged').map((e) => e.data);
+  const lastRoundIdx = events.reduce((acc, e, i) => (e.type === 'round_judged' ? i : acc), -1);
+  const livePartialVerdicts = events
+    .slice(lastRoundIdx + 1)
+    .filter((e) => e.type === 'agent_finished' && e.data?.judge_partial && typeof e.data.judge_partial === 'object')
+    .map((e) => ({
+      ...e.data.judge_partial,
+      ts: e.ts || '',
+      is_live_partial: true,
+    }));
+  const experimentLog = state.experiment_log?.length ? state.experiment_log : roundEvents;
+  const latestVerdicts = (
+    (roundEvents.length ? roundEvents[roundEvents.length - 1].verdicts : null) ||
+    state.best_verdicts ||
+    []
+  ).map((v) => ({ ...v }));
+
+  const rawTask = extractReadableTask(runId, startEv, state, null);
+  const rawAgents = [...agentsMap.values()];
+  attachBrainConversationIds(runId, rawTask, rawAgents, latestVerdicts, runDir);
+
+  const agents = [];
+  for (const ag of rawAgents) {
+    if (ag.conversation_id) {
+      const tr = readAgentTranscript(ag.conversation_id, 12);
+      ag.step_count = tr.stepCount;
+      if (tr.currentActivity && ag.status === 'running') {
+        ag.live_action_fr = tr.currentActivity.text;
+        ag.live_action_icon = tr.currentActivity.icon;
+      }
+      if ((!ag.model || ag.model === 'inherit') && tr.model) {
+        ag.model = tr.model;
+      }
+    } else {
+      ag.step_count = ag.step_count || 1;
+    }
+    const isJuryOrChamp =
+      String(ag.stage_id || '').includes('jury') ||
+      String(ag.stage_id || '').includes('fusion') ||
+      String(ag.stage_id || '').includes('finale');
+    const roundBoost = isJuryOrChamp ? Math.max(0, (experimentLog?.length || 1) - 1) : 0;
+    ag.exchange_count = (ag.status === 'done' ? 2 : 1) + roundBoost;
+    agents.push(ag);
+  }
+
+  if (!isLegacyV4 && (events.length > 0 || state.active_studios)) {
+    const studiosList = startEv.active_studios || state.active_studios || [];
+    agents.unshift({
+      id: 'stage_0_core',
+      stage_id: 's0_init',
+      raw_stage: 'stage_0',
+      role: 'Studio & RAM Router',
+      model: 'Python (0 tokens)',
+      studio_id: studiosList[0] || '',
+      status: 'done',
+      started_at: events[0]?.ts || state.updated_at || '',
+      finished_at: events[0]?.ts || state.updated_at || '',
+      duration_s: 0.1,
+      conversation_id: null,
+      detail_fr: `${studiosList.map(studioLabel).join(' + ') || 'General'}${startEv.free_ram_gb != null ? ` · Free RAM ${startEv.free_ram_gb} GB` : ''}`,
+      summary_fr: `Mode ${startEv.profile || 'adaptive'} · Safe backup: ${startEv.git_enabled ? 'Git' : 'local'}`,
+      step_count: 1,
+      exchange_count: 2,
+    });
+  }
+
+  const startedAtIso = events[0]?.ts || state.updated_at || new Date().toISOString();
+  const runStartMs = (events[0]?.ts ? Date.parse(events[0].ts) : 0) || parseRunStartMs(runId) || 0;
+
+  const artifactCancelled =
+    events.some((e) => e && /^run_cancell?ed$/i.test(String(e.type || ''))) ||
+    isCancelStatus(finishEv?.status) ||
+    isCancelStatus(state.status) ||
+    isCancelStatus(state.phase_completed);
+
+  const isFailed =
+    !artifactCancelled &&
+    (finishEv?.status === 'failed' ||
+      state.status === 'failed' ||
+      state.status === 'interrupted');
+
+  const isDone = !artifactCancelled && (isFailed || Boolean(finishEv) || state.phase_completed === 'done');
+
+  const parentCancel =
+    !artifactCancelled && !isDone && parentConvId
+      ? detectParentTranscriptCancellation(parentConvId, runId, runStartMs)
+      : { cancelled: false, ts: '' };
+
+  const isCancelled = artifactCancelled || parentCancel.cancelled;
+
+  if (isCancelled) {
+    for (const ag of agents) {
+      if (ag.status === 'running') {
+        ag.status = 'paused';
+        ag.live_action_fr = '';
+        if (!ag.detail_fr || /^(Working|En cours)$/i.test(String(ag.detail_fr).trim())) {
+          ag.detail_fr = 'Stopped when run was cancelled';
+        }
+      }
+    }
+  }
+
+  const runningAgents = isCancelled ? [] : agents.filter((a) => a.status === 'running');
+  let recentlyActive = false;
+  try {
+    const stPath = join(runDir, 'arena_state.json');
+    const evPath = join(runDir, 'live_events.jsonl');
+    const mt = Math.max(existsSync(stPath) ? statSync(stPath).mtimeMs : 0, existsSync(evPath) ? statSync(evPath).mtimeMs : 0);
+    recentlyActive = !isCancelled && !isDone && Date.now() - mt < 10 * 60 * 1000;
+  } catch {
+    recentlyActive = false;
+  }
+  const status = isCancelled ? 'cancelled' : isDone ? 'done' : runningAgents.length > 0 || recentlyActive ? 'running' : 'paused';
+
+  // Progressive Swarm-style roster: ONLY real started/completed agents enter snap.agents
+  // (upcoming steps live cleanly in GOAL tasks; zero ghost Track 1..N placeholders).
+
+  let liveHeadlineFr = 'Idle';
+  if (isCancelled) {
+    liveHeadlineFr = 'Run cancelled';
+  } else if (isDone) {
+    const scoreStr = finishEv?.best_min_score ?? state.best_min_score ?? (experimentLog.at(-1)?.min_score ?? null);
+    liveHeadlineFr = scoreStr != null && scoreStr >= (startEv.target_score ?? 93) ? 'Approved by Jury' : 'Run completed';
+  } else if (runningAgents.length > 0) {
+    const focusAg = runningAgents[runningAgents.length - 1];
+    liveHeadlineFr = String(focusAg.live_action_fr || focusAg.detail_fr || `${focusAg.role} active`).slice(0, 64);
+  } else if (latestPhaseEv?.stage_label) {
+    liveHeadlineFr = stripLongDashes(latestPhaseEv.stage_label).slice(0, 54);
+  } else if (state.phase_completed) {
+    liveHeadlineFr = translatePhaseCodeFr(state.phase_completed);
+  }
+
+  let progressPct = 0;
+  if (isDone) {
+    progressPct = 100;
+  } else if (latestPhaseEv?.progress_pct != null) {
+    progressPct = Math.min(98, Number(latestPhaseEv.progress_pct));
+  } else if (experimentLog.length > 0 || state.best_verdicts?.length) {
+    progressPct = 82;
+  } else if (state.best_champion || state.champion_v1) {
+    progressPct = 66;
+  } else if (state.semifinalists?.length) {
+    progressPct = 52;
+  } else if (state.architect_plan || state.director_pack) {
+    progressPct = 32;
+  } else if (state.grounding_dossier) {
+    progressPct = 20;
+  }
+
+  const wallSeconds =
+    finishEv?.total_wall_s ??
+    state?.final_summary?.total_wall_s ??
+    state?.telemetry?.total_wall_s ??
+    0;
+
+  const artifacts = collectRunArtifacts(runId, state, events, runDir);
+  const activeStudios = startEv.active_studios || state.active_studios || [];
+
+  const skillsUsed =
+    state.director_pack?.selected_skills ||
+    state.skills_pack?.selected_skills ||
+    [];
+  const mcpUsed =
+    state.director_pack?.selected_mcp_servers ||
+    state.skills_pack?.selected_mcp_servers ||
+    [];
+
+  const targetScoreVal = startEv.target_score ?? 93;
+  const directorPack = state?.director_pack && typeof state.director_pack === 'object' ? state.director_pack : null;
+  const goalOverrides = {
+    goal_title:
+      sanitizeGoalOverride(latestGoalEv?.goal_title, 96) ||
+      sanitizeGoalOverride(startEv?.goal_title, 96) ||
+      sanitizeGoalOverride(directorPack?.goal_title, 96),
+    goal_subtitle:
+      sanitizeGoalOverride(latestGoalEv?.goal_subtitle, 88) ||
+      sanitizeGoalOverride(startEv?.goal_subtitle, 88) ||
+      sanitizeGoalOverride(directorPack?.goal_subtitle, 88),
+  };
+  const { goal_card, tasks } = buildTournamentGoalAndTasks(
+    rawTask,
+    agents,
+    activeStudios,
+    targetScoreVal,
+    experimentLog,
+    status,
+    goalOverrides
+  );
+  const board_posts = buildTournamentBoardPosts(
+    events,
+    agents,
+    latestVerdicts,
+    abDecision,
+    startEv,
+    finishEv,
+    rawTask
+  );
+
+  const phase_timings = computePhaseTimings(agents);
+  const verdictScores = latestVerdicts
+    .map((v) => v?.score)
+    .filter((x) => x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x)))
+    .map((x) => Number(x));
+  const bestMinScore =
+    finishEv?.best_min_score ??
+    state.best_min_score ??
+    experimentLog.at(-1)?.min_score ??
+    (verdictScores.length > 0 ? Math.min(...verdictScores) : null);
+  const bestAvgScore =
+    finishEv?.best_avg_score ??
+    state.best_avg_score ??
+    experimentLog.at(-1)?.avg_score ??
+    (verdictScores.length > 0
+      ? Math.round((verdictScores.reduce((sum, n) => sum + n, 0) / verdictScores.length) * 10) / 10
+      : null);
+  const currentRunJuryDone = Boolean(
+    status !== 'running' &&
+      !isCancelled &&
+      !isFailed &&
+      bestMinScore != null &&
+      Number.isFinite(Number(bestMinScore))
+  );
+  const hideOverviewScore = !currentRunJuryDone;
+  const previousJuryRuns = [];
+
+  const snapshot = {
+    run_id: runId,
+    parent_conversation_id: parentConvId,
+    is_demo: false,
+    is_legacy_v4: isLegacyV4,
+    engine_version: startEv.engine_version || state?.final_summary?.engine_version || (isLegacyV4 ? '4.x' : '5.7-studio-proof-live'),
+    status,
+    raw_task: rawTask,
+    goal_card,
+    tasks,
+    board_posts,
+    profile: startEv.profile || state?.final_summary?.profile || 'studio',
+    active_studios: activeStudios,
+    active_studio_names: activeStudios.map(studioLabel),
+    is_hybrid: Boolean(startEv.is_hybrid ?? activeStudios.length >= 2),
+    free_ram_gb: startEv.free_ram_gb ?? null,
+    git_enabled: Boolean(startEv.git_enabled ?? (experimentLog.some((r) => r.git_action && r.git_action !== 'none'))),
+    require_visual_proof: Boolean(startEv.require_visual_proof),
+    visual_ab_enabled: Boolean(startEv.visual_ab_enabled),
+    target_score: targetScoreVal,
+    max_rounds: startEv.max_rounds ?? 2,
+    live_bar: {
+      headline_fr: stripLongDashes(liveHeadlineFr),
+      progress_pct: progressPct,
+      active_agents_count: runningAgents.length,
+      total_agents_count: agents.length,
+      started_at: startedAtIso,
+      updated_at: parentCancel.ts || state.updated_at || events.at(-1)?.ts || startedAtIso,
+      elapsed_s: wallSeconds,
+      wave: latestWaveEv,
+    },
+    stages,
+    agents,
+    phase_timings,
+    verdicts: latestVerdicts,
+    live_partial_verdicts: livePartialVerdicts,
+    experiment_log: experimentLog,
+    current_run_rounds: experimentLog.length,
+    preflight: latestPreflight,
+    ab_decision: abDecision,
+    artifacts,
+    skills_used: skillsUsed,
+    mcp_servers_used: mcpUsed,
+    best_min_score: bestMinScore,
+    best_avg_score: bestAvgScore,
+    current_run_jury_done: currentRunJuryDone,
+    hide_overview_score: hideOverviewScore,
+    previous_jury_runs: previousJuryRuns,
+    live_events_tail: events.slice(-25),
+  };
+
+  snapshot.etag = createHash('sha256')
+    .update(
+      JSON.stringify([
+        snapshot.status,
+        snapshot.live_bar.headline_fr,
+        snapshot.live_bar.progress_pct,
+        goal_card.title,
+        goal_card.subtitle,
+        goal_card.is_pending ? 1 : 0,
+        agents.map(
+          (a) =>
+            `${a.id}:${a.status}:${a.live_action_fr || ''}:${a.detail_fr || ''}:${a.stalled_count || 0}:${a.recovered_from_stall ? 1 : 0}:${a.stalled ? 1 : 0}`
+        ),
+        phase_timings.map((p) => `${p.id}:${p.duration_s}`),
+        latestVerdicts.map((v) => `${v.judge}:${v.score}:${v.score_engineering ?? ''}:${v.score_design ?? ''}:${v.score_polish ?? ''}`),
+        livePartialVerdicts.map((v) => `${v.judge}:${v.score}`),
+        experimentLog.length,
+        events.length,
+        currentRunJuryDone ? 1 : 0,
+        hideOverviewScore ? 1 : 0,
+        previousJuryRunsFingerprint(previousJuryRuns),
+        boardPostsFingerprint(board_posts),
+      ])
+    )
+    .digest('hex')
+    .slice(0, 20);
+
+  _snapshotCache.set(runId, { key: snapKey, snap: snapshot });
+  return snapshot;
+}
+
+function mergeContinuousAgents(olderSnaps, latestSnap) {
+  const latestAgents = (latestSnap.agents || []).map((ag) => ({
+    ...ag,
+    stalled_count: Number(ag.stalled_count || 0),
+    recovered_from_stall: Boolean(ag.recovered_from_stall),
+    stalled: Boolean(ag.stalled),
+    source_run_id: latestSnap.run_id,
+    original_agent_id: ag.id,
+  }));
+  const seenConvIds = new Set(latestAgents.map((a) => a.conversation_id).filter(Boolean));
+  const seenIds = new Set(latestAgents.map((a) => a.id));
+  const hasLatestStage0 = latestAgents.some((a) => a.id === 'stage_0_core');
+  const historical = [];
+
+  for (let i = olderSnaps.length - 1; i >= 0; i--) {
+    const oldSnap = olderSnaps[i];
+    for (const ag of oldSnap.agents || []) {
+      if (!ag || ag.is_planned || ag.status === 'pending') continue;
+      if (ag.id === 'live_lead') continue;
+      if (ag.id === 'stage_0_core' && hasLatestStage0) continue;
+      if (ag.conversation_id && seenConvIds.has(ag.conversation_id)) continue;
+      if (ag.conversation_id) seenConvIds.add(ag.conversation_id);
+
+      let histId = seenIds.has(ag.id) ? `hist_${i + 1}_${ag.id}` : ag.id;
+      let salt = 1;
+      while (seenIds.has(histId)) {
+        histId = `hist_${i + 1}_${salt++}_${ag.id}`;
+      }
+      seenIds.add(histId);
+
+      historical.push({
+        ...ag,
+        id: histId,
+        original_agent_id: ag.id,
+        source_run_id: oldSnap.run_id,
+        is_historical: true,
+        raw_stage: ag.raw_stage === 'coordinator' ? 'historical_coordinator' : ag.raw_stage,
+        status: ag.status === 'error' ? 'error' : 'done',
+        stalled_count: Number(ag.stalled_count || 0),
+        recovered_from_stall: Boolean(ag.recovered_from_stall),
+        stalled: Boolean(ag.stalled),
+      });
+    }
+  }
+  return [...latestAgents, ...historical];
+}
+
+function mergeContinuousRounds(rawSnaps) {
+  const mergedLog = [];
+  let latestVerdicts = [];
+  let latestPreflight = null;
+  let latestAb = null;
+
+  for (const s of rawSnaps) {
+    if (Array.isArray(s.experiment_log) && s.experiment_log.length > 0) {
+      let idxInRun = 0;
+      for (const r of s.experiment_log) {
+        idxInRun += 1;
+        mergedLog.push({
+          ...r,
+          round: mergedLog.length + 1,
+          run_round: Number(r.round) || idxInRun,
+          source_run_id: s.run_id,
+        });
+      }
+    } else if (Array.isArray(s.verdicts) && s.verdicts.length > 0) {
+      const scores = s.verdicts.map((v) => Number(v.score)).filter(Number.isFinite);
+      const minSc = scores.length ? Math.min(...scores) : null;
+      const avgSc = scores.length ? Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 10) / 10 : null;
+      const blockers = s.verdicts.reduce((n, v) => n + (v.blocking_issues?.length || 0), 0);
+      mergedLog.push({
+        round: mergedLog.length + 1,
+        run_round: 1,
+        min_score: minSc,
+        avg_score: avgSc,
+        decision: 'KEEP',
+        blocking_issues: blockers,
+        ts: s.live_bar?.updated_at || '',
+        source_run_id: s.run_id,
+      });
+    }
+    if (Array.isArray(s.verdicts) && s.verdicts.length > 0) latestVerdicts = s.verdicts;
+    if (s.preflight) latestPreflight = s.preflight;
+    if (s.ab_decision) latestAb = s.ab_decision;
+  }
+
+  return { experiment_log: mergedLog, verdicts: latestVerdicts, preflight: latestPreflight, ab_decision: latestAb };
+}
+
+function mergeContinuousArtifacts(rawSnaps) {
+  const seenPaths = new Set();
+  const merged = [];
+  for (let i = rawSnaps.length - 1; i >= 0; i--) {
+    for (const art of rawSnaps[i].artifacts || []) {
+      const key = String(art?.path || '').toLowerCase();
+      if (!key || seenPaths.has(key)) continue;
+      seenPaths.add(key);
+      merged.push({ ...art, id: `art_${merged.length}` });
+    }
+  }
+  return merged;
+}
+
+export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) {
+  if (!rootConvId || !isValidConvId(rootConvId)) return null;
+  const runs = Array.isArray(preResolvedRuns)
+    ? preResolvedRuns
+    : findArenaRunsForConversation(rootConvId).runs;
+  if (!runs.length) return buildLiveConversationSnapshot(rootConvId);
+
+  const runSortMs = (r) => {
+    const fromId = parseRunStartMs(r.run_id);
+    if (fromId > 0) return fromId;
+    const fromUpd = Date.parse(r.updated_at || '');
+    return Number.isFinite(fromUpd) && fromUpd > 0 ? fromUpd : Number(r.mtimeMs || 0);
+  };
+  const orderedRuns = [...runs].sort((a, b) => {
+    const diff = runSortMs(a) - runSortMs(b);
+    return diff !== 0 ? diff : String(a.run_id).localeCompare(String(b.run_id));
+  });
+
+  const rawSnaps = orderedRuns.map((r) => buildRawRunSnapshot(r.run_id)).filter(Boolean);
+  if (!rawSnaps.length) return buildLiveConversationSnapshot(rootConvId);
+
+  const chatTitle = getConversationTitle(rootConvId) || '';
+  const cacheSig = `${rawSnaps.map((s) => `${s.run_id}:${s.etag}`).join('|')}|${chatTitle}`;
+  const cached = _continuousChatCache.get(rootConvId);
+  if (cached && cached.key === cacheSig) {
+    return overlayLiveParentChat(cached.snap);
+  }
+
+  const runOrderMap = Object.fromEntries(rawSnaps.map((s, idx) => [s.run_id, idx + 1]));
+  const latestSnap = rawSnaps[rawSnaps.length - 1];
+  const olderSnaps = rawSnaps.slice(0, -1);
+
+  const mergedAgents = mergeContinuousAgents(olderSnaps, latestSnap);
+  const { experiment_log, preflight, ab_decision } = mergeContinuousRounds(rawSnaps);
+  const rawBoardPosts = [];
+  for (const s of rawSnaps) {
+    for (const p of s.board_posts || []) {
+      rawBoardPosts.push({ ...p, _runScope: s.run_id });
+    }
+  }
+  const mergedBoardPosts = finalizeBoardPosts(rawBoardPosts);
+  const mergedArtifacts = mergeContinuousArtifacts(rawSnaps);
+
+  // Only the latest run determines live status and current Jury state (never fall back to olderSnaps).
+  // Archive all prior runs with real Jury results newest-first inside `previous_jury_runs`
+  // while preserving cumulative rounds in `experiment_log`.
+  const nextStatus = latestSnap.status;
+  const previousJuryRuns = extractPreviousJuryRuns(rawSnaps, latestSnap.run_id);
+  const previousJuryScore =
+    previousJuryRuns.length > 0 && previousJuryRuns[0].min_score != null
+      ? previousJuryRuns[0].min_score
+      : null;
+
+  const latestRunHasVerdicts = Array.isArray(latestSnap.verdicts) && latestSnap.verdicts.length > 0;
+  const latestRunHasRounds =
+    Array.isArray(latestSnap.experiment_log) && latestSnap.experiment_log.length > 0;
+  const latestHasScore =
+    latestSnap.best_min_score != null && Number.isFinite(Number(latestSnap.best_min_score));
+  const juryPendingNewRun =
+    latestSnap.status === 'running' && !latestRunHasVerdicts && !latestRunHasRounds && !latestHasScore;
+  const currentRunRounds = juryPendingNewRun
+    ? 0
+    : latestRunHasRounds
+      ? latestSnap.experiment_log.length
+      : latestRunHasVerdicts || latestHasScore
+        ? 1
+        : 0;
+
+  const displayedVerdicts = juryPendingNewRun
+    ? []
+    : latestRunHasVerdicts
+      ? latestSnap.verdicts.map((v) => ({ ...v }))
+      : [];
+  const displayedPhaseTimings = juryPendingNewRun
+    ? []
+    : Array.isArray(latestSnap.phase_timings)
+      ? latestSnap.phase_timings
+      : computePhaseTimings(latestSnap.agents || []);
+  const bestMinScore = juryPendingNewRun ? null : latestHasScore ? latestSnap.best_min_score : null;
+  const bestAvgScore = juryPendingNewRun
+    ? null
+    : latestSnap.best_avg_score != null && Number.isFinite(Number(latestSnap.best_avg_score))
+      ? latestSnap.best_avg_score
+      : null;
+  const currentRunJuryDone = Boolean(
+    !juryPendingNewRun && latestSnap.current_run_jury_done === true && bestMinScore != null
+  );
+  const hideOverviewScore = !currentRunJuryDone;
+
+  const combined = {
+    ...latestSnap,
+    run_id: `chat_${rootConvId}`,
+    parent_conversation_id: rootConvId,
+    chat_title: chatTitle || latestSnap.chat_title || null,
+    is_continuous_chat: true,
+    runs_count: rawSnaps.length,
+    latest_run_id: latestSnap.run_id,
+    run_order_map: runOrderMap,
+    is_solo_turn: false,
+    status: nextStatus,
+    agents: mergedAgents,
+    phase_timings: displayedPhaseTimings,
+    board_posts: mergedBoardPosts,
+    experiment_log,
+    current_run_rounds: currentRunRounds,
+    verdicts: displayedVerdicts,
+    jury_pending_new_run: juryPendingNewRun,
+    current_run_jury_done: currentRunJuryDone,
+    hide_overview_score: hideOverviewScore,
+    previous_jury_score: previousJuryScore,
+    previous_jury_runs: previousJuryRuns,
+    preflight,
+    ab_decision,
+    artifacts: mergedArtifacts,
+    best_min_score: bestMinScore,
+    best_avg_score: bestAvgScore,
+    live_bar: {
+      ...latestSnap.live_bar,
+      active_agents_count: mergedAgents.filter((a) => a.status === 'running').length,
+      total_agents_count: mergedAgents.length,
+    },
+  };
+
+  combined.etag = createHash('sha256')
+    .update(
+      JSON.stringify([
+        rootConvId,
+        rawSnaps.map((s) => `${s.run_id}:${s.etag}`),
+        mergedAgents.length,
+        experiment_log.length,
+        currentRunRounds,
+        juryPendingNewRun ? 1 : 0,
+        currentRunJuryDone ? 1 : 0,
+        hideOverviewScore ? 1 : 0,
+        previousJuryRunsFingerprint(previousJuryRuns),
+        displayedPhaseTimings.map((p) => `${p.id}:${p.duration_s}`),
+        boardPostsFingerprint(mergedBoardPosts),
+        chatTitle,
+      ])
+    )
+    .digest('hex')
+    .slice(0, 20);
+
+  _continuousChatCache.set(rootConvId, { key: cacheSig, snap: combined });
+  return overlayLiveParentChat(combined);
+}
+
+export function getRunSnapshot(runId, opts = {}) {
+  if (runId === 'demo_live_studio') {
+    return buildDemoRunSnapshot(opts.demoStep ?? null);
+  }
+  if (typeof runId === 'string' && runId.startsWith('live_')) {
+    return buildLiveConversationSnapshot(runId.slice(5));
+  }
+  if (typeof runId === 'string' && runId.startsWith('chat_')) {
+    return buildContinuousChatSnapshot(runId.slice(5));
+  }
+  const raw = buildRawRunSnapshot(runId);
+  return raw ? overlayLiveParentChat(raw) : null;
+}
+
+function readLatestUserTurn(parentCid) {
+  if (!parentCid || !isValidConvId(parentCid)) return null;
+  const trPath = join(BRAIN_DIR, parentCid, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!isInsideDir(BRAIN_DIR, trPath)) return null;
+  const tail = readTailBytes(trPath, 220000);
+  if (!tail) return null;
+  const lines = tail.split(/\r?\n/);
+  let latestUserText = '';
+  let latestUserMs = 0;
+  let sawUser = false;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const step = safeJsonParse(line, null);
+    if (!step || step.type !== 'USER_INPUT') continue;
+    const ts = step.created_at ? Date.parse(step.created_at) : 0;
+    const txt = String(step.content || '')
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*/gi, '')
+      .replace(/<\/?USER_REQUEST>/gi, ' ')
+      .trim();
+    if (!txt) continue;
+    const safeTs = Number.isFinite(ts) ? ts : 0;
+    if (!sawUser || safeTs >= latestUserMs) {
+      sawUser = true;
+      latestUserMs = safeTs;
+      latestUserText = txt;
+    }
+  }
+  if (!sawUser || !latestUserText) return null;
+  return { text: latestUserText, tsMs: latestUserMs };
+}
+
+function hasNewUserTurnAfter(parentCid, afterMs) {
+  const latest = readLatestUserTurn(parentCid);
+  if (!latest) return false;
+  if (afterMs > 0) return latest.tsMs > afterMs;
+  return true;
+}
+
+function hasNewArenaLaunchAfter(parentCid, afterMs) {
+  const latest = readLatestUserTurn(parentCid);
+  if (!latest) return false;
+  if (afterMs > 0 && latest.tsMs > 0 && latest.tsMs <= afterMs) return false;
+  return /(?:^|\s)\/(?:foxswarm|max-quality-arena)\b/i.test(latest.text);
+}
+
+/**
+ * Overlay real-time parent conversation activity onto a tournament snapshot.
+ * - While a tournament is `running`: checks parent transcript for cancellation signals AND
+ *   stacks any mid-turn overlaid USER_INPUT follow-up prompts into `goal_card.queued_requests`
+ *   without clearing active tournament agents or steps.
+ * - After a tournament finished: wakes Orchestrator, updates Live status + Dynamic Island +
+ *   live `update_steps` tasks + stacked `queued_requests` + active sub-agents while preserving Jury & proofs.
+ */
+function overlayLiveParentChat(baseSnap) {
+  if (!baseSnap || baseSnap.is_demo || baseSnap.is_live_chat) return baseSnap;
+  const parentCid = baseSnap.parent_conversation_id;
+  if (!parentCid || !isValidConvId(parentCid)) return baseSnap;
+
+  if (baseSnap.status === 'running') {
+    const targetRunId = baseSnap.latest_run_id || baseSnap.run_id;
+    const runStartMs =
+      (baseSnap.live_bar?.started_at ? Date.parse(baseSnap.live_bar.started_at) : 0) ||
+      parseRunStartMs(targetRunId) ||
+      0;
+    const cancelCheck = detectParentTranscriptCancellation(parentCid, targetRunId, runStartMs);
+    if (cancelCheck.cancelled) {
+      return applyCancelledStateToSnapshot(baseSnap, cancelCheck.ts);
+    }
+    const queued = extractParentQueuedFollowUps(parentCid, runStartMs, baseSnap.raw_task || baseSnap.goal_card?.title || '');
+    if (queued.length === 0) return baseSnap;
+    const nextGoalCard = {
+      ...(baseSnap.goal_card || { title: simplifyGoalTitle(baseSnap.raw_task), subtitle: '' }),
+      queued_requests: queued,
+    };
+    const nextEtag = createHash('sha256')
+      .update(`${baseSnap.etag || ''}|q:${queued.join('|')}`)
+      .digest('hex')
+      .slice(0, 20);
+    return {
+      ...baseSnap,
+      goal_card: nextGoalCard,
+      etag: nextEtag,
+    };
+  }
+
+  const parentLive = buildLiveConversationSnapshot(parentCid);
+  if (!parentLive) return baseSnap;
+
+  const parentTrPath = join(BRAIN_DIR, parentCid, '.system_generated', 'logs', 'transcript.jsonl');
+  const hasParentTranscript = Boolean(isInsideDir(BRAIN_DIR, parentTrPath) && statKey(parentTrPath));
+  const baseUpdatedMs = Date.parse(baseSnap.live_bar?.updated_at || '') || 0;
+  const parentUpdatedMs = Date.parse(parentLive.live_bar?.updated_at || '') || 0;
+  const parentActive = parentLive.status === 'running';
+  const parentHasNewUserTurn =
+    hasParentTranscript && baseSnap.status !== 'running' && hasNewUserTurnAfter(parentCid, baseUpdatedMs);
+  if (!parentActive && !parentHasNewUserTurn && (!hasParentTranscript || parentUpdatedMs <= baseUpdatedMs + 2000)) return baseSnap;
+
+  // Treat ANY new user turn or new /foxswarm launch after baseSnap finished as a new request epoch:
+  // clear top current-run Jury state, archive baseSnap's judged result into previous_jury_runs,
+  // mark superseded baseSnap agents is_historical, and promote any reactivated agent seamlessly back to active.
+  const parentStartsNewJuryCycle =
+    parentActive && baseSnap.status !== 'running' && hasNewArenaLaunchAfter(parentCid, baseUpdatedMs);
+  const isNewRequestEpoch = Boolean(parentHasNewUserTurn || parentStartsNewJuryCycle);
+
+  const baseByConvId = new Map();
+  for (const a of baseSnap.agents || []) {
+    if (a?.conversation_id && !baseByConvId.has(a.conversation_id)) {
+      baseByConvId.set(a.conversation_id, a);
+    }
+  }
+
+  const parentTurnStartMs = Date.parse(parentLive.live_bar?.started_at || '') || 0;
+  const parentLead = (parentLive.agents || []).find((a) => a.id === 'live_lead');
+  const newFollowUpSubs = [];
+  const historicalFollowUpSubs = [];
+
+  for (const a of parentLive.agents || []) {
+    if (!a || a.id === 'live_lead') continue;
+    if (a.status === 'running') {
+      newFollowUpSubs.push(a);
+      continue;
+    }
+    const aTs = Math.max(
+      Date.parse(a.updated_at || a.started_at || '') || 0,
+      Date.parse(a.last_messaged_at || '') || 0
+    );
+    if (aTs <= baseUpdatedMs) continue;
+    const predatesLatestTurn =
+      isNewRequestEpoch && parentTurnStartMs > baseUpdatedMs && aTs > 0 && aTs < parentTurnStartMs;
+    if (predatesLatestTurn) {
+      if (!a.conversation_id || !baseByConvId.has(a.conversation_id)) {
+        historicalFollowUpSubs.push(a);
+      }
+      continue;
+    }
+    newFollowUpSubs.push(a);
+  }
+
+  const promotedConvIds = new Set(newFollowUpSubs.map((a) => a.conversation_id).filter(Boolean));
+  const followUpSubIds = new Set(newFollowUpSubs.map((s) => s.id));
+
+  const isSoloDirectTurn = Boolean(parentLead && newFollowUpSubs.length === 0 && isNewRequestEpoch);
+  const baseRunId = baseSnap.latest_run_id || baseSnap.run_id || '';
+  const leadEpochTag = isSoloDirectTurn
+    ? { source_run_id: '__solo_live__', is_solo_turn: true, is_historical: false }
+    : newFollowUpSubs.length > 0
+      ? { source_run_id: '__live_followup__', is_solo_turn: false, is_historical: false }
+      : { source_run_id: baseRunId, is_solo_turn: false, is_historical: false };
+  const taggedLead = parentLead ? { ...parentLead, ...leadEpochTag } : null;
+
+  const usedPromotedIds = new Set(taggedLead ? [taggedLead.id] : []);
+  const taggedFollowUpSubs = newFollowUpSubs.map((a) => {
+    const baseMatch = a.conversation_id ? baseByConvId.get(a.conversation_id) : null;
+    let nextId = baseMatch?.id && !usedPromotedIds.has(baseMatch.id) ? baseMatch.id : a.id;
+    if (usedPromotedIds.has(nextId)) nextId = a.id;
+    usedPromotedIds.add(nextId);
+    const nextRole =
+      a.role && a.role !== 'Sub-agent'
+        ? a.role
+        : baseMatch?.role || a.role || 'Sub-agent';
+    const baseRawStage =
+      baseMatch?.raw_stage &&
+      baseMatch.raw_stage !== 'coordinator' &&
+      baseMatch.raw_stage !== 'historical_coordinator'
+        ? baseMatch.raw_stage
+        : null;
+    return {
+      ...(baseMatch ? { studio_id: baseMatch.studio_id || '' } : {}),
+      ...a,
+      id: nextId,
+      role: nextRole,
+      stage_id: baseMatch?.stage_id || a.stage_id || 's2_tournoi',
+      raw_stage: baseRawStage || a.raw_stage || 'subagent',
+      source_run_id: '__live_followup__',
+      is_solo_turn: false,
+      is_historical: false,
+      ...(baseMatch?.original_agent_id ? { original_agent_id: baseMatch.original_agent_id } : {}),
+    };
+  });
+
+  const archivedFollowUpSubs = historicalFollowUpSubs.map((a) => ({
+    ...a,
+    source_run_id: '__live_followup_prev__',
+    is_solo_turn: false,
+    is_historical: true,
+    status: a.status === 'running' ? 'done' : a.status,
+  }));
+
+  const baseAgentsNormalized =
+    isNewRequestEpoch || parentLead || promotedConvIds.size > 0
+      ? (baseSnap.agents || [])
+          .filter((a) => {
+            if (!a) return false;
+            if (a.conversation_id && promotedConvIds.has(a.conversation_id)) return false;
+            return true;
+          })
+          .map((a) => {
+            const runTag = a.source_run_id || baseRunId;
+            if (isNewRequestEpoch) {
+              return {
+                ...a,
+                ...(runTag ? { source_run_id: runTag } : {}),
+                is_historical: true,
+                raw_stage: a.raw_stage === 'coordinator' ? 'historical_coordinator' : a.raw_stage,
+                status: a.status === 'running' ? 'done' : a.status,
+              };
+            }
+            const demoteCoord = a.raw_stage === 'coordinator' && a.id !== 'live_lead';
+            if (!demoteCoord && a.source_run_id) return a;
+            return {
+              ...a,
+              ...(runTag ? { source_run_id: runTag } : {}),
+              ...(demoteCoord ? { raw_stage: 'historical_coordinator' } : {}),
+            };
+          })
+      : baseSnap.agents || [];
+
+  const mergedAgents = [
+    ...(taggedLead ? [taggedLead] : []),
+    ...taggedFollowUpSubs,
+    ...archivedFollowUpSubs,
+    ...baseAgentsNormalized,
+  ];
+
+  const followUpPosts = (parentLive.board_posts || []).filter((p) => {
+    const pMs = Date.parse(p.ts || '') || 0;
+    if (pMs > 0 && baseUpdatedMs > 0 && pMs <= baseUpdatedMs) return false;
+    if (followUpSubIds.has(p.author_id)) return true;
+    return pMs > baseUpdatedMs;
+  });
+  const mergedBoardPosts = finalizeBoardPosts([
+    ...(baseSnap.board_posts || []),
+    ...followUpPosts,
+  ]);
+
+  const nextStatus = parentActive
+    ? 'running'
+    : parentLive.status === 'cancelled' && parentUpdatedMs > baseUpdatedMs
+      ? 'cancelled'
+      : baseSnap.status;
+  const nextHeadline = parentActive
+    ? parentLive.live_bar?.headline_fr || 'Analyzing your follow-up request…'
+    : nextStatus === 'cancelled'
+      ? 'Run cancelled'
+      : baseSnap.live_bar?.headline_fr;
+
+  const existingPrevRuns = Array.isArray(baseSnap.previous_jury_runs) ? baseSnap.previous_jury_runs : [];
+  const baseRunOrder =
+    (baseSnap.run_order_map && baseRunId && Number(baseSnap.run_order_map[baseRunId])) ||
+    Number(baseSnap.runs_count || 1) ||
+    1;
+  const archivedBaseJury =
+    isNewRequestEpoch && !baseSnap.jury_pending_new_run
+      ? buildPreviousJuryRunEntry(baseSnap, baseRunOrder)
+      : null;
+  const nextPreviousJuryRuns = isNewRequestEpoch
+    ? prependPreviousJuryRun(existingPrevRuns, archivedBaseJury)
+    : existingPrevRuns;
+
+  const prevScoreBeforeFollowup = isNewRequestEpoch
+    ? (archivedBaseJury?.min_score ??
+        nextPreviousJuryRuns[0]?.min_score ??
+        baseSnap.previous_jury_score ??
+        null)
+    : baseSnap.previous_jury_score ?? null;
+  const nextCurrentRunRounds = isNewRequestEpoch
+    ? 0
+    : typeof baseSnap.current_run_rounds === 'number' && Number.isFinite(baseSnap.current_run_rounds)
+      ? Math.max(0, Math.floor(baseSnap.current_run_rounds))
+      : Array.isArray(baseSnap.experiment_log)
+        ? baseSnap.experiment_log.length
+        : 0;
+
+  const currentRunJuryDone = Boolean(
+    !isNewRequestEpoch &&
+      nextStatus !== 'running' &&
+      nextStatus !== 'cancelled' &&
+      baseSnap.current_run_jury_done === true &&
+      baseSnap.best_min_score != null
+  );
+  const hideOverviewScore = !currentRunJuryDone;
+
+  const merged = {
+    ...baseSnap,
+    status: nextStatus,
+    best_min_score: isNewRequestEpoch ? null : baseSnap.best_min_score,
+    best_avg_score: isNewRequestEpoch ? null : baseSnap.best_avg_score,
+    verdicts: isNewRequestEpoch ? [] : baseSnap.verdicts,
+    live_partial_verdicts: isNewRequestEpoch ? [] : baseSnap.live_partial_verdicts || [],
+    phase_timings: isNewRequestEpoch
+      ? []
+      : Array.isArray(baseSnap.phase_timings)
+        ? baseSnap.phase_timings
+        : [],
+    jury_pending_new_run: parentStartsNewJuryCycle ? true : Boolean(baseSnap.jury_pending_new_run),
+    current_run_jury_done: currentRunJuryDone,
+    hide_overview_score: hideOverviewScore,
+    is_solo_turn: isSoloDirectTurn,
+    current_run_rounds: nextCurrentRunRounds,
+    previous_jury_score:
+      prevScoreBeforeFollowup != null && Number.isFinite(Number(prevScoreBeforeFollowup))
+        ? Math.round(Number(prevScoreBeforeFollowup))
+        : null,
+    previous_jury_runs: nextPreviousJuryRuns,
+    goal_card: (parentActive || isNewRequestEpoch) && parentLive.goal_card ? parentLive.goal_card : baseSnap.goal_card,
+    tasks: parentActive || isNewRequestEpoch ? parentLive.tasks || [] : baseSnap.tasks,
+    board_posts: mergedBoardPosts,
+    agents: mergedAgents,
+    live_bar: {
+      ...baseSnap.live_bar,
+      headline_fr: nextHeadline,
+      active_agents_count: mergedAgents.filter((a) => a.status === 'running').length,
+      total_agents_count: mergedAgents.length,
+      started_at: parentActive ? parentLive.live_bar?.started_at || baseSnap.live_bar?.started_at : baseSnap.live_bar?.started_at,
+      elapsed_s: parentActive ? Number(parentLive.live_bar?.elapsed_s || 0) : baseSnap.live_bar?.elapsed_s,
+      updated_at: parentLive.live_bar?.updated_at || baseSnap.live_bar?.updated_at,
+    },
+  };
+  const promotedSig = taggedFollowUpSubs
+    .map((a) => `${a.id}:${a.status}:${a.is_historical ? 1 : 0}`)
+    .join(',');
+  merged.etag = createHash('sha256')
+    .update(
+      `${baseSnap.etag}|${parentLive.etag}|${nextStatus}|${nextCurrentRunRounds}|${parentHasNewUserTurn ? 1 : 0}|${parentStartsNewJuryCycle ? 1 : 0}|${isNewRequestEpoch ? 1 : 0}|${currentRunJuryDone ? 1 : 0}|${hideOverviewScore ? 1 : 0}|${isSoloDirectTurn ? 1 : 0}|${previousJuryRunsFingerprint(nextPreviousJuryRuns)}|${promotedConvIds.size}|${promotedSig}|${archivedFollowUpSubs.length}|${boardPostsFingerprint(mergedBoardPosts)}`
+    )
+    .digest('hex')
+    .slice(0, 20);
+  return merged;
+}
+
+// ---------------------------------------------------------------------------
+// UNIFIED CHAT LOADER (REAL transcript.jsonl -> STRUCTURED STATE FALLBACK -> DEMO)
+// ---------------------------------------------------------------------------
+export function getAgentChat(runId, agentId = '', convId = '') {
+  if (runId === 'demo_live_studio') {
+    return getDemoAgentChat(agentId);
+  }
+  if (convId && isValidConvId(convId)) {
+    const tr = readAgentTranscript(convId, 80);
+    if (tr.exists) return tr;
+  }
+
+  if (typeof runId === 'string' && runId.startsWith('chat_')) {
+    const snap = buildContinuousChatSnapshot(runId.slice(5));
+    const ag = (snap?.agents || []).find((a) => a.id === agentId);
+    if (ag?.conversation_id && isValidConvId(ag.conversation_id)) {
+      const tr = readAgentTranscript(ag.conversation_id, 80);
+      if (tr.exists) return tr;
+    }
+    const targetRunId = ag?.source_run_id || snap?.latest_run_id || '';
+    const targetAgentId = ag?.original_agent_id || agentId;
+    if (targetRunId && targetRunId !== runId) {
+      return getAgentChat(targetRunId, targetAgentId, '');
+    }
+    return { exists: false, events: [], finalAnswer: '' };
+  }
+
+  // Fallback for legacy v4 runs or Stage 0 deterministic probes: extract real recorded state!
+  if (!isValidRunId(runId)) {
+    return { exists: false, events: [], finalAnswer: '' };
+  }
+  const runDir = findRunDir(runId);
+  const state = runDir ? readArenaStateFile(runDir) : null;
+  if (!state) {
+    return { exists: false, events: [], finalAnswer: '' };
+  }
+
+  const ts = state.updated_at ? String(state.updated_at).slice(11, 19) : '';
+  const events = [];
+  let finalAnswer = '';
+
+  if (agentId === 'stage_0_core') {
+    events.push({
+      kind: 'tool',
+      ts,
+      category: 'audit',
+      icon: 'cpu',
+      title: 'Instant studio detection, skill filtering, and RAM check (0 tokens)',
+      rawTool: 'arena_core.py',
+      detail: `Studios: ${(state.active_studios || []).join(', ')}`,
+    });
+    finalAnswer = 'Stage 0 ran locally in Python with zero AI tokens.';
+  } else if (agentId === 'v4_sharpen' && (state.sharpened_pack || state.prompt_pack)) {
+    const sh = state.sharpened_pack || state.prompt_pack;
+    events.push({
+      kind: 'brief',
+      ts,
+      title: 'Request refined with domain terminology (Reframe + Sharpen)',
+      text: stripLongDashes(String(sh.sharpened_task || '')).slice(0, 900),
+    });
+    for (const term of (sh.expert_terms || []).slice(0, 8)) {
+      events.push({
+        kind: 'tool',
+        ts,
+        category: 'skill',
+        icon: 'book',
+        title: `Domain term selected: ${stripLongDashes(String(term))}`,
+        rawTool: 'reframe',
+      });
+    }
+    finalAnswer = stripLongDashes((sh.external_proof_criteria || []).join('\n')).slice(0, 2000);
+  } else if (agentId === 'v4_skills' && state.skills_pack) {
+    const sp = state.skills_pack;
+    for (const sk of (sp.selected_skills || []).slice(0, 12)) {
+      events.push({
+        kind: 'tool',
+        ts,
+        category: 'skill',
+        icon: 'book',
+        title: `Skill enabled: ${stripLongDashes(String(sk))}`,
+        rawTool: 'skills_router',
+      });
+    }
+    for (const m of (sp.selected_mcp_servers || []).slice(0, 8)) {
+      events.push({
+        kind: 'tool',
+        ts,
+        category: 'docs',
+        icon: 'wrench',
+        title: `MCP server enabled: ${stripLongDashes(String(m))}`,
+        rawTool: 'mcp_router',
+      });
+    }
+    finalAnswer = stripLongDashes((sp.compliance_checks || []).join('\n')).slice(0, 2000);
+  } else if (agentId === 'v4_ground' && state.grounding_dossier) {
+    const gd = state.grounding_dossier;
+    for (const ref of (gd.verified_references || []).slice(0, 10)) {
+      events.push({
+        kind: 'tool',
+        ts,
+        category: 'design',
+        icon: 'layout',
+        title: 'Verified reference collected before implementation',
+        rawTool: 'grounding',
+        detail: stripLongDashes(String(ref)).slice(0, 260),
+      });
+    }
+    finalAnswer = stripLongDashes((gd.extracted_tokens_and_specs || []).join('\n')).slice(0, 2000);
+  } else if (agentId === 'v4_arch' && state.architect_plan) {
+    const ap = state.architect_plan;
+    events.push({
+      kind: 'brief',
+      ts,
+      title: 'Lead architecture brief approved',
+      text: stripLongDashes(String(ap.refined_brief || '')).slice(0, 900),
+    });
+    for (const chk of (ap.verification_checks || []).slice(0, 8)) {
+      events.push({
+        kind: 'tool',
+        ts,
+        category: 'test',
+        icon: 'check',
+        title: `Required check: ${stripLongDashes(String(chk)).slice(0, 120)}`,
+        rawTool: 'rubric',
+      });
+    }
+    finalAnswer = stripLongDashes((ap.must_haves || []).join('\n')).slice(0, 2000);
+  } else if (agentId.startsWith('v4_comp_') && state.architect_plan?.angles) {
+    const idx = Number(agentId.replace('v4_comp_', ''));
+    const ang = state.architect_plan.angles[idx];
+    if (ang) {
+      events.push({
+        kind: 'brief',
+        ts,
+        title: `Track explored: ${stripLongDashes(ang.name || '')}`,
+        text: stripLongDashes(ang.strategy || ''),
+      });
+      finalAnswer = stripLongDashes(ang.strategy || '');
+    }
+  } else if (agentId.startsWith('v4_semi_') && Array.isArray(state.semifinalists)) {
+    const idx = Number(agentId.replace('v4_semi_', ''));
+    const sf = state.semifinalists[idx];
+    if (sf) {
+      events.push({
+        kind: 'message',
+        ts,
+        title: `Synthesis ${stripLongDashes(sf.wave_name || `Wave ${idx + 1}`)}`,
+        text: stripLongDashes(sf.summary || ''),
+      });
+      for (const b of (sf.key_breakthroughs || []).slice(0, 8)) {
+        events.push({
+          kind: 'tool',
+          ts,
+          category: 'done',
+          icon: 'sparkles',
+          title: `Breakthrough kept: ${stripLongDashes(String(b)).slice(0, 140)}`,
+          rawTool: 'semi_final',
+        });
+      }
+      finalAnswer = stripLongDashes(sf.solution || sf.summary || '').slice(0, 2500);
+    }
+  } else if (agentId === 'v4_finale' && (state.best_champion || state.champion_v1)) {
+    const ch = state.best_champion || state.champion_v1;
+    events.push({
+      kind: 'message',
+      ts,
+      title: 'Champion synthesis summary',
+      text: stripLongDashes(ch.summary || ''),
+    });
+    for (const chk of (ch.self_checks_run || []).slice(0, 8)) {
+      events.push({
+        kind: 'tool',
+        ts,
+        category: 'test',
+        icon: 'check',
+        title: `Verification run: ${stripLongDashes(String(chk)).slice(0, 150)}`,
+        rawTool: 'self_check',
+      });
+    }
+    finalAnswer = stripLongDashes(ch.deliverable || ch.summary || '').slice(0, 3000);
+  } else if (agentId.startsWith('v4_judge_') && Array.isArray(state.best_verdicts)) {
+    const idx = Number(agentId.replace('v4_judge_', ''));
+    const v = state.best_verdicts[idx];
+    if (v) {
+      events.push({
+        kind: 'message',
+        ts,
+        title: `Verdict: ${v.score}/100`,
+        text: stripLongDashes(v.verdict_summary || v.verdict || v.evidence || ''),
+      });
+      for (const b of (v.blocking_issues || []).slice(0, 10)) {
+        events.push({
+          kind: 'tool_error',
+          ts,
+          title: 'Blocking issue raised by judge',
+          text: stripLongDashes(String(b)),
+        });
+      }
+      finalAnswer = stripLongDashes(v.evidence || v.verdict_summary || v.verdict || '').slice(0, 2500);
+    }
+  }
+
+  return {
+    exists: events.length > 0,
+    source: 'arena_state_fallback',
+    convId: agentId,
+    stepCount: events.length,
+    events,
+    finalAnswer,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// REAL-TIME INTERACTIVE DEMO SIMULATOR (PLAYABLE IN UI & PLAYWRIGHT QA)
+// ---------------------------------------------------------------------------
+export function buildDemoRunSnapshot(stepOverride = null) {
+  const nowSec = stepOverride != null ? Number(stepOverride) : Math.floor(Date.now() / 1000) % 48;
+  const phaseIdx = nowSec < 12 ? 1 : nowSec < 24 ? 2 : nowSec < 36 ? 3 : 4;
+  const elapsed = 38 + nowSec * 3;
+  const pct = phaseIdx === 1 ? 28 : phaseIdx === 2 ? 56 : phaseIdx === 3 ? 78 : 100;
+
+  const stages = buildStageDefinitions(false);
+  const agents = [
+    {
+      id: 'demo_s0',
+      stage_id: 's0_init',
+      role: 'Studio & RAM Router',
+      model: 'Python (0 tokens)',
+      studio_id: 'apps_web_ui',
+      status: 'done',
+      duration_s: 0.1,
+      step_count: 1,
+      detail_fr: 'Apps & UI + Code · Free RAM 7.4 GB',
+      summary_fr: '44 relevant skills selected (-82% noise) · Git checkpoint ready',
+    },
+    {
+      id: 'demo_dir',
+      stage_id: 's1_director',
+      role: 'Creative Director (Reframe + Sharpen)',
+      model: 'Gemini 4 Flagship',
+      studio_id: 'apps_web_ui',
+      status: 'done',
+      duration_s: 24.3,
+      step_count: 6,
+      detail_fr: 'Sharpens brief and defines 3 competing tracks',
+      summary_fr: 'Sharpened brief, 6 objective verification checks, 3 distinct tracks',
+    },
+    {
+      id: 'demo_grd',
+      stage_id: 's1_director',
+      role: 'Grounding · Mobbin & 60fps',
+      model: 'flash',
+      studio_id: 'apps_web_ui',
+      status: 'done',
+      duration_s: 16.8,
+      step_count: 5,
+      detail_fr: 'Searching real UI references on Mobbin and 60fps spring curves',
+      summary_fr: '3 Linear/Apple reference screens from Mobbin + 333 ms 60fps spring',
+    },
+    {
+      id: 'demo_c1',
+      stage_id: 's2_tournoi',
+      role: 'V1 · Monochrome Linear Architecture',
+      model: 'Gemini 4 Flagship',
+      studio_id: 'apps_web_ui',
+      status: 'done',
+      duration_s: 39.2,
+      step_count: 9,
+      detail_fr: 'High-density 1px hairline grid and tabular numerals',
+      summary_fr: 'Responsive 4-column layout + complete WCAG keyboard navigation',
+    },
+    {
+      id: 'demo_c2',
+      stage_id: 's2_tournoi',
+      role: 'V1 · 60fps Motion & Springs',
+      model: 'Gemini 4 Flagship',
+      studio_id: 'apps_web_ui',
+      status: phaseIdx === 1 ? 'running' : 'done',
+      duration_s: phaseIdx === 1 ? null : 42.6,
+      step_count: phaseIdx === 1 ? 4 : 8,
+      live_action_fr: phaseIdx === 1 ? 'Fetching measured 60fps spring curves' : undefined,
+      detail_fr: 'Composite-only W3C linear() spring transitions',
+      summary_fr: '60fps sliding tab indicator + prefers-reduced-motion fallback',
+    },
+    {
+      id: 'demo_c3',
+      stage_id: 's2_tournoi',
+      role: 'V1 · Clarity & Copy Craft',
+      model: 'Gemini 4 Flagship',
+      studio_id: 'apps_web_ui',
+      status: 'done',
+      duration_s: 35.1,
+      step_count: 7,
+      detail_fr: 'Crisp Apple/Swarm copy and contextual tooltips',
+      summary_fr: 'Concise native labels and full hover tooltips on truncated items',
+    },
+    {
+      id: 'demo_synth',
+      stage_id: 's3_fusion_ab',
+      role: 'Lead Synthesizer (Champion v1)',
+      model: 'Gemini 4 Flagship',
+      studio_id: 'apps_web_ui',
+      status: phaseIdx === 1 ? 'pending' : phaseIdx === 2 ? 'running' : 'done',
+      duration_s: phaseIdx >= 3 ? 51.4 : null,
+      step_count: phaseIdx >= 3 ? 14 : phaseIdx === 2 ? 7 : 0,
+      live_action_fr: phaseIdx === 2 ? 'Capturing silent screenshot for visual QA (420px and 1440px)' : undefined,
+      detail_fr: 'Fuses top breakthroughs across tracks and renders A/B variants silently',
+      summary_fr: 'Champion v1 assembled cleanly + 2 headless visual A/B captures rendered',
+    },
+    {
+      id: 'demo_ab',
+      stage_id: 's3_fusion_ab',
+      role: 'Visual A/B Selector (Real Pixels)',
+      model: 'Gemini 4 Flagship',
+      studio_id: 'apps_web_ui',
+      status: phaseIdx <= 2 ? 'pending' : 'done',
+      duration_s: phaseIdx >= 3 ? 14.2 : null,
+      step_count: phaseIdx >= 3 ? 3 : 0,
+      detail_fr: 'Compares 2 rendered PNG visual variants on real pixels',
+      summary_fr: 'Variant A (Apple & Swarm clarity) selected for 420px legibility and crisp contrast',
+    },
+    {
+      id: 'demo_j1',
+      stage_id: 's4_jury_vision',
+      role: 'R2 · Technical & Proof Judge',
+      model: 'Gemini 4 Flagship',
+      studio_id: 'code_strategy',
+      status: phaseIdx < 3 ? 'pending' : phaseIdx === 3 ? 'running' : 'done',
+      duration_s: phaseIdx === 4 ? 22.1 : null,
+      step_count: phaseIdx === 4 ? 8 : phaseIdx === 3 ? 5 : 0,
+      live_action_fr: phaseIdx === 3 ? 'Running automated test suite and verifying zero console errors' : undefined,
+      detail_fr: 'Tests exit 0, zero leaked secrets, zero long dashes on disk',
+      summary_fr: '96/100: all automated tests passing, 0 console errors, 0 long dashes',
+    },
+    {
+      id: 'demo_j2',
+      stage_id: 's4_jury_vision',
+      role: "R2 · World Benchmark & Devil's Advocate",
+      model: 'Gemini 4 Flagship',
+      studio_id: 'apps_web_ui',
+      status: phaseIdx < 3 ? 'pending' : phaseIdx === 3 ? 'running' : 'done',
+      duration_s: phaseIdx === 4 ? 26.8 : null,
+      step_count: phaseIdx === 4 ? 6 : phaseIdx === 3 ? 3 : 0,
+      live_action_fr: phaseIdx === 3 ? 'Inspecting 420px and 1440px captures against Apple / Linear bar' : undefined,
+      detail_fr: 'Benchmarks against Apple / Linear and hunts down any visual defect',
+      summary_fr: '94/100: studio-grade polish confirmed after Round 1 refinements',
+    },
+  ];
+
+  const demoArtifacts = [];
+
+  const verdictsR1 = [
+    {
+      judge: 'R1 · Technical & Proof Judge',
+      score: 80,
+      score_engineering: 90,
+      score_design: 82,
+      score_polish: 78,
+      score_before_cap: 91,
+      concrete_proof_verified: true,
+      world_benchmark_passed: true,
+      caps_applied: ['visual_proof_cap_80'],
+      anti_patterns_triggered: [],
+      blocking_issues: ['Automatic 80/100 cap applied: narrow 420px capture missing in Round 1.'],
+      verdict_summary: 'Automated tests pass, but the 420px side-pane capture must be verified before approval.',
+      strengths: ['Full unit test suite passing with exit 0', 'Zero hardcoded paths or long dashes'],
+      verdict: 'REVISE: tests pass, provide 420px side-pane capture before approval.',
+    },
+    {
+      judge: "R1 · World Benchmark & Devil's Advocate",
+      score: 75,
+      score_engineering: 86,
+      score_design: 76,
+      score_polish: 74,
+      score_before_cap: 88,
+      concrete_proof_verified: true,
+      world_benchmark_passed: false,
+      caps_applied: ['benchmark_cap_80', 'anti_pattern_cap_75'],
+      anti_patterns_triggered: ['Secondary label contrast slightly below 4.5:1 at 420px.'],
+      blocking_issues: ['Raise secondary label contrast to >= 4.5:1 and verify 420px capture.'],
+      verdict_summary: '75/100 cap triggered to tighten secondary contrast and narrow-pane clarity.',
+      strengths: ['Clean monochrome hierarchy', 'Zero horizontal overflow at 1440px'],
+      verdict: 'REVISE: raise secondary contrast at 420px and supply proof capture.',
+    },
+  ];
+
+  const verdictsR2 = [
+    {
+      judge: 'R2 · Technical & Proof Judge',
+      score: 96,
+      score_engineering: 97,
+      score_design: 94,
+      score_polish: 96,
+      concrete_proof_verified: true,
+      world_benchmark_passed: true,
+      caps_applied: [],
+      anti_patterns_triggered: [],
+      blocking_issues: [],
+      verdict_summary: 'All automated tests pass with zero console errors, zero long dashes, and verified captures at 420px and 1440px.',
+      strengths: ['100% test pass with exit 0', 'Zero console or network errors across viewports', 'Portable zero-hardcoded paths verified'],
+      verdict: 'APPROVE: all tests passing, 0 console errors, 0 long dashes, 420px and 1440px captures verified.',
+    },
+    {
+      judge: "R2 · World Benchmark & Devil's Advocate",
+      score: 94,
+      score_engineering: 95,
+      score_design: 95,
+      score_polish: 93,
+      concrete_proof_verified: true,
+      world_benchmark_passed: true,
+      caps_applied: [],
+      anti_patterns_triggered: [],
+      blocking_issues: [],
+      verdict_summary: 'WCAG AA contrast verified, crisp 60fps spring motion, and native Apple and Swarm polish.',
+      strengths: ['Native monochrome hierarchy across 300px, 420px, and 1440px', 'Zero horizontal overflow in light and dark themes', 'Real multi-pillar Jury telemetry'],
+      verdict: 'APPROVE: WCAG AA contrast validated, 60fps springs smooth, native Apple / Linear craft.',
+    },
+  ];
+
+  const headlines = {
+    1: 'Parallel tracks: fetching measured 60fps spring curves',
+    2: 'Synthesis: capturing silent 420px and 1440px visual A/B proofs',
+    3: 'Jury active: running automated tests and inspecting rendered captures',
+    4: 'World-class validation reached: 94/100 min (95/100 avg), 0 blockers, champion kept.',
+  };
+
+  const demoExpLog =
+    phaseIdx === 4
+      ? [
+          { round: 1, decision: 'KEEP', git_action: 'checkpoint:a91c4e02', min_score: 75, avg_score: 77.5, blocking_issues: 2, visual_artifacts_verified: 1, disk_long_dashes: 0 },
+          { round: 2, decision: 'KEEP', git_action: 'checkpoint:f48d2b19', min_score: 94, avg_score: 95.0, blocking_issues: 0, visual_artifacts_verified: 2, disk_long_dashes: 0 },
+        ]
+      : [
+          { round: 1, decision: 'KEEP', git_action: 'checkpoint:a91c4e02', min_score: 75, avg_score: 77.5, blocking_issues: 2, visual_artifacts_verified: 1, disk_long_dashes: 0 },
+        ];
+
+  for (const ag of agents) {
+    const isJuryOrSynth = ag.stage_id === 's4_jury_vision' || ag.stage_id === 's3_fusion_ab';
+    ag.exchange_count = (ag.status === 'done' ? 2 : 1) + (isJuryOrSynth && demoExpLog.length >= 2 ? 1 : 0);
+  }
+  const demoRawTask =
+    '[LIVE DEMO] FoxSwarm live monitor with real-time progress, visual A/B comparison, and silent QA';
+  const { goal_card: demoGoalCard, tasks: demoTasks } = buildTournamentGoalAndTasks(
+    demoRawTask,
+    agents,
+    ['apps_web_ui', 'code_strategy'],
+    93,
+    demoExpLog
+  );
+
+  const demoBaseMs = Date.now() - elapsed * 1000;
+  const demoTs = (offsetSec) => new Date(demoBaseMs + offsetSec * 1000).toISOString();
+  const demoBoardRaw = [
+    {
+      ts: demoTs(2),
+      author_id: 'demo_s0',
+      author_role: 'Studio & RAM Router',
+      author_conversation_id: null,
+      author_status: 'done',
+      kind: 'update',
+      mentions: ['@orchestrator'],
+      body_fr: 'Detected Apps & UI and Code studios, filtered 44 relevant skills, and prepared Git checkpoint.',
+    },
+    {
+      ts: demoTs(12),
+      author_id: 'demo_dir',
+      author_role: 'Creative Director (Reframe + Sharpen)',
+      author_conversation_id: null,
+      author_status: 'done',
+      kind: 'brief',
+      mentions: ['@grounding', '@tracks'],
+      body_fr: 'Sharpened brief: monochrome Apple and Swarm UI, 6 objective checks, and 3 parallel tracks.',
+    },
+    {
+      ts: demoTs(24),
+      author_id: 'demo_grd',
+      author_role: 'Grounding · Mobbin & 60fps',
+      author_conversation_id: null,
+      author_status: 'done',
+      kind: 'handoff',
+      mentions: ['@tracks', '@champion'],
+      body_fr: 'Extracted 3 Linear and Apple reference screens on Mobbin with a measured 333 ms 60fps spring.',
+    },
+    {
+      ts: demoTs(36),
+      author_id: 'demo_c1',
+      author_role: 'V1 · Monochrome Linear Architecture',
+      author_conversation_id: null,
+      author_status: 'done',
+      kind: 'handoff',
+      mentions: ['@champion'],
+      body_fr: 'Delivered 1px hairline monochrome layout and complete keyboard navigation for synthesis.',
+    },
+    {
+      ts: demoTs(42),
+      author_id: 'demo_c3',
+      author_role: 'V1 · Clarity & Copy Craft',
+      author_conversation_id: null,
+      author_status: 'done',
+      kind: 'handoff',
+      mentions: ['@champion'],
+      body_fr: 'Crisp native English copy and hover tooltips ready for integration into Champion.',
+    },
+    {
+      ts: demoTs(48),
+      author_id: 'demo_c2',
+      author_role: 'V1 · 60fps Motion & Springs',
+      author_conversation_id: null,
+      author_status: phaseIdx === 1 ? 'running' : 'done',
+      kind: phaseIdx === 1 ? 'update' : 'handoff',
+      mentions: phaseIdx === 1 ? ['@orchestrator'] : ['@champion'],
+      body_fr:
+        phaseIdx === 1
+          ? 'Tuning 60fps spring curves and verifying prefers-reduced-motion fallback.'
+          : '60fps spring transitions finalized and handed off for Champion synthesis.',
+    },
+  ];
+  if (phaseIdx >= 2) {
+    demoBoardRaw.push({
+      ts: demoTs(64),
+      author_id: 'demo_synth',
+      author_role: 'Lead Synthesizer (Champion v1)',
+      author_conversation_id: null,
+      author_status: phaseIdx === 2 ? 'running' : 'done',
+      kind: phaseIdx === 2 ? 'update' : 'handoff',
+      mentions: phaseIdx === 2 ? ['@orchestrator'] : ['@visual', '@jury'],
+      body_fr:
+        phaseIdx === 2
+          ? 'Assembling Champion v1 and rendering silent 420px and 1440px captures.'
+          : 'Champion v1 assembled with 2 visual A/B variants rendered headlessly.',
+    });
+  }
+  if (phaseIdx >= 3) {
+    demoBoardRaw.push(
+      {
+        ts: demoTs(82),
+        author_id: 'demo_ab',
+        author_role: 'Visual A/B Selector (Real Pixels)',
+        author_conversation_id: null,
+        author_status: 'done',
+        kind: 'handoff',
+        mentions: ['@champion', '@jury'],
+        body_fr: 'Variant A (Apple & Swarm clarity) selected on real pixels for 420px legibility.',
+      },
+      {
+        ts: demoTs(96),
+        author_id: 'demo_j1',
+        author_role: 'R1 · Technical & Proof Judge',
+        author_conversation_id: null,
+        author_status: phaseIdx === 3 ? 'running' : 'done',
+        kind: phaseIdx === 3 ? 'update' : 'verdict',
+        mentions: ['@champion', '@orchestrator'],
+        body_fr:
+          phaseIdx === 3
+            ? 'Running automated tests and confirming zero console errors across captures.'
+            : 'Round 1 · 80/100: tests pass, 420px side-pane capture requested before approval.',
+      },
+      {
+        ts: demoTs(102),
+        author_id: 'demo_j2',
+        author_role: "R1 · World Benchmark & Devil's Advocate",
+        author_conversation_id: null,
+        author_status: phaseIdx === 3 ? 'running' : 'done',
+        kind: phaseIdx === 3 ? 'update' : 'verdict',
+        mentions: ['@champion', '@orchestrator'],
+        body_fr:
+          phaseIdx === 3
+            ? 'Inspecting 420px and 1440px captures against the Apple / Linear standard.'
+            : 'Round 1 · 75/100: raise secondary contrast at 420px before final approval.',
+      }
+    );
+  }
+  if (phaseIdx === 4) {
+    demoBoardRaw.push(
+      {
+        ts: demoTs(128),
+        author_id: 'demo_j1',
+        author_role: 'R2 · Technical & Proof Judge',
+        author_conversation_id: null,
+        author_status: 'done',
+        kind: 'verdict',
+        mentions: ['@orchestrator'],
+        body_fr: 'Round 2 · 96/100: all tests pass, 0 console errors, 0 long dashes, captures verified.',
+      },
+      {
+        ts: demoTs(134),
+        author_id: 'demo_j2',
+        author_role: "R2 · World Benchmark & Devil's Advocate",
+        author_conversation_id: null,
+        author_status: 'done',
+        kind: 'verdict',
+        mentions: ['@all'],
+        body_fr: 'Round 2 · 94/100: WCAG AA contrast verified, Apple / Linear polish confirmed, champion kept.',
+      }
+    );
+  }
+  const demoBoardPosts = finalizeBoardPosts(demoBoardRaw);
+
+  return {
+    run_id: 'demo_live_studio',
+    is_demo: true,
+    is_legacy_v4: false,
+    engine_version: '5.8-foxswarm-live',
+    status: phaseIdx === 4 ? 'done' : 'running',
+    raw_task: demoRawTask,
+    goal_card: demoGoalCard,
+    tasks: demoTasks,
+    board_posts: demoBoardPosts,
+    profile: 'studio',
+    active_studios: ['apps_web_ui', 'code_strategy'],
+    active_studio_names: ['Apps & Web/Mobile UI', 'Code, Security & Strategy'],
+    is_hybrid: true,
+    free_ram_gb: 7.42,
+    git_enabled: true,
+    require_visual_proof: true,
+    visual_ab_enabled: true,
+    target_score: 93,
+    max_rounds: 2,
+    live_bar: {
+      headline_fr: headlines[phaseIdx],
+      progress_pct: pct,
+      active_agents_count: agents.filter((a) => a.status === 'running').length,
+      total_agents_count: agents.length,
+      started_at: new Date(Date.now() - elapsed * 1000).toISOString(),
+      elapsed_s: elapsed,
+      wave: { wave_idx: 1, total_waves: 1, completed: phaseIdx === 1 ? 2 : 3, total: 3, succeeded: phaseIdx === 1 ? 2 : 3, failed: 0 },
+    },
+    stages,
+    agents,
+    phase_timings: computePhaseTimings(agents),
+    verdicts: phaseIdx === 4 ? verdictsR2 : verdictsR1,
+    experiment_log: demoExpLog,
+    current_run_rounds: demoExpLog.length,
+    preflight: {
+      files_checked_count: 6,
+      disk_long_dashes: { found: false, total_count: 0, files: [] },
+      visual_artifacts: { required: true, verified: demoArtifacts.map((a) => a.path), missing: [] },
+      static_checks: { json_errors: [], py_syntax_errors: [], ruff_issues: [], secret_hits: [] },
+      git_diff_stat: ' 4 files changed, 184 insertions(+), 22 deletions(-)',
+    },
+    ab_decision:
+      phaseIdx >= 3
+        ? {
+            winner_label: 'A (Apple & Swarm Clarity)',
+            visual_rationale_fr: 'Crisp contrast and immediate legibility at both 420px side-pane and 1440px full-screen widths.',
+            borrow_from_other_variant: ['Right-aligned pillar bars in the Jury quality card', 'Subtle live indicator transition on the status pill'],
+          }
+        : null,
+    artifacts: demoArtifacts,
+    skills_used: ['apple-design', 'better-ui', 'better-accessibility', 'hallmark', 'verification-before-completion'],
+    mcp_servers_used: ['mobbin', 'library', 'playwright', 'context7'],
+    best_min_score: phaseIdx === 4 ? 94 : 75,
+    best_avg_score: phaseIdx === 4 ? 95.0 : 77.5,
+    current_run_jury_done: phaseIdx === 4,
+    hide_overview_score: phaseIdx !== 4,
+    previous_jury_runs: [],
+    live_events_tail: [],
+    etag: `demo_${phaseIdx}_${Math.floor(nowSec / 3)}_${demoBoardPosts.length}_${phaseIdx === 4 ? 1 : 0}_0`,
+  };
+}
+
+export function getDemoAgentChat(agentId) {
+  const chats = {
+    demo_dir: [
+      { kind: 'thinking', ts: '16:28:01', title: 'Internal reasoning', text: 'Analyzing the raw brief, applying Sharpen questions, and defining 3 complementary tracks without scope bloat.' },
+      { kind: 'tool', ts: '16:28:04', category: 'skill', icon: 'book', title: 'Reading apple-design skill playbook', rawTool: 'read_file', detail: 'skills/apple-design/SKILL.md' },
+      { kind: 'tool', ts: '16:28:09', category: 'skill', icon: 'book', title: 'Reading better-ui skill playbook', rawTool: 'read_file', detail: 'skills/better-ui/SKILL.md' },
+      { kind: 'tool', ts: '16:28:18', category: 'done', icon: 'check-circle', title: 'Submitting final structured deliverable', rawTool: 'finish', detail: '3 tracks + 6 objective verification checks' },
+    ],
+    demo_grd: [
+      { kind: 'tool', ts: '16:28:02', category: 'design', icon: 'layout', title: 'Searching real UI references on Mobbin', rawTool: 'search_screens', detail: 'Linear, Raycast, Apple dark dashboards' },
+      { kind: 'tool', ts: '16:28:08', category: 'motion', icon: 'activity', title: 'Fetching measured 60fps spring curves', rawTool: '60fps_get_motion_code', detail: 'dropset-subscription-tabs (333 ms linear() spring)' },
+      { kind: 'tool', ts: '16:28:15', category: 'done', icon: 'check-circle', title: 'Submitting final structured deliverable', rawTool: 'finish', detail: '3 reference screens + spring tokens' },
+    ],
+    demo_synth: [
+      { kind: 'tool', ts: '16:29:10', category: 'code', icon: 'edit', title: 'Updating foxswarm.html', rawTool: 'write_file', detail: 'Monochrome shell + 4 tabs' },
+      { kind: 'tool', ts: '16:29:28', category: 'visual', icon: 'globe', title: 'Opening page in headless browser', rawTool: 'browser_navigate', detail: 'Playwright --headless --isolated' },
+      { kind: 'tool', ts: '16:29:35', category: 'visual', icon: 'camera', title: 'Capturing silent screenshot for visual QA', rawTool: 'browser_take_screenshot', detail: '420x900 and 1440x900' },
+      { kind: 'tool', ts: '16:29:40', category: 'visual', icon: 'eye', title: 'Inspecting screenshot (420px and 1440px)', rawTool: 'read_file', detail: 'Checking alignment and contrast' },
+    ],
+    demo_j1: [
+      { kind: 'tool', ts: '16:30:02', category: 'test', icon: 'check', title: 'Running automated test suite', rawTool: 'run_command', detail: 'All tests passed (exit 0)' },
+      { kind: 'tool', ts: '16:30:10', category: 'audit', icon: 'shield', title: 'Checking console and network logs for errors', rawTool: 'browser_console_messages', detail: '0 errors, 0 warnings' },
+      { kind: 'message', ts: '16:30:18', title: 'Technical & Proof Judge Verdict', text: 'Score 96/100: all automated proofs verified with exit 0, 0 long dashes, and 0 secret leaks.' },
+    ],
+    demo_j2: [
+      { kind: 'tool', ts: '16:30:04', category: 'visual', icon: 'eye', title: 'Inspecting screenshot (1440px)', rawTool: 'read_file', detail: 'overview_1440_dark.png' },
+      { kind: 'tool', ts: '16:30:11', category: 'visual', icon: 'eye', title: 'Inspecting screenshot (420px)', rawTool: 'read_file', detail: 'overview_420_dark.png' },
+      { kind: 'message', ts: '16:30:22', title: "World Benchmark & Devil's Advocate Verdict", text: 'Score 94/100: clean typography, native Apple / Linear craft, WCAG AA contrast verified in Round 2.' },
+    ],
+  };
+  return {
+    exists: true,
+    source: 'demo_simulator',
+    convId: agentId,
+    stepCount: (chats[agentId] || chats.demo_synth).length,
+    events: chats[agentId] || chats.demo_synth,
+    finalAnswer: 'Sample agent log translated cleanly from transcript.jsonl.',
+  };
+}
+
+export function readSafeArtifact(runId, artifactId) {
+  const snap = getRunSnapshot(runId);
+  if (!snap) return null;
+  const art = (snap.artifacts || []).find((a) => a.id === artifactId);
+  if (!art || !art.path || !existsSync(art.path)) return null;
+  const ext = extname(art.path).toLowerCase();
+  if (!IMAGE_EXTS.has(ext)) return null;
+  try {
+    const st = statSync(art.path);
+    if (st.size > 8 * 1024 * 1024) return null;
+    const buf = readFileSync(art.path);
+    const mime = MIME_BY_EXT[ext] || 'application/octet-stream';
+    return {
+      id: art.id,
+      label: art.label,
+      filename: art.filename,
+      mime,
+      buffer: buf,
+      dataUri: `data:${mime};base64,${buf.toString('base64')}`,
+    };
+  } catch {
+    return null;
+  }
+}

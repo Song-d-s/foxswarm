@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "FoxSwarm",
+  "description": "Live multi-agent monitor for FoxSwarm runs: agent roster with direct chat links, interactive Steps/Network graph, and structured Jury verdicts.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "FoxSwarm",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "FoxSwarm"
+      }
+    ]
+  }
+}

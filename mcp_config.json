@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "foxswarm": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp/foxswarm_app_server.mjs"]
+    }
+  }
+}

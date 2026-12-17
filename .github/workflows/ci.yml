@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python -m pip install --quiet pyyaml pillow
+
+      - name: Install Node dependencies
+        run: npm install
+
+      - name: Run Node.js backend & UI invariant tests
+        run: node --test tests/backend_core.test.mjs
+
+      - name: Run Python orchestrator & Jury test suite
+        run: python skills/foxswarm/scripts/test_foxswarm.py
+
+      - name: Static portability & dash hygiene check
+        run: |
+          python - << 'EOF'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "node_modules", "__pycache__"}
+          exts = {".js", ".mjs", ".py", ".json", ".md", ".html", ".css", ".yml", ".yaml"}
+          path_re = re.compile(r"(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|/Users/(?!dev\b)[A-Za-z0-9._-]+)")
+          errors = []
+          for p in sorted(root.rglob("*")):
+              if any(part in skip_dirs for part in p.parts) or not p.is_file() or p.suffix.lower() not in exts:
+                  continue
+              rel = p.relative_to(root).as_posix()
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              if "\u2014" in txt or "\u2013" in txt:
+                  errors.append(f"Long dash found in {rel}")
+              if not rel.startswith(("tests/", ".github/")) and not rel.endswith("test_foxswarm.py"):
+                  if path_re.search(txt):
+                      errors.append(f"Hardcoded user path found in {rel}")
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          print("Hygiene check passed: 0 long dashes, 0 personal paths.")
+          EOF

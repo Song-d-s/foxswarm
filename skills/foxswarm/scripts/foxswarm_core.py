@@ -1,0 +1,5355 @@
+"""
+Pure-Python standard-library core engine for FoxSwarm v1.0 ("Adaptive Multi-Agent Swarm + Jury").
+
+Loaded deterministically by `foxswarm_workflow.py` via `importlib.util.spec_from_file_location`
+and directly importable by automated test suites (zero top-level await, zero third-party deps).
+
+Provides:
+- Studio profile loading, schema validation, accent-safe multi-studio auto-detection & blending
+- Universal dynamic skill & MCP auto-discovery (global + plugins + project-local)
+- Deterministic 0-token local preflight probes (real disk long-dash scan, visual artifact check,
+  Playwright web probe, FFmpeg media probe, git diff stat, JSON/Python syntax, ruff lint, secret guard)
+- Dual code-enforced score caps (80/100 missing proof/visual/benchmark, 75/100 critical anti-pattern)
+- Swarm-grade Markdown brief formatters (zero raw JSON walls, clean trailing tracking tag)
+- Unconstrained parallel launch with balanced 8-10 intermediate group synthesis
+- Domain-tagged persistent memory with portable ~/.gemini/foxswarm storage
+- Hardened non-destructive Git + non-Git automatic backup rollback & crash-safe checkpointing
+"""
+
+import ast
+import ctypes
+import datetime
+import difflib
+import fnmatch
+import importlib.util
+import json
+import os
+import pathlib
+import posixpath
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+
+# ---------------------------------------------------------------------------
+# PORTABLE CROSS-PLATFORM PATH AUTO-DISCOVERY (ZERO HARDCODED USER PATHS)
+# ---------------------------------------------------------------------------
+_HOME_DIR = os.path.expanduser("~")
+_GEMINI_DIR = os.path.join(_HOME_DIR, ".gemini")
+ARENA_ROOT = os.environ.get("FOXSWARM_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STUDIO_PROFILES_PATH = os.path.join(ARENA_ROOT, "studios", "studio_profiles.json")
+
+
+def _discover_skills_root():
+    env_root = os.environ.get("FOXSWARM_SKILLS_ROOT")
+    if env_root and os.path.isdir(env_root):
+        return env_root
+    default_cfg = os.path.join(_GEMINI_DIR, "config", "skills")
+    if os.path.isdir(default_cfg):
+        return default_cfg
+    parent_dir = os.path.dirname(ARENA_ROOT)
+    if os.path.isdir(parent_dir) and os.path.basename(parent_dir).lower() == "skills":
+        return parent_dir
+    return parent_dir
+
+
+SKILLS_ROOT = _discover_skills_root()
+
+
+def _discover_skills_index():
+    env_idx = os.environ.get("FOXSWARM_SKILLS_INDEX")
+    if env_idx and os.path.isfile(env_idx):
+        return env_idx
+    sibling = os.path.join(os.path.dirname(SKILLS_ROOT), "skills_index.md")
+    if os.path.isfile(sibling):
+        return sibling
+    return ""
+
+
+SKILLS_INDEX_PATH = _discover_skills_index()
+GATEWAY_REGISTRY_PATH = os.environ.get("FOXSWARM_MCP_REGISTRY") or os.path.join(
+    _GEMINI_DIR, "mcp-servers", "mcp-lazy-gateway", "data", "registry.json"
+)
+PLUGINS_DIR_PATH = os.environ.get("FOXSWARM_PLUGINS_DIR") or os.path.join(_GEMINI_DIR, "config", "plugins")
+FOXSWARM_DATA_DIR = os.environ.get("FOXSWARM_DATA_DIR") or os.path.join(_GEMINI_DIR, "foxswarm")
+MEMORY_FILE_PATH = os.environ.get("FOXSWARM_MEMORY_FILE") or os.path.join(
+    FOXSWARM_DATA_DIR, "memory", "lessons_learned.md"
+)
+RUNS_DIR_PATH = os.environ.get("FOXSWARM_RUNS_DIR") or os.path.join(FOXSWARM_DATA_DIR, "runs")
+BRAIN_DIR_PATH = os.environ.get("FOXSWARM_BRAIN_DIR") or os.path.join(_GEMINI_DIR, "antigravity", "brain")
+
+READ_ONLY_LOCAL_STAGES = frozenset({"stage_2_semi"})
+ALLOWED_AGENT_TYPES = frozenset({"self", "research"})
+_CONV_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$")
+
+VISUAL_STUDIO_IDS = frozenset({
+    "apps_web_ui",
+    "video_motion",
+    "3d_webgl",
+    "games",
+    "ai_visuals_brand",
+})
+
+VISUAL_ARTIFACT_EXTS = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".svg",
+    ".gif",
+    ".mp4",
+    ".mov",
+    ".pdf",
+})
+
+TEXT_SCAN_EXTS = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".json", ".md", ".html", ".css", ".scss", ".gd", ".gdshader",
+    ".txt", ".yml", ".yaml", ".ps1", ".sql", ".swift", ".kt", ".vue", ".svelte",
+})
+
+SECRET_LEAK_PATTERNS = (
+    ("21st_key", re.compile(r"21st_sk_[A-Za-z0-9_-]{12,}")),
+    ("figma_token", re.compile(r"figd_[A-Za-z0-9_-]{16,}")),
+    ("supabase_token", re.compile(r"sbp_[A-Za-z0-9]{20,}")),
+    ("anthropic_key", re.compile(r"sk-ant-[A-Za-z0-9_-]{16,}")),
+    ("github_token", re.compile(r"gh[po]_[A-Za-z0-9]{20,}")),
+    ("google_api_key", re.compile(r"AIzaSy[A-Za-z0-9_-]{20,}")),
+    ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+)
+
+NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+REQUIRED_STUDIO_IDS = (
+    "video_motion",
+    "3d_webgl",
+    "games",
+    "apps_web_ui",
+    "ai_visuals_brand",
+    "code_strategy",
+    "general",
+)
+
+REQUIRED_STUDIO_FIELDS = (
+    "id",
+    "display_name",
+    "memory_tag",
+    "local_ram_profile",
+    "render_concurrency",
+    "priority_weight",
+    "benchmark_targets",
+    "detection_keywords",
+    "workspace_signals",
+    "mandatory_local_skills",
+    "situational_local_skills",
+    "mandatory_mcp_servers",
+    "billing_and_tool_rules",
+    "pre_creation_grounding",
+    "hard_quality_gates",
+    "world_benchmark_rubric",
+    "anti_patterns_instant_reject",
+)
+
+SKIP_SCAN_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    "dist",
+    "build",
+    "out",
+    ".turbo",
+    ".cache",
+}
+
+_REPO_SKIP_DIRS = SKIP_SCAN_DIRS | {
+    ".idea",
+    ".vscode",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "target",
+    "bin",
+    "obj",
+    "coverage",
+    ".godot",
+    ".nuxt",
+    ".svelte-kit",
+    "vendor",
+    "Pods",
+    "runs",
+}
+
+_SOURCE_LANG_MAP = {
+    ".py": "Python",
+    ".ts": "TypeScript",
+    ".tsx": "TypeScript",
+    ".js": "JavaScript",
+    ".jsx": "JavaScript",
+    ".mjs": "JavaScript",
+    ".cjs": "JavaScript",
+    ".go": "Go",
+    ".rs": "Rust",
+    ".java": "Java",
+    ".kt": "Kotlin",
+    ".swift": "Swift",
+    ".cs": "C#",
+    ".c": "C/C++",
+    ".h": "C/C++",
+    ".cpp": "C/C++",
+    ".cc": "C/C++",
+    ".hpp": "C/C++",
+    ".gd": "GDScript",
+    ".gdshader": "GDScript",
+    ".vue": "Vue",
+    ".svelte": "Svelte",
+    ".html": "HTML",
+    ".htm": "HTML",
+    ".css": "CSS",
+    ".scss": "CSS",
+    ".less": "CSS",
+    ".sql": "SQL",
+    ".sh": "Shell",
+    ".ps1": "Shell",
+    ".rb": "Ruby",
+    ".php": "PHP",
+    ".glsl": "Shader",
+    ".wgsl": "Shader",
+    ".scad": "OpenSCAD",
+}
+
+_ENTRYPOINT_NAMES = frozenset({
+    "main.py",
+    "app.py",
+    "server.py",
+    "manage.py",
+    "index.ts",
+    "index.tsx",
+    "index.js",
+    "main.ts",
+    "main.tsx",
+    "package.json",
+    "pyproject.toml",
+    "Cargo.toml",
+    "go.mod",
+    "project.godot",
+    "Makefile",
+    "Dockerfile",
+    "SKILL.md",
+})
+
+WEB_PROBE_EXTS = frozenset({".html", ".htm"})
+MEDIA_PROBE_EXTS = frozenset({".mp4", ".mov", ".webm", ".mkv", ".wav", ".mp3", ".m4a"})
+
+FAKE_NONE_PREFIXES = (
+    "aucun",
+    "aucune",
+    "none",
+    "n/a",
+    "na",
+    "pas de blocage",
+    "no blocking",
+    "no anti-pattern",
+    "no issues",
+    "rien",
+    "ras",
+    "zero",
+    "0 ",
+)
+
+RAM_RANK = {"light": 0, "medium": 1, "heavy": 2}
+
+
+def resolve_worker_type_name(
+    stage_id,
+    requested_type=None,
+    requires_write=False,
+    requires_network_or_mcp=False,
+    requires_external_artifacts=False,
+):
+    """Return safe run_workflow agent type_name ('self' or 'research')."""
+    needs_full = bool(requires_write or requires_network_or_mcp or requires_external_artifacts)
+    if requested_type is not None:
+        cleaned = str(requested_type).strip().lower()
+        if cleaned not in ALLOWED_AGENT_TYPES:
+            return "self"
+        if cleaned == "research" and needs_full:
+            return "self"
+        return cleaned
+    if needs_full:
+        return "self"
+    sid = str(stage_id or "").strip().lower()
+    return "research" if sid in READ_ONLY_LOCAL_STAGES else "self"
+
+
+def is_unsupported_agent_type_error(exc):
+    """True only when harness rejects type_name kwarg or an unknown agent type."""
+    msg = str(exc or "").lower()
+    if isinstance(exc, TypeError) and "type_name" in msg:
+        return True
+    return any(
+        tok in msg
+        for tok in (
+            "unknown agent type",
+            "unknown type_name",
+            "invalid type_name",
+            "unsupported type_name",
+            "agent type not found",
+        )
+    )
+
+
+_WORKSPACE_SHARE_ERROR_PATTERNS = (
+    "unsupported workspace",
+    "invalid workspace",
+    "unknown workspace",
+    "workspace share",
+    "share workspace",
+    "workspace isolation",
+    "cannot share workspace",
+    "share mode not supported",
+    "failed to create workspace",
+    "failed to create shared workspace",
+    "failed to clone workspace",
+    "failed to branch workspace",
+    "not a git repository",
+    "no git repository",
+    "requires git",
+    "requires a git",
+    "git worktree",
+    "worktree",
+)
+_PARALLEL_EXPLICIT_RE = re.compile(
+    r"\b(?:parallel\s+builders?|batisseurs?\s+paralleles?|mode\s+batisseur)\b", re.I
+)
+_COMPETE_VETO_RE = re.compile(
+    r"\b(?:competing|compare\s+(?:approaches|options|variants)|pistes\s+concurrentes|"
+    r"a/b\s+concepts?|brainstorm|logo\s+concepts?|slogan)\b",
+    re.I,
+)
+_MULTIMODULE_CUE_RE = re.compile(
+    r"(?:\b(?:multi[\s-]?module|monorepo|micro[\s-]?services?)\b"
+    r"|\b(?:disjoint|separate|independent|independants?)\s+(?:modules?|packages?|services?|workstreams?|pillars?|piliers?)\b"
+    r"|\b(?:[3-9]|\d{2})\s+(?:modules?|pillars?|piliers?|packages?|services?|subsystems?|workstreams?)\b"
+    r"|\b(?:backend\s+and\s+frontend|frontend\s+and\s+backend|client\s+and\s+server|api\s+and\s+ui|engine\s+and\s+ui)\b)",
+    re.I,
+)
+_BUILD_VERB_RE = re.compile(
+    r"\b(?:build|implement|develop|refactor|migrate|wire|create|ship|architect|"
+    r"construi\w*|implement\w*|developp\w*|refond\w*|migr\w*|cree\w*)\b",
+    re.I,
+)
+_PURE_CREATIVE_STUDIOS = frozenset({"ai_visuals_brand", "video_motion"})
+
+
+def is_workspace_share_error(exc):
+    """True when harness rejects workspace='share'/'branch' or fails isolated copy creation."""
+    if exc is None:
+        return False
+    msg = str(exc).lower()
+    if not msg:
+        return False
+    if isinstance(exc, TypeError) and "workspace" in msg:
+        return True
+    if "workspace" in msg and any(
+        k in msg for k in ("share", "branch", "unsupported", "invalid", "isolation", "worktree", "clone")
+    ):
+        return True
+    return any(pat in msg for pat in _WORKSPACE_SHARE_ERROR_PATTERNS)
+
+
+def _has_multimodule_build_signal(raw_task, studio_blend):
+    norm = normalize_text(raw_task)
+    if not norm:
+        return False
+    if _PARALLEL_EXPLICIT_RE.search(norm):
+        return True
+    if _COMPETE_VETO_RE.search(norm):
+        return False
+    studios = {str(s).strip().lower() for s in ((studio_blend or {}).get("active_studios") or []) if s}
+    if studios and studios.issubset(_PURE_CREATIVE_STUDIOS):
+        return False
+    return bool(_MULTIMODULE_CUE_RE.search(norm) and _BUILD_VERB_RE.search(norm))
+
+
+def resolve_execution_mode(
+    raw_task,
+    studio_blend,
+    apply_to_workspace,
+    competitors_count,
+    git_enabled=False,
+    requested_mode="auto",
+    director_mode=None,
+    disjoint_scopes=False,
+):
+    """Deterministic Stage 2 planner returning mode, effective_workspace, and reason."""
+    req = str(requested_mode or "auto").strip().lower()
+    if req not in ("auto", "compete", "parallel_builders"):
+        req = "auto"
+    dir_m = str(director_mode or "").strip().lower()
+    if dir_m not in ("compete", "parallel_builders"):
+        dir_m = None
+    try:
+        count = max(1, int(competitors_count))
+    except (TypeError, ValueError):
+        count = 1
+    can_apply = bool(apply_to_workspace)
+    is_git = bool(git_enabled)
+    has_disjoint = bool(disjoint_scopes)
+
+    if req == "compete":
+        mode, reason = "compete", "explicit_compete"
+    elif req == "parallel_builders":
+        mode = "parallel_builders"
+        reason = "explicit_parallel_builders" if is_git else "explicit_parallel_builders_nongit_fallback"
+    elif not can_apply:
+        mode, reason = "compete", "auto_readonly_compete"
+    elif count >= 8:
+        mode = "parallel_builders"
+        reason = "auto_large_squad" if is_git else "auto_large_squad_nongit_fallback"
+    elif dir_m == "parallel_builders":
+        mode = "parallel_builders"
+        reason = "auto_director_parallel_builders" if is_git else "auto_director_parallel_builders_nongit_fallback"
+    elif dir_m == "compete":
+        mode, reason = "compete", "auto_director_compete"
+    elif _has_multimodule_build_signal(raw_task, studio_blend):
+        mode = "parallel_builders"
+        reason = "auto_multimodule_signal" if is_git else "auto_multimodule_signal_nongit_fallback"
+    else:
+        mode, reason = "compete", "auto_default_compete"
+
+    if mode == "parallel_builders" and can_apply and has_disjoint:
+        effective_workspace = "inherit"
+        reason = f"{reason}_direct_disjoint"
+    else:
+        effective_workspace = "share" if (mode == "parallel_builders" and is_git) else "inherit"
+    return {"mode": mode, "effective_workspace": effective_workspace, "reason": reason}
+
+
+def resolve_group_synthesis_threshold(direct_disjoint_write=False):
+    """Return candidate count threshold before spawning Stage 2 intermediate Group Integrators/Synthesizers."""
+    return 18 if direct_disjoint_write else 10
+
+
+# ---------------------------------------------------------------------------
+# TEXT HYGIENE & NORMALIZATION
+# ---------------------------------------------------------------------------
+def strip_long_dashes(text):
+    """Replace forbidden em-dashes and en-dashes with standard short hyphens."""
+    if text is None:
+        return ""
+    return str(text).replace("\u2014", "-").replace("\u2013", "-")
+
+
+def detect_long_dashes(text):
+    """Return count and sample snippets of any em-dash or en-dash in text."""
+    if not text:
+        return {"found": False, "count": 0, "samples": []}
+    s = str(text)
+    matches = [m.start() for m in re.finditer(r"[\u2014\u2013]", s)]
+    samples = []
+    for idx in matches[:3]:
+        start = max(0, idx - 20)
+        end = min(len(s), idx + 21)
+        samples.append(s[start:end].replace("\n", " "))
+    return {"found": len(matches) > 0, "count": len(matches), "samples": samples}
+
+
+def sanitize_payload_dashes(obj):
+    """Recursively strip em-dashes and en-dashes from strings inside nested JSON objects."""
+    if isinstance(obj, str):
+        return strip_long_dashes(obj)
+    if isinstance(obj, list):
+        return [sanitize_payload_dashes(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: sanitize_payload_dashes(v) for k, v in obj.items()}
+    return obj
+
+
+def normalize_text(text):
+    """Accent-folded lowercase string for deterministic keyword matching."""
+    if not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", str(text))
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.lower()
+
+
+def keyword_matches_text(keyword, normalized_text):
+    """Word-boundary match preventing false substring hits (e.g. 'ui' inside 'suite')."""
+    kw = normalize_text(keyword).strip()
+    if not kw or not normalized_text:
+        return False
+    pattern = r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])"
+    return re.search(pattern, normalized_text) is not None
+
+
+def clean_issue_list(items):
+    """Strip empty or fake 'Aucun'/'None' strings and deduplicate while preserving order."""
+    cleaned = []
+    seen = set()
+    for raw in items or []:
+        s = strip_long_dashes(str(raw)).strip()
+        if not s:
+            continue
+        low = normalize_text(s)
+        if low in ("0", "none", "aucun", "aucune", "rien", "ras", "n/a", "na", "null", "false"):
+            continue
+        if any(low.startswith(pref) for pref in FAKE_NONE_PREFIXES):
+            continue
+        key = low
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(s)
+    return cleaned
+
+
+def _dedupe_str_list(items):
+    out = []
+    seen = set()
+    for item in items:
+        s = str(item).strip()
+        if not s:
+            continue
+        key = s.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# STUDIO PROFILES: LOADING, VALIDATION, AUTO-DETECTION & HYBRID BLENDING
+# ---------------------------------------------------------------------------
+def load_studio_profiles(path=STUDIO_PROFILES_PATH):
+    """Load and validate studio_profiles.json deterministically."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Studio profiles file not found: {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    errors = validate_studio_profiles(data)
+    if errors:
+        raise ValueError("Invalid studio_profiles.json: " + "; ".join(errors))
+    return data
+
+
+def validate_studio_profiles(data):
+    """Return a list of schema validation error strings (empty list means valid)."""
+    errors = []
+    if not isinstance(data, dict):
+        return ["Root object must be a dict."]
+    if not data.get("schema_version"):
+        errors.append("Missing schema_version.")
+    studios = data.get("studios")
+    if not isinstance(studios, dict):
+        return ["Missing or invalid 'studios' object."]
+
+    for req_id in REQUIRED_STUDIO_IDS:
+        if req_id not in studios:
+            errors.append(f"Missing required studio profile: {req_id}")
+
+    for sid, profile in studios.items():
+        if not isinstance(profile, dict):
+            errors.append(f"Studio '{sid}' must be a dict.")
+            continue
+        for field in REQUIRED_STUDIO_FIELDS:
+            if field not in profile:
+                errors.append(f"Studio '{sid}' missing required field '{field}'.")
+        if profile.get("id") != sid:
+            errors.append(f"Studio '{sid}' id mismatch: {profile.get('id')!r}.")
+        if profile.get("local_ram_profile") not in RAM_RANK:
+            errors.append(f"Studio '{sid}' invalid local_ram_profile: {profile.get('local_ram_profile')!r}.")
+        dk = profile.get("detection_keywords")
+        if not isinstance(dk, dict) or not isinstance(dk.get("high_weight"), list) or not isinstance(dk.get("standard"), list):
+            errors.append(f"Studio '{sid}' detection_keywords must have 'high_weight' and 'standard' lists.")
+        ws = profile.get("workspace_signals")
+        if not isinstance(ws, dict):
+            errors.append(f"Studio '{sid}' workspace_signals must be a dict.")
+        rubric = profile.get("world_benchmark_rubric")
+        if not isinstance(rubric, dict) or not rubric.get("97_to_100_world_class"):
+            errors.append(f"Studio '{sid}' world_benchmark_rubric missing '97_to_100_world_class'.")
+        if not isinstance(profile.get("hard_quality_gates"), list) or not profile["hard_quality_gates"]:
+            errors.append(f"Studio '{sid}' hard_quality_gates must be a non-empty list.")
+        if not isinstance(profile.get("anti_patterns_instant_reject"), list) or not profile["anti_patterns_instant_reject"]:
+            errors.append(f"Studio '{sid}' anti_patterns_instant_reject must be a non-empty list.")
+
+    return errors
+
+
+def inspect_workspace_facts(work_dir):
+    """Inspect top-level and 1-level nested workspace files, extensions, and package deps."""
+    facts = {
+        "exists": False,
+        "entries": set(),
+        "rel_paths": set(),
+        "folders": set(),
+        "extensions": set(),
+        "package_json_deps": set(),
+        "pyproject_text": "",
+    }
+    if not work_dir or not os.path.isdir(work_dir):
+        return facts
+
+    facts["exists"] = True
+    try:
+        top_entries = os.listdir(work_dir)
+    except OSError:
+        return facts
+
+    for name in top_entries:
+        facts["entries"].add(name)
+        facts["rel_paths"].add(name)
+        full = os.path.join(work_dir, name)
+        if os.path.isdir(full):
+            facts["folders"].add(name)
+            if name in SKIP_SCAN_DIRS:
+                continue
+            try:
+                sub_entries = os.listdir(full)[:200]
+            except OSError:
+                sub_entries = []
+            for sub in sub_entries:
+                rel = f"{name}/{sub}"
+                facts["rel_paths"].add(rel)
+                sub_full = os.path.join(full, sub)
+                if os.path.isdir(sub_full):
+                    facts["folders"].add(rel)
+                else:
+                    _, ext = os.path.splitext(sub)
+                    if ext:
+                        facts["extensions"].add(ext.lower())
+        else:
+            _, ext = os.path.splitext(name)
+            if ext:
+                facts["extensions"].add(ext.lower())
+
+    pkg_path = os.path.join(work_dir, "package.json")
+    if os.path.isfile(pkg_path):
+        try:
+            with open(pkg_path, "r", encoding="utf-8", errors="ignore") as f:
+                pkg = json.load(f)
+            for section in ("dependencies", "devDependencies", "peerDependencies"):
+                deps = pkg.get(section)
+                if isinstance(deps, dict):
+                    facts["package_json_deps"].update(k.lower() for k in deps)
+        except Exception:
+            pass
+
+    py_chunks = []
+    for fname in ("pyproject.toml", "requirements.txt"):
+        fpath = os.path.join(work_dir, fname)
+        if os.path.isfile(fpath):
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    py_chunks.append(f.read()[:16000])
+            except OSError:
+                pass
+    facts["pyproject_text"] = normalize_text("\n".join(py_chunks))
+    return facts
+
+
+_YAML_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+_YAML_BLOCK_MARKERS = frozenset({">", ">-", ">+", "|", "|-", "|+"})
+
+
+def _parse_skill_frontmatter(raw_text):
+    """Pure-Python YAML frontmatter parser for SKILL.md (name + description, zero external deps)."""
+    txt = str(raw_text or "").lstrip("\ufeff")
+    if not txt.startswith("---"):
+        return {"name": "", "description": ""}
+    lines = txt.splitlines()
+    end_idx = next((i for i in range(1, len(lines)) if lines[i].strip() in ("---", "...")), -1)
+    if end_idx == -1:
+        return {"name": "", "description": ""}
+    meta = {}
+    i = 1
+    while i < end_idx:
+        ln = lines[i]
+        if not ln.strip() or ln[:1].isspace():
+            i += 1
+            continue
+        m = _YAML_KEY_RE.match(ln)
+        if not m:
+            i += 1
+            continue
+        key, val = m.group(1).strip().lower(), m.group(2).strip()
+        if key in ("name", "description"):
+            if val in _YAML_BLOCK_MARKERS or val == "":
+                buf = []
+                i += 1
+                while i < end_idx:
+                    sub = lines[i]
+                    if sub.strip() == "":
+                        buf.append("")
+                        i += 1
+                    elif sub[:1].isspace():
+                        buf.append(sub.strip())
+                        i += 1
+                    else:
+                        break
+                val = " ".join(x for x in buf if x)
+            else:
+                i += 1
+                while i < end_idx and lines[i][:1].isspace() and lines[i].strip():
+                    val = f"{val} {lines[i].strip()}"
+                    i += 1
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            meta[key] = strip_long_dashes(re.sub(r"\s+", " ", val).strip())
+        else:
+            i += 1
+    return {"name": meta.get("name", ""), "description": meta.get("description", "")[:220]}
+
+
+def _is_plugin_disabled(plugin_dir):
+    pj = os.path.join(plugin_dir, "plugin.json")
+    if not os.path.isfile(pj):
+        return False
+    try:
+        with open(pj, "r", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
+        return isinstance(data, dict) and (data.get("disabled") is True or data.get("enabled") is False)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def discover_installed_skills(
+    work_dir=None,
+    extra_roots=None,
+    plugins_dir=None,
+    global_skills_dir=None,
+):
+    """
+    Dynamically scan ALL installed SKILL.md files with Antigravity precedence:
+    Project-local (.agent/skills, .gemini/skills) > Plugin skills > Global skills.
+    """
+    skills = {}
+    seen_roots = set()
+
+    def _scan_root(root_dir, scope, source):
+        if not root_dir or not os.path.isdir(root_dir):
+            return
+        real = os.path.normcase(os.path.realpath(root_dir))
+        if real in seen_roots:
+            return
+        seen_roots.add(real)
+        try:
+            entries = sorted(os.listdir(root_dir))
+        except OSError:
+            return
+        for folder in entries:
+            sdir = os.path.join(root_dir, folder)
+            if not os.path.isdir(sdir):
+                continue
+            smd = os.path.join(sdir, "SKILL.md")
+            if not os.path.isfile(smd):
+                smd = os.path.join(sdir, "skill.md")
+            if not os.path.isfile(smd):
+                continue
+            try:
+                with open(smd, "r", encoding="utf-8", errors="ignore") as f:
+                    head = f.read(4096)
+            except OSError:
+                continue
+            fm = _parse_skill_frontmatter(head)
+            cname = fm["name"] or folder
+            skills[cname.lower()] = {
+                "name": cname,
+                "folder": folder,
+                "description": fm["description"] or "Installed skill",
+                "path": smd,
+                "scope": scope,
+                "source": source,
+            }
+
+    # 1. Global skills (lowest precedence)
+    if global_skills_dir is not None:
+        g_roots = [global_skills_dir] if global_skills_dir else []
+    else:
+        g_roots = [os.path.join(_GEMINI_DIR, "config", "skills"), SKILLS_ROOT]
+    for root in g_roots + list(extra_roots or []):
+        _scan_root(root, "global", "global")
+
+    # 2. Plugin skills (override global on collision)
+    p_dir = PLUGINS_DIR_PATH if plugins_dir is None else plugins_dir
+    if p_dir and os.path.isdir(p_dir):
+        try:
+            for pname in sorted(os.listdir(p_dir)):
+                pdir = os.path.join(p_dir, pname)
+                if os.path.isdir(pdir) and not _is_plugin_disabled(pdir):
+                    _scan_root(os.path.join(pdir, "skills"), "plugin", f"plugin:{pname}")
+        except OSError:
+            pass
+
+    # 3. Project-local skills (highest precedence)
+    if work_dir and os.path.isdir(work_dir):
+        _scan_root(os.path.join(work_dir, ".gemini", "skills"), "project", "project:.gemini")
+        _scan_root(os.path.join(work_dir, ".agent", "skills"), "project", "project:.agent")
+
+    return skills
+
+
+def format_discovered_skills_index(skills):
+    """Build searchable markdown index lines dynamically from discovered SKILL.md entries."""
+    if not skills:
+        return ""
+    lines = []
+    for key in sorted(skills.keys()):
+        rec = skills[key]
+        name = strip_long_dashes(rec.get("name") or key)
+        folder = strip_long_dashes(rec.get("folder") or name)
+        scope = rec.get("scope") or "global"
+        desc = strip_long_dashes(rec.get("description") or "Installed skill")[:160]
+        if folder.lower() != name.lower():
+            lines.append(f"- **{folder}** (`{name}`) [{scope}] : {desc}")
+        else:
+            lines.append(f"- **{name}** [{scope}] : {desc}")
+    return "\n".join(lines)
+
+
+def extract_installed_skill_names(workspace_facts=None, skills_index_text=""):
+    """Return normalized installed skill identifiers from workspace_facts or skills index fallback."""
+    names = set()
+    raw = (workspace_facts or {}).get("installed_skill_names")
+    if isinstance(raw, (set, list, tuple, dict)):
+        names.update(str(k).strip().lower() for k in raw if str(k).strip())
+    if not names and skills_index_text:
+        for m in re.finditer(r"(?:\*\*([^*]+)\*\*|`([^`]+)`)", skills_index_text):
+            tok = (m.group(1) or m.group(2) or "").strip().lower()
+            if tok:
+                names.add(tok)
+    return names
+
+
+def _extract_mcp_servers_from_dict(data):
+    """Extract enabled MCP server entries from a parsed JSON manifest dict."""
+    if not isinstance(data, dict):
+        return []
+    out = []
+    raw_block = None
+    for key in ("mcpServers", "mcp_servers", "servers"):
+        if key in data:
+            raw_block = data[key]
+            break
+    if isinstance(raw_block, dict):
+        for srv_name, cfg in sorted(raw_block.items()):
+            s_name = str(srv_name or "").strip()
+            if not s_name:
+                continue
+            if isinstance(cfg, dict) and (cfg.get("disabled") is True or cfg.get("enabled") is False):
+                continue
+            keep_warm = bool(isinstance(cfg, dict) and cfg.get("keepWarm"))
+            out.append((s_name, keep_warm))
+        return out
+    if isinstance(raw_block, list):
+        for entry in raw_block:
+            if isinstance(entry, str) and entry.strip():
+                out.append((entry.strip(), False))
+            elif isinstance(entry, dict):
+                if entry.get("disabled") is True or entry.get("enabled") is False:
+                    continue
+                s_name = str(entry.get("name") or entry.get("id") or entry.get("server") or "").strip()
+                if s_name:
+                    out.append((s_name, bool(entry.get("keepWarm"))))
+        return out
+    # Fallback: top-level server map (e.g. .mcp.json mapping server -> {command|url})
+    for srv_name, cfg in sorted(data.items()):
+        if isinstance(cfg, dict) and any(k in cfg for k in ("command", "url", "serverUrl", "httpUrl")):
+            if cfg.get("disabled") is True or cfg.get("enabled") is False:
+                continue
+            out.append((str(srv_name).strip(), bool(cfg.get("keepWarm"))))
+    return out
+
+
+def _read_json_safe(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _safe_plugin_relpath(plugin_dir, rel_target):
+    """Resolve a plugin-declared relative path strictly inside plugin_dir (zero traversal)."""
+    if not rel_target or not isinstance(rel_target, str):
+        return None
+    cand = os.path.join(plugin_dir, rel_target)
+    try:
+        real_base = os.path.realpath(plugin_dir)
+        real_cand = os.path.realpath(cand)
+        if os.path.commonpath([real_base, real_cand]) != real_base:
+            return None
+        return real_cand if os.path.isfile(real_cand) else None
+    except (OSError, ValueError):
+        return None
+
+
+def discover_installed_mcps(
+    config_root=None,
+    gateway_registry_path=None,
+    plugins_dir=None,
+):
+    """
+    Dynamically discover installed MCP servers from:
+    1. ~/.gemini/config/mcp_config.json (best-effort)
+    2. Every enabled plugin under ~/.gemini/config/plugins/* (plugin.json + mcp_config.json/.mcp.json)
+    3. Optional lazy-gateway registry.json (silent skip when absent)
+    """
+    cfg_root = os.path.join(_GEMINI_DIR, "config") if config_root is None else config_root
+    if plugins_dir is not None:
+        p_dir = plugins_dir
+    elif config_root is not None:
+        p_dir = os.path.join(cfg_root, "plugins")
+    else:
+        p_dir = PLUGINS_DIR_PATH
+    gw_path = GATEWAY_REGISTRY_PATH if gateway_registry_path is None else gateway_registry_path
+
+    names = set()
+    display = []
+    seen_display = set()
+    servers = {}
+
+    def _register(srv_name, display_label, source, aliases=None):
+        s_clean = str(srv_name or "").strip()
+        if not s_clean:
+            return
+        names.add(s_clean)
+        for al in aliases or ():
+            if al:
+                names.add(al)
+        if display_label not in seen_display:
+            seen_display.add(display_label)
+            display.append(display_label)
+        servers.setdefault(s_clean, {"name": s_clean, "source": source, "aliases": list(aliases or ())})
+
+    # 1. Direct config mcp_config.json
+    if cfg_root:
+        cfg_data = _read_json_safe(os.path.join(cfg_root, "mcp_config.json"))
+        for srv_name, keep_warm in _extract_mcp_servers_from_dict(cfg_data):
+            tag = " [keepWarm]" if keep_warm else ""
+            _register(srv_name, f"{srv_name}{tag}", "mcp_config")
+
+    # 2. Installed plugins (dynamic scan of plugin.json, mcp_config.json, .mcp.json)
+    if p_dir and os.path.isdir(p_dir):
+        try:
+            plugin_entries = sorted(os.listdir(p_dir))
+        except OSError:
+            plugin_entries = []
+        for pname in plugin_entries:
+            pdir = os.path.join(p_dir, pname)
+            if not os.path.isdir(pdir) or _is_plugin_disabled(pdir):
+                continue
+            pjson = _read_json_safe(os.path.join(pdir, "plugin.json")) or {}
+            plugin_id = str((pjson.get("name") if isinstance(pjson, dict) else "") or pname).strip()
+            found_srvs = []
+            if isinstance(pjson, dict):
+                raw_ref = pjson.get("mcpServers") or pjson.get("mcp_servers")
+                if isinstance(raw_ref, str):
+                    safe_target = _safe_plugin_relpath(pdir, raw_ref)
+                    if safe_target:
+                        found_srvs.extend(_extract_mcp_servers_from_dict(_read_json_safe(safe_target)))
+                elif raw_ref is not None:
+                    found_srvs.extend(_extract_mcp_servers_from_dict(pjson))
+            for rel_cfg in (
+                "mcp_config.json",
+                "mcp.json",
+                ".mcp.json",
+                os.path.join(".antigravity-plugin", "mcp_config.json"),
+            ):
+                cand = os.path.join(pdir, rel_cfg)
+                if os.path.isfile(cand):
+                    found_srvs.extend(_extract_mcp_servers_from_dict(_read_json_safe(cand)))
+
+            seen_in_plugin = set()
+            for srv_key, _kw in found_srvs:
+                if srv_key in seen_in_plugin:
+                    continue
+                seen_in_plugin.add(srv_key)
+                namespaced = f"{plugin_id}_{srv_key}" if plugin_id and not srv_key.startswith(f"{plugin_id}_") else srv_key
+                label = f"{namespaced} [plugin]" if srv_key.lower() == plugin_id.lower() else f"{srv_key} [plugin:{plugin_id}]"
+                _register(srv_key, label, f"plugin:{plugin_id}", aliases=[namespaced] if namespaced != srv_key else [])
+
+    # 3. Optional local lazy-gateway registry.json (silent skip if absent)
+    if gw_path and os.path.isfile(gw_path):
+        reg_data = _read_json_safe(gw_path)
+        for srv_name, keep_warm in _extract_mcp_servers_from_dict(reg_data):
+            tag = " [keepWarm]" if keep_warm else ""
+            _register(srv_name, f"{srv_name}{tag}", "gateway_registry")
+
+    return {"names": names, "display": display, "servers": servers}
+
+
+def _scan_repo_structure(work_dir, max_files=2000, max_depth=4):
+    """Single-pass bounded (<100ms) repository scanner (followlinks=False, no file reads of source)."""
+    res = {
+        "exists": False,
+        "source_file_count": 0,
+        "is_monorepo": False,
+        "packages": [],
+        "top_folders": {},
+        "entrypoints": [],
+        "languages": {},
+        "truncated": False,
+    }
+    if not work_dir or not os.path.isdir(work_dir):
+        return res
+    res["exists"] = True
+    root = os.path.abspath(work_dir)
+    try:
+        top_set = set(os.listdir(root))
+    except OSError:
+        return res
+
+    if top_set & {"pnpm-workspace.yaml", "lerna.json", "turbo.json", "nx.json"}:
+        res["is_monorepo"] = True
+    for manifest, needle in (("package.json", '"workspaces"'), ("Cargo.toml", "[workspace]")):
+        mp = os.path.join(root, manifest)
+        if manifest in top_set and os.path.isfile(mp):
+            try:
+                with open(mp, "r", encoding="utf-8", errors="ignore") as f:
+                    if needle in f.read(16384):
+                        res["is_monorepo"] = True
+            except OSError:
+                pass
+    for pkg_root in ("packages", "apps", "services", "libs", "crates"):
+        pdir = os.path.join(root, pkg_root)
+        if os.path.isdir(pdir) and not os.path.islink(pdir):
+            try:
+                subs = [
+                    d
+                    for d in sorted(os.listdir(pdir))[:30]
+                    if os.path.isdir(os.path.join(pdir, d)) and not d.startswith(".")
+                ]
+            except OSError:
+                subs = []
+            if len(subs) >= 2:
+                res["is_monorepo"] = True
+            res["packages"].extend(f"{pkg_root}/{d}" for d in subs[:12])
+
+    scanned = 0
+    for dirpath, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        rel = os.path.relpath(dirpath, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirs[:] = [
+            d
+            for d in sorted(dirs)
+            if d not in _REPO_SKIP_DIRS
+            and (not d.startswith(".") or d in (".github", ".agent", ".gemini"))
+            and not os.path.islink(os.path.join(dirpath, d))
+        ]
+        if depth >= max_depth:
+            dirs[:] = []
+        top_key = "(root)" if rel == "." else rel.split(os.sep, 1)[0]
+        for fname in files:
+            scanned += 1
+            if scanned > max_files:
+                res["truncated"] = True
+                return res
+            rel_file = fname if rel == "." else rel.replace(os.sep, "/") + "/" + fname
+            if depth <= 2 and fname in _ENTRYPOINT_NAMES and len(res["entrypoints"]) < 14:
+                res["entrypoints"].append(rel_file)
+            lang = _SOURCE_LANG_MAP.get(os.path.splitext(fname)[1].lower())
+            if lang:
+                res["source_file_count"] += 1
+                res["languages"][lang] = res["languages"].get(lang, 0) + 1
+                res["top_folders"][top_key] = res["top_folders"].get(top_key, 0) + 1
+    return res
+
+
+def _format_repo_structure_map(scan, max_chars=2200):
+    if not scan.get("exists") or (scan["source_file_count"] == 0 and not scan["entrypoints"]):
+        return ""
+    langs = ", ".join(
+        f"{k} ({v})" for k, v in sorted(scan["languages"].items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    )
+    folders = ", ".join(
+        f"{k}/ ({v})" if k != "(root)" else f"(root) ({v})"
+        for k, v in sorted(scan["top_folders"].items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    )
+    trunc = "+" if scan.get("truncated") else ""
+    lines = [f"REPO STRUCTURE MAP ({scan['source_file_count']}{trunc} source files, monorepo={scan['is_monorepo']}):"]
+    if langs:
+        lines.append(f"- Languages: {langs}")
+    if folders:
+        lines.append(f"- Top folders: {folders}")
+    if scan["packages"]:
+        lines.append(f"- Workspace packages: {', '.join(scan['packages'][:10])}")
+    if scan["entrypoints"]:
+        lines.append(f"- Key entrypoints: {', '.join(scan['entrypoints'][:10])}")
+    return strip_long_dashes("\n".join(lines))[:max_chars]
+
+
+def build_fast_repo_structure_map(work_dir, max_files=2000, max_depth=4, max_chars=2200):
+    """Return compact 0-token structural summary (top folders, packages, entrypoints, languages)."""
+    return _format_repo_structure_map(_scan_repo_structure(work_dir, max_files=max_files, max_depth=max_depth), max_chars)
+
+
+def detect_large_repo_and_accelerators(
+    work_dir,
+    installed_skills=None,
+    installed_mcps=None,
+    large_repo_threshold=25,
+):
+    """
+    Detect large repos (>=25 source files or monorepo).
+    - Emits Graphify/CodeGraph Stage 0/1 directive ONLY when detected among installed tools.
+    - Otherwise injects a compact 0-token Python repo structure map into shared_context_block.
+    """
+    scan = _scan_repo_structure(work_dir)
+    is_large = (scan["source_file_count"] >= int(large_repo_threshold)) or bool(scan["is_monorepo"])
+    sk = {str(x).strip().lower() for x in (installed_skills or []) if str(x).strip()}
+    mcps = {str(x).strip().lower() for x in (installed_mcps or []) if str(x).strip()}
+    has_graphify = ("graphify" in sk) or ("graphify" in mcps)
+    has_codegraph = ("codegraph" in mcps) or ("codegraph" in sk) or any("codegraph" in m for m in mcps)
+    accels = (["codegraph"] if has_codegraph else []) + (["graphify"] if has_graphify else [])
+
+    if not is_large:
+        return {
+            "is_large_repo": False,
+            "source_file_count": scan["source_file_count"],
+            "is_monorepo": scan["is_monorepo"],
+            "accelerators": accels,
+            "mode": "small_repo",
+            "directive": "",
+            "structure_map": "",
+            "context_block": "",
+        }
+    if accels:
+        parts = []
+        if has_codegraph:
+            parts.append("CodeGraph (codegraph_explore)")
+        if has_graphify:
+            parts.append("Graphify")
+        directive = (
+            f"LARGE REPO ACCELERATOR ({scan['source_file_count']} source files): "
+            f"Query {' and '.join(parts)} first in Stage 0/1 for instant architectural and dependency mapping."
+        )
+        return {
+            "is_large_repo": True,
+            "source_file_count": scan["source_file_count"],
+            "is_monorepo": scan["is_monorepo"],
+            "accelerators": accels,
+            "mode": "accelerator",
+            "directive": directive,
+            "structure_map": "",
+            "context_block": directive + "\n",
+        }
+    smap = _format_repo_structure_map(scan)
+    return {
+        "is_large_repo": True,
+        "source_file_count": scan["source_file_count"],
+        "is_monorepo": scan["is_monorepo"],
+        "accelerators": [],
+        "mode": "python_map",
+        "directive": "",
+        "structure_map": smap,
+        "context_block": (smap + "\n") if smap else "",
+    }
+
+
+def detect_available_local_binaries():
+    """Return set of opportunistic local CLI/Python binaries detected on this machine."""
+    found = set()
+    for exe in ("ffmpeg", "ffprobe", "blender", "godot", "godot_console", "playwright", "openscad"):
+        if shutil.which(exe):
+            found.add(exe)
+    try:
+        if importlib.util.find_spec("playwright") is not None:
+            found.add("playwright")
+    except Exception:
+        pass
+    return found
+
+
+def _python_has_playwright(py_exe):
+    if not py_exe or not os.path.isfile(py_exe):
+        return False
+    try:
+        if os.path.normcase(os.path.realpath(py_exe)) == os.path.normcase(os.path.realpath(sys.executable)):
+            return importlib.util.find_spec("playwright") is not None
+    except Exception:
+        pass
+    py_dir = os.path.dirname(os.path.realpath(py_exe))
+    for cand in (
+        os.path.join(py_dir, "Lib", "site-packages", "playwright"),
+        os.path.join(os.path.dirname(py_dir), "lib", "site-packages", "playwright"),
+    ):
+        if os.path.isdir(cand):
+            return True
+    return False
+
+
+def _resolve_stable_node_exe():
+    node_exe = shutil.which("node")
+    if node_exe and "fnm_multishells" not in node_exe.lower():
+        return node_exe
+    fnm_root = os.path.join(_HOME_DIR, "AppData", "Roaming", "fnm", "node-versions")
+    if os.path.isdir(fnm_root):
+        try:
+            vers = sorted(os.listdir(fnm_root), reverse=True)
+            for v in vers:
+                cand = os.path.join(fnm_root, v, "installation", "node.exe")
+                if os.path.isfile(cand):
+                    return cand
+        except OSError:
+            pass
+    return node_exe or ""
+
+
+def detect_local_runtime_paths():
+    """Detect exact portable local paths for python (+ playwright flag), node, bun, and ffmpeg without spawning."""
+    py_candidates = []
+    if sys.executable and os.path.isfile(sys.executable):
+        py_candidates.append(sys.executable)
+    for name in ("python3", "python"):
+        w = shutil.which(name)
+        if w and os.path.isfile(w):
+            py_candidates.append(w)
+    win_py_root = os.path.join(_HOME_DIR, "AppData", "Local", "Programs", "Python")
+    if os.path.isdir(win_py_root):
+        try:
+            for d in sorted(os.listdir(win_py_root), reverse=True):
+                cand = os.path.join(win_py_root, d, "python.exe")
+                if os.path.isfile(cand):
+                    py_candidates.append(cand)
+        except OSError:
+            pass
+
+    chosen_py = py_candidates[0] if py_candidates else ""
+    py_playwright = False
+    for cand in py_candidates:
+        if _python_has_playwright(cand):
+            chosen_py = cand
+            py_playwright = True
+            break
+
+    return {
+        "python": chosen_py,
+        "python_playwright": py_playwright,
+        "node": _resolve_stable_node_exe(),
+        "bun": shutil.which("bun") or "",
+        "ffmpeg": shutil.which("ffmpeg") or "",
+    }
+
+
+def format_local_runtimes_line(runtimes, *, include_media=False):
+    """Render a compact 1-line summary of pre-detected local runtime paths so agents never waste turns hunting them."""
+    if not isinstance(runtimes, dict):
+        return ""
+    bits = []
+    py_p = str(runtimes.get("python") or "").strip()
+    if py_p:
+        pw_tag = " (playwright=yes)" if runtimes.get("python_playwright") else ""
+        bits.append(f"python={py_p}{pw_tag}")
+    node_p = str(runtimes.get("node") or "").strip()
+    if node_p:
+        bits.append(f"node={node_p}")
+    if include_media:
+        ff_p = str(runtimes.get("ffmpeg") or "").strip()
+        if ff_p:
+            bits.append(f"ffmpeg={ff_p}")
+    if not bits:
+        return ""
+    return "Local runtimes (use directly, skip hunting): " + ", ".join(bits)
+
+
+_ECOSYSTEM_TOOL_GATES = (
+    ("context7", "Context7", re.compile(r"\bcontext7\b", re.I), frozenset({"context7"}), frozenset({"context7"}), frozenset()),
+    ("mobbin", "Mobbin", re.compile(r"\bmobbin\b", re.I), frozenset({"search"}), frozenset({"mobbin"}), frozenset()),
+    (
+        "60fps",
+        "60fps",
+        re.compile(r"\b(?:60fps[-_\s]?mcp|60fps_(?:search|get_motion)|library\s+mcp|60fps\s+motion\s+references)\b", re.I),
+        frozenset({"motion-reference"}),
+        frozenset({"library", "60fps", "60fps-60fps"}),
+        frozenset(),
+    ),
+    ("21st-ui", "21st-ui", re.compile(r"\b(?:21st[-_]?ui|21st[-_]?magic)\b", re.I), frozenset({"21st-ui"}), frozenset({"21st-magic"}), frozenset()),
+    ("graphify", "Graphify", re.compile(r"\bgraphify\b", re.I), frozenset({"graphify"}), frozenset({"graphify"}), frozenset()),
+    ("codegraph", "CodeGraph", re.compile(r"\bcodegraph(?:_explore)?\b", re.I), frozenset({"codegraph"}), frozenset({"codegraph"}), frozenset()),
+    ("elevenlabs", "ElevenLabs", re.compile(r"\belevenlabs\b", re.I), frozenset({"elevenlabs"}), frozenset({"elevenlabs"}), frozenset()),
+    ("blender", "Blender", re.compile(r"\bblender(?:\s+mcp)?\b", re.I), frozenset({"blender-mcp"}), frozenset({"blender"}), frozenset({"blender"})),
+    ("godot", "Godot", re.compile(r"\bgodot(?:[-_](?:mcp|editor|master))?\b", re.I), frozenset({"godot-master", "godot-gdscript"}), frozenset({"godot-mcp", "godot-editor-mcp"}), frozenset({"godot", "godot_console"})),
+    ("canva", "Canva", re.compile(r"\bcanva(?:_canva)?\b", re.I), frozenset({"canva-cli", "canva-agent-guide"}), frozenset({"canva", "canva-canva"}), frozenset()),
+    ("cad", "CAD", re.compile(r"\b(?:cad_cad|gemcad|build123d|cadquery|openscad|orcaslicer)\b", re.I), frozenset({"cad", "openscad"}), frozenset({"cad", "cad-cad", "openscad", "orcaslicer"}), frozenset({"openscad"})),
+    ("playwright", "Playwright", re.compile(r"\bplaywright\b", re.I), frozenset({"webapp-testing"}), frozenset({"playwright"}), frozenset({"playwright"})),
+    ("ffmpeg", "FFmpeg", re.compile(r"\b(?:ffmpeg|ffprobe)(?:[-_]skill)?\b", re.I), frozenset({"ffmpeg-skill"}), frozenset({"ffmpeg-skill"}), frozenset({"ffmpeg", "ffprobe"})),
+    ("google-flow", "Google Flow", re.compile(r"\b(?:google[-_\s]flow|gflow_\w+)\b", re.I), frozenset({"google-flow-pomelli"}), frozenset({"google-flow"}), frozenset()),
+    ("pomelli", "Pomelli", re.compile(r"\bpomelli(?:_\w+)?\b", re.I), frozenset({"google-flow-pomelli"}), frozenset({"pomelli"}), frozenset()),
+    ("figma", "Figma", re.compile(r"\b(?:figma[-_]context[-_]mcp|get_figma_data)\b", re.I), frozenset({"figma"}), frozenset({"figma", "figma-context-mcp", "figma-figma"}), frozenset()),
+    ("chrome-devtools", "Chrome DevTools", re.compile(r"\bchrome[-_\s]devtools\b", re.I), frozenset({"chrome-devtools", "a11y-debugging"}), frozenset({"chrome-devtools"}), frozenset()),
+    ("awesome-design-md", "awesome-design-md", re.compile(r"\bawesome-design-md\b", re.I), frozenset({"awesome-design-md"}), frozenset(), frozenset()),
+    ("sonarqube", "SonarQube", re.compile(r"\bsonarqube\b", re.I), frozenset({"sonar-analyze", "sonar-quality-gate"}), frozenset({"sonarqube", "sonarqube-sonarqube"}), frozenset()),
+    ("supabase", "Supabase", re.compile(r"\bsupabase\b", re.I), frozenset({"supabase"}), frozenset({"supabase"}), frozenset()),
+)
+
+
+def _resolve_installed_gate_ids(installed_skills, installed_mcps, available_binaries=None):
+    sk = {str(x).strip().lower().replace("_", "-") for x in (installed_skills or []) if str(x).strip()}
+    mcps_raw = {str(x).strip().lower() for x in (installed_mcps or []) if str(x).strip()}
+    mcps = mcps_raw | {m.replace("_", "-") for m in mcps_raw}
+    bins = detect_available_local_binaries() if available_binaries is None else {
+        str(b).strip().lower() for b in available_binaries if str(b).strip()
+    }
+    present = set()
+    for tid, _label, _rx, req_sk, req_mcp, req_bin in _ECOSYSTEM_TOOL_GATES:
+        if (sk & req_sk) or (mcps & req_mcp) or (bins & req_bin):
+            present.add(tid)
+    return present
+
+
+def filter_grounding_checklist_for_ecosystem(
+    checklist,
+    installed_skills=None,
+    installed_mcps=None,
+    available_binaries=None,
+):
+    """Keep only grounding checklist entries whose referenced tools actually exist on this machine."""
+    present = _resolve_installed_gate_ids(installed_skills, installed_mcps, available_binaries)
+    kept = []
+    for raw_item in checklist or []:
+        text = strip_long_dashes(str(raw_item or "").strip())
+        if not text:
+            continue
+        mentioned = [tid for tid, _lbl, rx, *_ in _ECOSYSTEM_TOOL_GATES if rx.search(text)]
+        if not mentioned or all(tid in present for tid in mentioned):
+            kept.append(text)
+            continue
+        # Clause-level preservation for multi-clause checklist entries separated by ';'
+        if ";" in text:
+            clauses = [c.strip() for c in text.split(";") if c.strip()]
+            ok_clauses = []
+            for cl in clauses:
+                cl_tools = [tid for tid, _lbl, rx, *_ in _ECOSYSTEM_TOOL_GATES if rx.search(cl)]
+                if not cl_tools or all(tid in present for tid in cl_tools):
+                    ok_clauses.append(cl)
+            if ok_clauses:
+                kept.append("; ".join(ok_clauses))
+    return _dedupe_str_list(kept)
+
+
+def format_installed_grounding_tools_hint(
+    installed_skills=None,
+    installed_mcps=None,
+    available_binaries=None,
+):
+    """Return a concise comma-separated list of ONLY the grounding tools actually installed locally."""
+    present = _resolve_installed_gate_ids(installed_skills, installed_mcps, available_binaries)
+    labels = [lbl for tid, lbl, *_ in _ECOSYSTEM_TOOL_GATES if tid in present]
+    if not labels:
+        return "workspace files and project configuration"
+    return ", ".join(labels[:10]) + ", or workspace files"
+
+
+def load_local_ecosystem_context(
+    work_dir,
+    skills_index_path=SKILLS_INDEX_PATH,
+    registry_path=GATEWAY_REGISTRY_PATH,
+    config_root=None,
+    plugins_dir=None,
+    extra_skill_roots=None,
+    global_skills_dir=None,
+):
+    """
+    Dynamically discover installed skills (Global + Plugin + Project-local), MCP servers
+    (mcp_config.json + plugins + optional lazy-gateway registry), workspace signals, and raw facts.
+    Preserves exact 5-tuple return: (skills_index_text, enabled_mcps, signals, facts, enabled_mcp_names).
+    """
+    discovered_skills = discover_installed_skills(
+        work_dir=work_dir,
+        extra_roots=extra_skill_roots,
+        plugins_dir=plugins_dir,
+        global_skills_dir=global_skills_dir,
+    )
+    skills_index_text = format_discovered_skills_index(discovered_skills)
+    if not skills_index_text and skills_index_path and os.path.isfile(skills_index_path):
+        try:
+            with open(skills_index_path, "r", encoding="utf-8", errors="ignore") as f:
+                skills_index_text = f.read()
+        except OSError:
+            skills_index_text = ""
+
+    mcp_info = discover_installed_mcps(
+        config_root=config_root,
+        gateway_registry_path=registry_path,
+        plugins_dir=plugins_dir,
+    )
+    enabled_mcps = mcp_info["display"]
+    enabled_mcp_names = mcp_info["names"]
+
+    facts = inspect_workspace_facts(work_dir)
+    facts["installed_skills"] = discovered_skills
+    facts["installed_skill_names"] = (
+        {r["name"].lower() for r in discovered_skills.values()}
+        | {r["folder"].lower() for r in discovered_skills.values()}
+    )
+    facts["installed_mcps"] = mcp_info["servers"]
+
+    entries = facts["entries"]
+    deps = facts["package_json_deps"]
+    signals = []
+    if "project.godot" in entries:
+        signals.append("Godot project detected (project.godot): apply Godot QA rules")
+    if "graphify-out" in entries:
+        signals.append("graphify-out/ detected: query Graphify knowledge graph first")
+    if "package.json" in entries:
+        signals.append("Node/JS/TS project detected (package.json)")
+    if "app.json" in entries or "eas.json" in entries or "expo" in deps:
+        signals.append("Expo / React Native project detected")
+    if "remotion" in deps or "remotion.config.ts" in entries or "remotion.config.mjs" in entries:
+        signals.append("Remotion video project detected")
+    if "hyperframes" in deps or "hyperframes.config.json" in entries:
+        signals.append("HyperFrames video project detected")
+    if "three" in deps or "@react-three/fiber" in deps or ".blend" in facts["extensions"]:
+        signals.append("3D / Three.js / Blender project detected")
+    if "pyproject.toml" in entries or "requirements.txt" in entries:
+        signals.append("Python project detected")
+    if "manifest.json" in entries:
+        signals.append("Browser extension or web manifest detected (manifest.json)")
+    if ".git" in entries:
+        signals.append("Git repository detected")
+
+    return skills_index_text, enabled_mcps, signals, facts, enabled_mcp_names
+
+
+def _score_single_studio(profile, norm_task, workspace_facts):
+    """Score one studio deterministically from task keywords + bounded workspace signals."""
+    dk = profile.get("detection_keywords", {})
+    high_hits = [kw for kw in dk.get("high_weight", []) if keyword_matches_text(kw, norm_task)]
+    std_hits = [kw for kw in dk.get("standard", []) if keyword_matches_text(kw, norm_task)]
+    task_score = round(len(high_hits) * 3.0 + len(std_hits) * 1.5, 2)
+
+    ws = profile.get("workspace_signals", {})
+    ws_hits = []
+    ws_raw_score = 0.0
+    if workspace_facts and workspace_facts.get("exists"):
+        rel_paths = workspace_facts.get("rel_paths", set())
+        folders = workspace_facts.get("folders", set())
+        exts = workspace_facts.get("extensions", set())
+        pkg_deps = workspace_facts.get("package_json_deps", set())
+        py_text = workspace_facts.get("pyproject_text", "")
+
+        for pat in ws.get("files_any", []):
+            if any(fnmatch.fnmatch(rp.lower(), pat.lower()) for rp in rel_paths):
+                ws_hits.append(f"file:{pat}")
+                ws_raw_score += 3.0
+
+        for fld in ws.get("folders_any", []):
+            if any(f.lower() == fld.lower() for f in folders):
+                ws_hits.append(f"folder:{fld}")
+                ws_raw_score += 2.0
+
+        for ext in ws.get("extensions_any", []):
+            if ext.lower() in exts:
+                ws_hits.append(f"ext:{ext}")
+                ws_raw_score += 1.5
+
+        for dep in ws.get("package_json_deps_any", []):
+            if dep.lower() in pkg_deps:
+                ws_hits.append(f"npm:{dep}")
+                ws_raw_score += 2.0
+
+        for dep in ws.get("pyproject_deps_any", []):
+            if keyword_matches_text(dep, py_text):
+                ws_hits.append(f"py:{dep}")
+                ws_raw_score += 2.0
+
+    # Cap workspace signal contribution at 6.0 so a repo's stack reinforces without
+    # drowning out an explicit cross-domain user prompt (e.g. promo video for a web app).
+    ws_score = round(min(6.0, ws_raw_score), 2)
+    priority_weight = float(profile.get("priority_weight", 1.0))
+    total_score = round((task_score + ws_score) * priority_weight, 2)
+    return {
+        "total_score": total_score,
+        "task_score": task_score,
+        "workspace_score": ws_score,
+        "high_hits": high_hits,
+        "standard_hits": std_hits,
+        "workspace_hits": ws_hits,
+    }
+
+
+def _parse_explicit_studios(explicit_studios, available_ids):
+    if explicit_studios is None:
+        return None
+    if isinstance(explicit_studios, str):
+        cleaned = explicit_studios.strip()
+        if not cleaned or cleaned.lower() == "auto":
+            return None
+        requested = [x.strip() for x in cleaned.split(",") if x.strip()]
+    elif isinstance(explicit_studios, (list, tuple)):
+        requested = [str(x).strip() for x in explicit_studios if str(x).strip()]
+        if not requested or (len(requested) == 1 and requested[0].lower() == "auto"):
+            return None
+    else:
+        return None
+
+    valid = [s for s in requested if s in available_ids]
+    unknown = [s for s in requested if s not in available_ids]
+    if unknown:
+        raise ValueError(f"Unknown studio id(s): {unknown}. Available: {sorted(available_ids)}")
+    return _dedupe_str_list(valid)
+
+
+def _compute_blend_weights(active_ids):
+    n = len(active_ids)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {active_ids[0]: 1.0}
+    if n == 2:
+        return {active_ids[0]: 0.6, active_ids[1]: 0.4}
+    if n == 3:
+        return {active_ids[0]: 0.5, active_ids[1]: 0.25, active_ids[2]: 0.25}
+    even = round(1.0 / n, 3)
+    weights = {sid: even for sid in active_ids}
+    weights[active_ids[0]] = round(1.0 - even * (n - 1), 3)
+    return weights
+
+
+def detect_and_blend_studios(
+    task,
+    work_dir,
+    profiles_data,
+    enabled_mcp_names=None,
+    explicit_studios=None,
+    workspace_facts=None,
+    max_mandatory_skills=14,
+    installed_skill_names=None,
+):
+    """
+    Deterministically detect 1..3 matching studios (or honor explicit override) and merge
+    their installed skills, installed MCP servers, grounding checklists, quality gates,
+    rubrics, and anti-patterns.
+    """
+    studios_map = profiles_data["studios"]
+    global_invariants = profiles_data.get("global_invariants", {})
+    scoped_exclusions = global_invariants.get("scoped_exclusions", {})
+    norm_task = normalize_text(task)
+    facts = workspace_facts if workspace_facts is not None else inspect_workspace_facts(work_dir)
+    has_godot_project = bool(facts.get("exists") and "project.godot" in facts.get("entries", set()))
+    godot_active = has_godot_project or any(
+        keyword_matches_text(k, norm_task) for k in ("godot", "gdscript", "tscn", "tres", "gdshader")
+    )
+
+    if installed_skill_names is not None:
+        installed_set = {str(s).strip().lower() for s in installed_skill_names if str(s).strip()}
+    elif isinstance(facts.get("installed_skill_names"), (set, list, tuple)):
+        installed_set = {str(s).strip().lower() for s in facts["installed_skill_names"] if str(s).strip()}
+    else:
+        disc = discover_installed_skills(work_dir=work_dir)
+        installed_set = (
+            {r["name"].lower() for r in disc.values()}
+            | {r["folder"].lower() for r in disc.values()}
+        )
+
+    mcp_lookup = None
+    if enabled_mcp_names is not None:
+        mcp_lookup = {str(m).strip().lower(): str(m).strip() for m in enabled_mcp_names if str(m).strip()}
+
+    scores_by_studio = {}
+    for sid, profile in studios_map.items():
+        if sid == "general":
+            continue
+        scores_by_studio[sid] = _score_single_studio(profile, norm_task, facts)
+
+    explicit = _parse_explicit_studios(explicit_studios, set(studios_map.keys()))
+    if explicit:
+        active_ids = explicit
+        selection_mode = "explicit"
+    else:
+        ranked = sorted(
+            scores_by_studio.items(),
+            key=lambda kv: (kv[1]["total_score"], kv[1]["task_score"], kv[0]),
+            reverse=True,
+        )
+        active_ids = []
+        if ranked and ranked[0][1]["total_score"] >= 2.0:
+            primary_id, primary_info = ranked[0]
+            active_ids.append(primary_id)
+            primary_score = primary_info["total_score"]
+            for sid, info in ranked[1:]:
+                if len(active_ids) >= 3:
+                    break
+                if (info["total_score"] >= 3.0 and info["total_score"] >= 0.45 * primary_score) or info["task_score"] >= 6.0:
+                    active_ids.append(sid)
+        if not active_ids:
+            active_ids = ["general"]
+            selection_mode = "fallback_general"
+        elif len(active_ids) == 1:
+            selection_mode = "auto_single"
+        else:
+            selection_mode = "auto_hybrid"
+
+    blend_weights = _compute_blend_weights(active_ids)
+
+    def _is_excluded_scoped_item(item_name):
+        low_item = str(item_name or "").strip().lower()
+        required_phrase = scoped_exclusions.get(item_name) or scoped_exclusions.get(low_item)
+        if required_phrase and normalize_text(required_phrase) not in norm_task:
+            return True
+        if low_item == "mandatory-visual-qa" and not has_godot_project:
+            return True
+        if (low_item.startswith("godot-") or low_item in ("godot-mcp", "godot-editor-mcp")) and not godot_active:
+            return True
+        return False
+
+    def _resolve_installed_mcp(mcp_entry):
+        srv = str(mcp_entry.get("server") or "").strip()
+        if not srv or _is_excluded_scoped_item(srv):
+            return None
+        if mcp_lookup is None:
+            return srv
+        candidates = [srv] + [str(a).strip() for a in (mcp_entry.get("aliases") or []) if str(a).strip()]
+        for cand in candidates:
+            hit = mcp_lookup.get(cand.lower())
+            if hit:
+                return hit
+        return None
+
+    merged_mandatory_skills = []
+    uninstalled_mandatory_skills = []
+    merged_situational_skills = {}
+    merged_mcps_by_server = {}
+    merged_billing_rules = []
+    grounding_by_studio = {}
+    merged_grounding = []
+    merged_gates = []
+    seen_gate_ids = set()
+    merged_anti_patterns = []
+    merged_curated_vocab = []
+    benchmark_standards = []
+    rubric_by_studio = {}
+
+    worst_ram = "light"
+    min_render_concurrency = 4
+
+    for sid in active_ids:
+        prof = studios_map[sid]
+        ram_prof = prof.get("local_ram_profile", "light")
+        if RAM_RANK.get(ram_prof, 0) > RAM_RANK.get(worst_ram, 0):
+            worst_ram = ram_prof
+        rc = int(prof.get("render_concurrency", 2))
+        if rc < min_render_concurrency:
+            min_render_concurrency = rc
+
+        for sk in prof.get("mandatory_local_skills", []):
+            if _is_excluded_scoped_item(sk):
+                continue
+            if sk.lower() in installed_set:
+                if sk not in merged_mandatory_skills:
+                    merged_mandatory_skills.append(sk)
+            elif sk not in uninstalled_mandatory_skills:
+                uninstalled_mandatory_skills.append(sk)
+
+        for track_name, sk_list in prof.get("situational_local_skills", {}).items():
+            filtered = [
+                sk
+                for sk in sk_list
+                if not _is_excluded_scoped_item(sk) and sk.lower() in installed_set
+            ]
+            if filtered:
+                merged_situational_skills[f"{sid}.{track_name}"] = filtered
+
+        for mcp_entry in prof.get("mandatory_mcp_servers", []):
+            resolved_srv = _resolve_installed_mcp(mcp_entry)
+            if not resolved_srv:
+                continue
+            if resolved_srv not in merged_mcps_by_server:
+                merged_mcps_by_server[resolved_srv] = {
+                    "server": resolved_srv,
+                    "when": mcp_entry.get("when", "always"),
+                    "tools": list(mcp_entry.get("tools", [])),
+                }
+            else:
+                existing = merged_mcps_by_server[resolved_srv]
+                if mcp_entry.get("when") == "always":
+                    existing["when"] = "always"
+                elif existing["when"] != "always" and mcp_entry.get("when") not in existing["when"]:
+                    existing["when"] = f"{existing['when']} | {mcp_entry.get('when')}"
+                existing["tools"] = _dedupe_str_list(existing["tools"] + list(mcp_entry.get("tools", [])))
+
+        merged_billing_rules.extend(prof.get("billing_and_tool_rules", []))
+        raw_grounding = list(prof.get("pre_creation_grounding", []))
+        if enabled_mcp_names is not None or installed_skill_names is not None:
+            studio_grounding = filter_grounding_checklist_for_ecosystem(
+                raw_grounding,
+                installed_skills=installed_set,
+                installed_mcps=enabled_mcp_names or set(),
+            )
+        else:
+            studio_grounding = raw_grounding
+        grounding_by_studio[sid] = studio_grounding
+        merged_grounding.extend(studio_grounding)
+
+        for gate in prof.get("hard_quality_gates", []):
+            gid = gate.get("id", f"{sid}_gate_{len(merged_gates)}")
+            if gid not in seen_gate_ids:
+                seen_gate_ids.add(gid)
+                merged_gates.append({"id": gid, "studio": sid, "check": gate["check"]})
+
+        merged_anti_patterns.extend(prof.get("anti_patterns_instant_reject", []))
+        merged_curated_vocab.extend(prof.get("curated_vocabulary", []))
+
+        rub = prof.get("world_benchmark_rubric", {})
+        benchmark_standards.extend(rub.get("reference_standards", []))
+        rubric_by_studio[sid] = {
+            "display_name": prof["display_name"],
+            "weight": blend_weights[sid],
+            "reference_standards": rub.get("reference_standards", []),
+            "97_to_100_world_class": rub.get("97_to_100_world_class", ""),
+            "90_to_96_strong": rub.get("90_to_96_strong", ""),
+            "80_to_89_solid": rub.get("80_to_89_solid", ""),
+            "below_80_reject_or_prototype": rub.get("below_80_reject_or_prototype", ""),
+        }
+
+    is_hybrid = len(active_ids) >= 2
+    if is_hybrid:
+        merged_gates.append(
+            {
+                "id": "cross_studio_coherence",
+                "studio": "hybrid",
+                "check": (
+                    "Cross-Studio Coherence Gate: because this mission blends multiple studios "
+                    f"({', '.join(active_ids)}), enforce 100% unified palette, typography, naming, "
+                    "specs, and quality bar across every artifact with zero contradiction."
+                ),
+            }
+        )
+
+    capped_mandatory = merged_mandatory_skills[:max_mandatory_skills]
+    return {
+        "active_studios": active_ids,
+        "active_studio_names": [studios_map[sid]["display_name"] for sid in active_ids],
+        "selection_mode": selection_mode,
+        "is_hybrid": is_hybrid,
+        "blend_weights": blend_weights,
+        "detection_scores": scores_by_studio,
+        "studio_ram_profile": worst_ram,
+        "render_concurrency": min_render_concurrency,
+        "mandatory_local_skills": capped_mandatory,
+        "installed_mandatory_skills": list(capped_mandatory),
+        "all_mandatory_local_skills": merged_mandatory_skills,
+        "recommended_uninstalled_skills": uninstalled_mandatory_skills,
+        "situational_local_skills": merged_situational_skills,
+        "mandatory_mcp_servers": list(merged_mcps_by_server.values()),
+        "billing_and_tool_rules": _dedupe_str_list(merged_billing_rules),
+        "pre_creation_grounding_by_studio": grounding_by_studio,
+        "pre_creation_grounding": _dedupe_str_list(merged_grounding),
+        "hard_quality_gates": merged_gates,
+        "world_benchmark_rubric": {
+            "blend_weights": blend_weights,
+            "reference_standards": _dedupe_str_list(benchmark_standards),
+            "by_studio": rubric_by_studio,
+        },
+        "anti_patterns_instant_reject": _dedupe_str_list(merged_anti_patterns),
+        "curated_vocabulary": _dedupe_str_list(merged_curated_vocab),
+        "global_invariants": global_invariants,
+    }
+
+
+# ---------------------------------------------------------------------------
+# RAM TUNING
+# ---------------------------------------------------------------------------
+def get_free_ram_gb():
+    """Read live available physical RAM in GB across Windows, Linux, and macOS."""
+    if os.name == "nt":
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(stat.ullAvailPhys / (1024 ** 3), 2)
+        except Exception:
+            pass
+    elif os.path.exists("/proc/meminfo"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for ln in f:
+                    if ln.startswith("MemAvailable:"):
+                        kb = int(ln.split()[1])
+                        return round(kb / (1024 ** 2), 2)
+        except Exception:
+            pass
+    else:
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+            total_gb = int(out) / (1024 ** 3)
+            return round(max(2.0, total_gb * 0.45), 2)
+        except Exception:
+            pass
+    return 6.0
+
+
+def compute_optimal_wave_size(
+    total_competitors,
+    heavy_local_work,
+    free_ram_gb,
+    override=None,
+    studio_ram_profile="light",
+):
+    """
+    Unconstrained parallel launch (ZERO RAM throttling, ZERO fixed cap at 12):
+    - Launches ALL requested agents (2, 10, 20, 50+) simultaneously in parallel unless an
+      explicit `override` wave size was passed by the caller.
+    - Context safety for large swarms (> 10 agents) is handled cleanly afterward by
+      `partition_synthesis_groups()` (parallel intermediate synthesis in groups of 8-10).
+    """
+    total = max(1, int(total_competitors))
+    if override is not None:
+        return max(1, min(total, int(override)))
+    try:
+        ram = float(free_ram_gb) if free_ram_gb is not None else 6.0
+    except (TypeError, ValueError):
+        ram = 6.0
+    if ram >= 2.0 or total < 20:
+        return total
+    rank = RAM_RANK.get(str(studio_ram_profile or "light").strip().lower(), 0)
+    heavy = bool(heavy_local_work) or rank >= 2
+    batch = (8 if heavy else (10 if rank == 1 else 12)) if ram < 1.0 else (12 if heavy else (14 if rank == 1 else 16))
+    return max(4, min(total, batch))
+
+
+def partition_synthesis_groups(items, min_group=8, max_group=10):
+    """
+    Partition a large list of agent outputs into evenly balanced intermediate synthesis
+    groups of 8 to 10 items (so the Lead Synthesizer never gets mid-context truncation).
+    Returns [list(items)] directly when len(items) <= max_group (no extra layer needed).
+    """
+    seq = list(items or [])
+    n = len(seq)
+    if n == 0:
+        return []
+    if n <= max_group:
+        return [seq]
+    # Choose fewest balanced groups where each group has <= max_group items (and avoids tiny leftovers)
+    num_groups = (n + max_group - 1) // max_group
+    base, rem = divmod(n, num_groups)
+    groups = []
+    idx = 0
+    for g in range(num_groups):
+        size = base + (1 if g < rem else 0)
+        groups.append(seq[idx : idx + size])
+        idx += size
+    return groups
+
+
+def filter_skills_index_for_studios(
+    skills_index_text,
+    studio_blend,
+    task_text="",
+    max_entries=44,
+):
+    """
+    Deterministic 2-pass filter shrinking the 250+ skill index by ~82% (zero token waste)
+    while keeping 100% of mandatory studio skills and properly flattened situational studio
+    skills (ranked by track relevance), plus high-signal task keyword matches.
+    """
+    if not skills_index_text:
+        return ""
+    mandatory = {
+        s.lower()
+        for s in (
+            studio_blend.get("all_mandatory_local_skills")
+            or studio_blend.get("mandatory_local_skills")
+            or []
+        )
+    }
+    task_words = {
+        w
+        for w in re.findall(r"[a-z0-9]{3,}", normalize_text(task_text))
+        if w
+        not in (
+            "les", "des", "pour", "avec", "dans", "sur", "que", "qui", "une",
+            "est", "pas", "plus", "tout", "tous", "the", "and", "for", "with",
+        )
+    }
+
+    # Properly flatten situational_local_skills whether it is a dict {track: [skills]} or a list
+    sit_raw = studio_blend.get("situational_local_skills") or {}
+    situational_priority = {}
+    if isinstance(sit_raw, dict):
+        for track_key, sk_list in sit_raw.items():
+            track_norm = normalize_text(str(track_key).replace("_", " ").replace(".", " "))
+            track_hit = sum(1 for w in task_words if w in track_norm)
+            for sk in sk_list or []:
+                sl = str(sk).strip().lower()
+                if sl and sl not in mandatory:
+                    situational_priority[sl] = max(situational_priority.get(sl, 0), track_hit)
+    elif isinstance(sit_raw, (list, tuple, set)):
+        for sk in sit_raw:
+            sl = str(sk).strip().lower()
+            if sl and sl not in mandatory:
+                situational_priority[sl] = max(situational_priority.get(sl, 0), 0)
+
+    tier1, tier2, tier3 = [], [], []
+    for line in skills_index_text.splitlines():
+        stripped = line.strip()
+        if not stripped or not (stripped.startswith("- ") or stripped.startswith("|")):
+            continue
+        matches = re.findall(r"\*\*([^*]+)\*\*|`([^`]+)`", stripped)[:2]
+        cand_names = [(a or b or "").strip().lower() for a, b in matches if (a or b or "").strip()]
+        if not cand_names or any(n == "max-quality-arena" for n in cand_names):
+            continue
+        norm_line = normalize_text(stripped)
+        kw_score = sum(1 for w in task_words if w in norm_line)
+        if any(n in mandatory for n in cand_names):
+            tier1.append(stripped)
+        elif any(n in situational_priority for n in cand_names):
+            best_sit = max((situational_priority[n] for n in cand_names if n in situational_priority), default=0)
+            bonus = best_sit * 2 + kw_score + (2 if any(n in task_words for n in cand_names) else 0)
+            tier2.append((bonus, stripped))
+        else:
+            if kw_score >= 2 or (kw_score == 1 and any(n in task_words for n in cand_names)):
+                tier3.append((kw_score, stripped))
+
+    tier2.sort(key=lambda x: x[0], reverse=True)
+    tier3.sort(key=lambda x: x[0], reverse=True)
+    selected = tier1 + [x[1] for x in tier2] + [x[1] for x in tier3]
+    deduped = _dedupe_str_list(selected)[:max_entries]
+    if not deduped:
+        return skills_index_text[:6000]
+    header = (
+        f"# Index filtre pour studios {studio_blend.get('active_studios', [])} "
+        f"({len(deduped)} skills les plus pertinents : {len(tier1)} obligatoires, "
+        f"{min(len(tier2), max(0, len(deduped) - len(tier1)))} situationnels)\n"
+    )
+    return header + "\n".join(deduped)
+
+
+def parse_explicit_agent_count(raw_task):
+    """Detect when a user explicitly asks for N agents (e.g. '20 agents', '50 agents', 'use 12 sub-agents')."""
+    txt = normalize_text(raw_task)
+    m = re.search(r"\b(\d{1,3})\s*(?:sub[\s-]?agents?|agents?|workers?|pistes?|tracks?)\b", txt)
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val >= 2 else None
+
+
+def plan_adaptive_swarm(raw_task, studio_blend, explicit_agents=None, max_wall_minutes=None):
+    """
+    Zero-tier adaptive FoxSwarm planner (NO rigid eco/fast/studio ceiling):
+    - Honors any explicit agent count requested by the user (e.g., 10, 20, 50+ agents)
+      and executes them safely in parallel waves with hierarchical compaction.
+    - Otherwise picks a strong initial baseline and lets the Director dynamically scale
+      up or down to the exact number of specialized roles/tracks the task genuinely requires.
+    - Always allows at least 1 automatic self-correction round when Round 1 does not pass,
+      while exiting immediately on Round 1 whenever score >= target and blockers == 0.
+    """
+    user_req_count = None
+    if explicit_agents is not None:
+        try:
+            n = int(explicit_agents)
+            if n >= 2:
+                user_req_count = n
+        except (TypeError, ValueError):
+            pass
+    if user_req_count is None:
+        user_req_count = parse_explicit_agent_count(raw_task)
+    wall_budget = None
+    if max_wall_minutes is not None:
+        try:
+            wall_budget = float(max_wall_minutes) if float(max_wall_minutes) > 0.0 else None
+        except (TypeError, ValueError):
+            wall_budget = None
+
+    norm = normalize_text(raw_task)
+    words = norm.split()
+    is_hybrid = bool((studio_blend or {}).get("is_hybrid"))
+    active_count = len((studio_blend or {}).get("active_studios") or [])
+    is_small_tweak = (
+        user_req_count is None
+        and len(words) <= 32
+        and not is_hybrid
+        and any(k in norm for k in ("slogan", "logo", "icon", "icone", "button", "bouton", "fix", "corrige", "rename", "tweak", "retouche", "retire", "enleve", "remove"))
+    )
+
+    if user_req_count is not None:
+        suggested = user_req_count
+        judges = 2 if user_req_count >= 5 else 1
+        enable_grounding = user_req_count >= 4
+        target_score = 93 if user_req_count >= 5 else 91
+        max_rounds = 2
+    elif is_small_tweak:
+        suggested = 3
+        judges = 1
+        enable_grounding = False
+        target_score = 91
+        max_rounds = 2  # Exits on Round 1 if >= 91 & 0 blockers; allows 1 real fix round if Round 1 fails!
+    else:
+        suggested = max(5, 4 + active_count)
+        judges = 2
+        enable_grounding = True
+        target_score = 93
+        max_rounds = 2
+
+    return {
+        "profile": "adaptive",
+        "competitors": suggested,
+        "explicit_agent_count": user_req_count,
+        "allow_director_scaling": user_req_count is None,
+        "max_rounds": max_rounds,
+        "target_score": target_score,
+        "judges_count": judges,
+        "enable_grounding": enable_grounding,
+        "grounding_model": "flash",
+        "max_wall_minutes": wall_budget,
+        "estimated_min": "adaptive",
+    }
+
+
+def resolve_speed_profile(raw_task, studio_blend, requested_profile="auto"):
+    """
+    Backward-compatible profile helper (maps legacy 'fast'/'studio'/'marathon' callers while
+    ensuring Round 1 failures ALWAYS get an automatic correction pass).
+    """
+    prof = (requested_profile or "auto").strip().lower()
+    if prof == "marathon":
+        prof = "studio"
+    if prof == "adaptive":
+        return plan_adaptive_swarm(raw_task, studio_blend)
+    if prof not in ("fast", "studio"):
+        norm = normalize_text(raw_task)
+        words = norm.split()
+        is_fast_hint = (
+            len(words) <= 28
+            and not studio_blend.get("is_hybrid")
+            and any(k in norm for k in ("slogan", "logo", "icone", "composant", "bouton", "script", "plan", "resume", "corrige", "fix", "prompt", "carte"))
+        )
+        prof = "fast" if is_fast_hint else "studio"
+
+    presets = {
+        "fast": {
+            "profile": "fast",
+            "competitors": 3,
+            "max_rounds": 2,
+            "target_score": 91,
+            "judges_count": 1,
+            "enable_grounding": False,
+            "grounding_model": "flash",
+            "estimated_min": "3 to 6 min",
+        },
+        "studio": {
+            "profile": "studio",
+            "competitors": 5,
+            "max_rounds": 2,
+            "target_score": 93,
+            "judges_count": 2,
+            "enable_grounding": True,
+            "grounding_model": "flash",
+            "estimated_min": "8 to 15 min",
+        },
+    }
+    return dict(presets[prof])
+
+
+# ---------------------------------------------------------------------------
+# CONTEXT-ENGINEERING COMPACTORS & DETERMINISTIC 0-TOKEN PREFLIGHT PROBES
+# ---------------------------------------------------------------------------
+def compact_candidates_for_synthesis(
+    candidates,
+    max_chars_per_candidate=14000,
+    max_total_chars=65000,
+):
+    """
+    Bound candidate payload size before Synthesis to prevent 500 KB context flooding
+    and lost-in-the-middle degradation while preserving key architectural breakthroughs.
+    """
+    if not candidates:
+        return []
+    budget_each = max(2500, min(max_chars_per_candidate, max_total_chars // max(1, len(candidates))))
+    compacted = []
+    for c in candidates:
+        if not isinstance(c, dict):
+            compacted.append(str(c)[:budget_each])
+            continue
+        item = dict(c)
+        sol = str(item.get("solution") or "")
+        if len(sol) > budget_each:
+            head_len = int(budget_each * 0.75)
+            tail_len = max(400, budget_each - head_len - 80)
+            item["solution"] = (
+                sol[:head_len]
+                + f"\n\n[... {len(sol) - head_len - tail_len} chars compacted to keep synthesis focused ...]\n\n"
+                + sol[-tail_len:]
+            )
+            item["_compacted_from_chars"] = len(sol)
+        compacted.append(item)
+    return compacted
+
+
+def format_benchmark_rubric_compact(studio_blend):
+    """Build a dense, high-signal world benchmark rubric payload for the Benchmark Judge."""
+    rub = studio_blend.get("world_benchmark_rubric") or {}
+    by_studio = rub.get("by_studio") or {}
+    out = {
+        "reference_standards": rub.get("reference_standards") or [],
+        "blend_weights": rub.get("blend_weights") or {},
+        "studios": {},
+    }
+    for sid, info in by_studio.items():
+        out["studios"][sid] = {
+            "display_name": info.get("display_name", sid),
+            "weight": info.get("weight", 1.0),
+            "97_to_100_world_class": info.get("97_to_100_world_class", ""),
+            "90_to_96_strong": info.get("90_to_96_strong", ""),
+            "below_80_reject_or_prototype": info.get("below_80_reject_or_prototype", ""),
+        }
+    return out
+
+
+_RULE_HOME_RE = re.compile(r'(?:[A-Za-z]:\\Users\\[^\\\s"\'`]+|/(?:Users|home)/[^/\s"\'`]+)')
+_GATE_ECHO_RE = re.compile(r"^[A-Za-z0-9 &/+.,()-]{3,58}\s+[Gg]ate(?:\s*\([^)]*\))?\s*:\s*")
+_LONG_EG_PAREN_RE = re.compile(r"\((?:e\.g\.|for example|such as)\s+([^)]{38,})\)", re.I)
+_RULE_COMPACT_SUBS = (
+    (re.compile(r"\s*\((?:\\u2014|\\u2013|\u2014|\u2013)\)"), ""),
+    (re.compile(r"\bzero\b", re.I), "0"),
+    (re.compile(r"\bvisually inspect(?:ed)? via\b", re.I), "inspect via"),
+    (re.compile(r"\bbecause this mission blends multiple studios \([^)]+\),\s*", re.I), ""),
+    (re.compile(r"\bwithout prior\b", re.I), "w/o"),
+    (re.compile(r"\bwithout\b", re.I), "w/o"),
+    (re.compile(r"\binstead of\b", re.I), "not"),
+    (re.compile(r"\band/or\b", re.I), "/"),
+    (re.compile(r"\bexplicit user confirmation\b", re.I), "user confirmation"),
+    (re.compile(r"\bwhen (?:producing|building)\b", re.I), "for"),
+    (re.compile(r"\bobserved in the current run\b", re.I), "this run"),
+    (re.compile(r"\bacross all touched files\b", re.I), "on touched files"),
+    (re.compile(r"\bacross every viewport\b", re.I), "on all viewports"),
+    (re.compile(r"\s*\((?:verification-before-completion|systematic-debugging Iron Law violation)\)"), ""),
+    (re.compile(r"\bwhere clean decomposition improves clarity\b", re.I), ""),
+)
+
+
+def _trim_eg_paren(match):
+    parts = [p.strip() for p in re.split(r",\s*|\s*/\s*", match.group(1)) if p.strip()]
+    return f"(e.g. {', '.join(parts[:2])})" if len(parts) > 2 else match.group(0)
+
+
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)[.!?](?=\s)")
+_KEYFRAMES_EXCLUDED_GATE_IDS = frozenset({"vm_probe_spec", "vm_audio_loudness_and_sync"})
+_KEYFRAMES_FFMPEG_MP4_RE = re.compile(
+    r"(?:\b(?:ffmpeg|ffprobe)\b[^\n]*(?:\bfinal\s+mp4\b|\bmp4\b|\bebur128\b|\bloudness\b|\bfull\s+(?:mp4|encode|export)\b)"
+    r"|\b(?:final\s+mp4|full\s+mp4\s+export)\b[^\n]*(?:\bffmpeg\b|\bffprobe\b|\bloudness\b|\bebur128\b|\blufs\b))",
+    re.IGNORECASE,
+)
+_KEYFRAMES_PROBE_TAIL_RE = re.compile(r"\s+and\s+probe/loudness\s+JSON\s+metrics\.?", re.IGNORECASE)
+
+
+def truncate_clean_boundary(text, max_chars, suffix="..."):
+    """Cut at last sentence boundary (. ! ? newline) >= 60% of max_chars, else whitespace word boundary."""
+    s = "" if text is None else str(text)
+    if max_chars is None:
+        return s
+    limit = int(max_chars)
+    if limit <= 0:
+        return ""
+    if len(s) <= limit:
+        return s
+    suf = "" if suffix is None else str(suffix)
+    if limit <= len(suf):
+        return s[:limit]
+    body_limit = limit - len(suf)
+    use_suf_after_punct = bool(suf) and suf not in ("...", "\u2026")
+    punct_cap = body_limit if use_suf_after_punct else limit
+
+    best_end, best_is_punct = -1, False
+    for m in _SENTENCE_BOUNDARY_RE.finditer(s, 0, min(len(s), punct_cap + 1)):
+        if m.end() <= punct_cap and m.end() * 5 >= limit * 3:
+            best_end, best_is_punct = m.end(), True
+
+    nl_window = s[: body_limit + 1]
+    nl_pos = nl_window.rfind("\n")
+    while nl_pos > 0:
+        cand_nl = s[:nl_pos].rstrip(" \t\r")
+        if cand_nl and len(cand_nl) * 5 >= limit * 3:
+            if len(cand_nl) > best_end:
+                best_end, best_is_punct = len(cand_nl), cand_nl[-1] in ".!?"
+            break
+        nl_pos = nl_window.rfind("\n", 0, nl_pos)
+
+    if best_end > 0:
+        piece = s[:best_end].rstrip()
+        if best_is_punct:
+            return (piece + suf)[:limit] if use_suf_after_punct else piece
+        return piece.rstrip(" ,;:-") + suf
+
+    for m in reversed(list(re.finditer(r"\s+", s[: body_limit + 1]))):
+        cand = s[: m.start()].rstrip(" ,;:\t\r\n-")
+        if cand:
+            return cand if (cand[-1] in ".!?" and not use_suf_after_punct) else (cand + suf)
+    return s[:body_limit] + suf
+
+
+def _is_keyframes_first_contradictory_gate(gate_id, text):
+    if str(gate_id or "").strip().lower() in _KEYFRAMES_EXCLUDED_GATE_IDS:
+        return True
+    return bool(_KEYFRAMES_FFMPEG_MP4_RE.search(str(text or "")))
+
+
+def _slim_rule_line(text, strip_gate_echo=False, max_chars=235):
+    s = strip_long_dashes(str(text or "").strip())
+    s = _RULE_HOME_RE.sub("~", s)
+    if strip_gate_echo:
+        s = _GATE_ECHO_RE.sub("", s)
+    s = _LONG_EG_PAREN_RE.sub(_trim_eg_paren, s)
+    for pat, rep in _RULE_COMPACT_SUBS:
+        s = pat.sub(rep, s)
+    s = re.sub(r"\s+([,.;:])", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if max_chars and len(s) > max_chars:
+        s = truncate_clean_boundary(s, max_chars)
+    return s
+
+
+def format_studio_rules_brief(studio_blend, keyframes_first=False):
+    """Return rules/gates/anti-patterns pack; filters final-MP4 FFmpeg/loudness gates when keyframes_first=True."""
+    kf = bool(keyframes_first)
+    anti_out = []
+    seen_dash_rule = False
+    for raw in studio_blend.get("anti_patterns_instant_reject") or []:
+        raw_str = _KEYFRAMES_PROBE_TAIL_RE.sub(".", str(raw or "")) if kf else str(raw or "")
+        if kf and _is_keyframes_first_contradictory_gate("", raw_str):
+            continue
+        line = _slim_rule_line(raw_str, max_chars=185)
+        if not line:
+            continue
+        low = line.lower()
+        if ("em-dash" in low or "en-dash" in low) and low.startswith("any "):
+            if seen_dash_rule:
+                continue
+            seen_dash_rule = True
+            line = "Any em-dash or en-dash in UI copy, titles, specs, comments, or deliverables."
+        anti_out.append(line)
+    billing_rules = [
+        _slim_rule_line(r, max_chars=185)
+        for r in (studio_blend.get("billing_and_tool_rules") or [])
+        if str(r or "").strip() and not (kf and _is_keyframes_first_contradictory_gate("", r))
+    ]
+    hard_gates = [
+        f"{g.get('id', 'gate')}: {_slim_rule_line(g.get('check', ''), strip_gate_echo=True, max_chars=235)}"
+        for g in (studio_blend.get("hard_quality_gates") or [])
+        if not (kf and _is_keyframes_first_contradictory_gate(g.get("id"), g.get("check")))
+    ]
+    return {
+        "active_studios": studio_blend.get("active_studios") or [],
+        "silent_verification_only": True,
+        "silent_rule": "All QA, captures, linters, and renders MUST run headless/silent (0 visible windows/popups).",
+        "billing_and_tool_rules": _dedupe_str_list(billing_rules),
+        "hard_quality_gates": hard_gates,
+        "anti_patterns_instant_reject": _dedupe_str_list(anti_out),
+    }
+
+
+def render_studio_rules_text(rules_brief, compact=False):
+    """Render studio_rules_brief as clean Swarm-style plain text (zero raw ## or ** noise)."""
+    studios = ", ".join(rules_brief.get("active_studios") or []) or "general"
+    lines = [
+        f"- Active studios: {studios}",
+        f"- Silent QA: {rules_brief.get('silent_rule', 'headless/silent only')}",
+    ]
+    sections = (
+        (("Hard quality gates", "hard_quality_gates"), ("Instant-reject anti-patterns", "anti_patterns_instant_reject"))
+        if compact
+        else (
+            ("Tool & workflow rules", "billing_and_tool_rules"),
+            ("Hard quality gates", "hard_quality_gates"),
+            ("Instant-reject anti-patterns", "anti_patterns_instant_reject"),
+        )
+    )
+    for label, key in sections:
+        items = rules_brief.get(key) or []
+        if items:
+            lines.append(f"\n{label}")
+            lines.extend(f"- {x}" for x in items)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# SWARM-GRADE CLEAN PLAIN-TEXT BRIEF FORMATTERS (ZERO RAW ## / ** / JSON WALLS)
+# ---------------------------------------------------------------------------
+def attach_arena_tag(prompt, run_id, agent_key):
+    """Append compact machine-tracking tag cleanly at the end so Line 1 is a clean Role header."""
+    body = str(prompt or "").rstrip()
+    return f"{body}\n\n[ARENA_TAG run={run_id} agent={agent_key}]"
+
+
+def _strip_raw_md_symbols(text):
+    """Strip raw leading # headings and ** bold wrappers so Antigravity plain-text bubbles stay spotless."""
+    s = strip_long_dashes(str(text or "").strip())
+    s = re.sub(r"(?m)^#{1,6}\s+", "", s)
+    s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+    return s
+
+
+def format_markdown_bullets(items, empty_text="(none)", max_items=None, max_item_chars=None):
+    """Format a sequence of strings as clean plain-text bullets without mid-word truncation."""
+    cleaned = []
+    for raw in items or []:
+        s = _strip_raw_md_symbols(raw)
+        if not s:
+            continue
+        if max_item_chars and len(s) > max_item_chars:
+            s = truncate_clean_boundary(s, max_item_chars)
+        cleaned.append(s)
+    if max_items is not None:
+        cleaned = cleaned[: int(max_items)]
+    if not cleaned:
+        return f"- {empty_text}"
+    return "\n".join(f"- {x}" for x in cleaned)
+
+
+def write_run_brief_file(run_id, content, runs_dir=RUNS_DIR_PATH):
+    """Persist the full shared project dossier to runs/<run_id>/brief.md for Just-in-Time reading."""
+    run_dir = os.path.join(runs_dir, str(run_id))
+    os.makedirs(run_dir, exist_ok=True)
+    brief_path = os.path.join(run_dir, "brief.md")
+    _atomic_write_text(brief_path, strip_long_dashes(str(content or "")))
+    return brief_path
+
+
+def sanitize_goal_field(value, max_chars=None):
+    """Sanitize optional goal title/subtitle to single-line plain text with zero long dashes."""
+    if value is None:
+        return ""
+    cleaned = re.sub(r"\s+", " ", _strip_raw_md_symbols(value)).strip()
+    if max_chars and len(cleaned) > max_chars:
+        cleaned = truncate_clean_boundary(cleaned, max_chars, suffix="").rstrip(" ,;:-")
+    return cleaned
+
+
+def resolve_goal_update_payload(arg_goal_title="", arg_goal_subtitle="", director_pack=None):
+    """Merge Args goal fields with Stage 1 director_pack; emit payload only when Stage 1 fills an omitted field."""
+    a_title = sanitize_goal_field(arg_goal_title, max_chars=96)
+    a_sub = sanitize_goal_field(arg_goal_subtitle, max_chars=140)
+    dp = director_pack if isinstance(director_pack, dict) else {}
+    d_title = sanitize_goal_field(dp.get("goal_title"), max_chars=96)
+    d_sub = sanitize_goal_field(dp.get("goal_subtitle"), max_chars=140)
+    eff_title, eff_sub = a_title or d_title, a_sub or d_sub
+    if (not a_title and d_title) or (not a_sub and d_sub):
+        return eff_title, eff_sub, {"goal_title": eff_title, "goal_subtitle": eff_sub}
+    return eff_title, eff_sub, None
+
+
+def resolve_grounding_enabled(preset_enable_grounding, explicit_enable_grounding=None, skip_grounding="auto", fast_start_enabled=False):
+    """Resolve Stage 1 grounding flag for Fast-Start (skip_grounding='auto') and legacy runs."""
+    if isinstance(skip_grounding, bool):
+        return False if skip_grounding else (True if explicit_enable_grounding is None else bool(explicit_enable_grounding))
+    skip_str = str("auto" if skip_grounding is None else skip_grounding).strip().lower()
+    if skip_str in ("true", "1", "yes", "always"):
+        return False
+    if skip_str in ("false", "0", "no", "never"):
+        return True if explicit_enable_grounding is None else bool(explicit_enable_grounding)
+    if fast_start_enabled:
+        return bool(explicit_enable_grounding is True)
+    return bool(preset_enable_grounding) if explicit_enable_grounding is None else bool(explicit_enable_grounding)
+
+
+def _coerce_clean_str_list(raw_items):
+    if raw_items is None:
+        return []
+    seq = raw_items
+    if isinstance(raw_items, str):
+        s = raw_items.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                seq = parsed if isinstance(parsed, list) else [s]
+            except Exception:
+                seq = [s]
+        else:
+            seq = [s]
+    elif not isinstance(raw_items, (list, tuple, set)):
+        seq = [raw_items]
+    return _dedupe_str_list([_strip_raw_md_symbols(x) for x in seq if x is not None and _strip_raw_md_symbols(x)])
+
+
+def _coerce_track_field(value, joiner=", "):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return joiner.join(p for p in (re.sub(r"\s+", " ", _strip_raw_md_symbols(x)).strip() for x in value if x is not None) if p)
+    return _strip_raw_md_symbols(value).strip()
+
+
+def normalize_preplanned_tracks(raw_tracks):
+    """Return sanitized track dicts keeping only entries with non-empty name and strategy."""
+    seq = raw_tracks
+    if isinstance(raw_tracks, str):
+        s = raw_tracks.strip()
+        if not s.startswith("["):
+            return []
+        try:
+            seq = json.loads(s)
+        except Exception:
+            return []
+    if not isinstance(seq, (list, tuple)):
+        return []
+    out = []
+    for entry in seq:
+        if not isinstance(entry, dict):
+            continue
+        name = re.sub(r"\s+", " ", _strip_raw_md_symbols(entry.get("name") or "")).strip()[:96]
+        strategy = _coerce_track_field(entry.get("strategy"), joiner="; ")
+        if not name or not strategy:
+            continue
+        out.append({
+            "name": name,
+            "strategy": strategy,
+            "owned_scope": _coerce_track_field(entry.get("owned_scope"), joiner=", "),
+            "do_not_touch": _coerce_track_field(entry.get("do_not_touch"), joiner=", "),
+            "deliverable_contract": _coerce_track_field(entry.get("deliverable_contract"), joiner="; "),
+        })
+    return out
+
+
+_SCOPE_GENERIC_NON_PATHS = frozenset({
+    "all", "any", "everything", "entire repo", "whole repo", "entire workspace",
+    "whole workspace", "entire project", "whole project", "none", "n/a", "na", "tbd", "todo",
+})
+_SCOPE_PURE_WILDCARD_RE = re.compile(r"^(?:\./)*[*?]+(?:/[*?.]+)*$")
+_SHARPEN_CONV_RE = re.compile(
+    r"^(?:hey|hi|hello|salut|bonjour|coucou|yo|please|stp|svp|"
+    r"can\s+you|could\s+you|would\s+you|peux[\s-]+tu|pourrais[\s-]+tu|est[\s-]+ce\s+que|"
+    r"make\s+me|build\s+me|create\s+me|write\s+me|give\s+me|help\s+me|"
+    r"fais[\s-]+moi|cree[\s-]+moi|je\s+veux|j'aimerais|i\s+want|i\s+need|let's|lets)\b",
+    re.IGNORECASE,
+)
+_SHARPEN_VAGUE_RE = re.compile(
+    r"\b(?:something\s+(?:cool|nice|good|modern|clean|awesome)|"
+    r"make\s+it\s+(?:better|nicer|prettier|cleaner|cooler|modern|pop)|"
+    r"just\s+(?:fix|improve|upgrade|clean|redo)\s+(?:it|this|everything)|"
+    r"un\s+truc|quelque\s+chose\s+de|plus\s+(?:beau|joli|propre|moderne)|"
+    r"rend(?:s|re)?\s+(?:ca|cela)\s+plus|trop\s+bien)\b",
+    re.IGNORECASE,
+)
+_SHARPEN_PATH_RE = re.compile(
+    r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|"
+    r"\b[A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|css|scss|html|json|md|gd|sql|go|rs|swift|kt|vue|svelte|png|webp|mp4|svg)\b)"
+)
+_SHARPEN_SPEC_RE = re.compile(
+    r"(?:\b[a-z][a-z0-9]*_[a-z0-9_]+\b|\b[a-z]+[A-Z][A-Za-z0-9]+\b|"
+    r"\b\d+(?:\.\d+)?\s*(?:px|ms|fps|mb|mib|gb|kb|lufs|%|hz|dpi|pt|rem|s)\b|"
+    r"\b\d{3,4}x\d{3,4}\b|#[0-9a-fA-F]{3,6}\b|\b\d+(?:\.\d+)?:\d+\b|`[^`]{2,}`|--[a-z][a-z0-9-]+|"
+    r"\b(?:pytest|unittest|vitest|jest|playwright|py_compile|tsc|eslint|ruff|cargo\s+test|go\s+test|"
+    r"npm\s+(?:test|run)|node\s+--test|exit\s+(?:code\s+)?0|read_file|wcag|aria-[a-z-]+|"
+    r"http\s*\d{3}|headless|rollback|disjoint|snapshot|schema|endpoint)\b)",
+    re.IGNORECASE,
+)
+_SHARPEN_GENERIC_CHECK_RE = re.compile(
+    r"^(?:check|test|verify|make\s+sure|ensure|confirm|valide\w*|verifie\w*)\s+"
+    r"(?:it|that|everything|this|all|ca|tout)(?:\s+(?:works|passes|looks\s+good|is\s+ok|is\s+good|properly|correctly|marche|fonctionne))?\.?$",
+    re.IGNORECASE,
+)
+_SHARPEN_VERIFY_CUE_RE = re.compile(
+    r"\b(?:pytest|unittest|vitest|jest|playwright|py_compile|tsc|eslint|ruff|npm\s+test|node\s+--test|"
+    r"exit\s+(?:code\s+)?0|verify|verification|assert|test\s+suite|headless|screenshot|read_file|criteria)\b",
+    re.IGNORECASE,
+)
+
+
+def _path_within(base, target):
+    try:
+        return os.path.commonpath([base, target]) == base
+    except (OSError, ValueError):
+        return False
+
+
+def _split_scope_tokens(raw_scope):
+    if raw_scope is None:
+        return []
+    chunks = list(raw_scope) if isinstance(raw_scope, (list, tuple, set)) else [raw_scope]
+    out = []
+    for chunk in chunks:
+        if chunk is not None:
+            for part in re.split(r"[,;\n]+", str(chunk)):
+                cleaned = strip_long_dashes(part).strip().strip("`'\" ").strip()
+                if cleaned:
+                    out.append(cleaned)
+    return out
+
+
+def _normalize_scope_path(raw_token, cwd=None):
+    tok = strip_long_dashes(str(raw_token or "")).strip().strip("`'\" ").strip()
+    if not tok:
+        return None, "empty_scope"
+    if tok.lower() in _SCOPE_GENERIC_NON_PATHS:
+        return None, "wildcard_or_generic_scope"
+    slash_tok = tok.replace("\\", "/")
+    if _SCOPE_PURE_WILDCARD_RE.match(slash_tok):
+        return None, "wildcard_only_scope"
+    stripped = re.sub(r"(?:/\*\*|/\*)+$", "", slash_tok).rstrip("/")
+    if not stripped or stripped in (".", "./"):
+        return None, "root_or_wildcard_scope"
+    if any(ch in stripped for ch in ("*", "?", "[", "]")):
+        return None, "wildcard_scope"
+    if " " in stripped and "/" not in stripped and "." not in os.path.basename(stripped) and not (cwd and os.path.exists(os.path.join(cwd, stripped))):
+        return None, "non_path_scope"
+    if cwd:
+        real_cwd = os.path.realpath(os.path.abspath(cwd))
+        raw_os = stripped.replace("/", os.sep)
+        cand = os.path.abspath(raw_os) if os.path.isabs(raw_os) else os.path.abspath(os.path.join(real_cwd, raw_os))
+        real_cand = os.path.realpath(cand)
+        if not _path_within(real_cwd, real_cand):
+            return None, "scope_outside_workspace"
+        rel = os.path.relpath(real_cand, real_cwd).replace("\\", "/")
+        return (None, "root_or_outside_scope") if (rel in ("", ".", "..") or rel.startswith("../")) else (rel, "ok")
+    norm_p = posixpath.normpath(stripped)
+    if norm_p in ("", ".", "..", "/") or norm_p.startswith("../") or re.fullmatch(r"[A-Za-z]:/?", norm_p):
+        return None, "root_or_outside_scope"
+    return norm_p, "ok"
+
+
+def are_track_scopes_disjoint(angles, cwd=None):
+    """Validate that every track declares concrete, non-overlapping file/directory scopes."""
+    def _no(reason):
+        return {"disjoint": False, "reason": reason, "resolved_paths": []}
+
+    if not isinstance(angles, (list, tuple)) or not angles:
+        return _no("no_tracks")
+    entries = []
+    for idx, angle in enumerate(angles, start=1):
+        if not isinstance(angle, dict):
+            return _no(f"invalid_track_entry: track {idx}")
+        t_name = strip_long_dashes(str(angle.get("name") or f"Track {idx}")).strip() or f"Track {idx}"
+        tokens = _split_scope_tokens(angle.get("owned_scope"))
+        if not tokens:
+            return _no(f"missing_owned_scope: {t_name}")
+        t_paths, seen_t = [], set()
+        for tok in tokens:
+            norm_p, err = _normalize_scope_path(tok, cwd=cwd)
+            if err != "ok" or not norm_p:
+                return _no(f"{err}: {t_name} ({tok})")
+            segs = tuple(os.path.normcase(s) for s in norm_p.split("/") if s)
+            if segs and segs not in seen_t:
+                seen_t.add(segs)
+                t_paths.append((norm_p, segs))
+        entries.append((t_name, t_paths))
+    for i, (name_a, paths_a) in enumerate(entries):
+        for name_b, paths_b in entries[i + 1 :]:
+            for rel_a, segs_a in paths_a:
+                for rel_b, segs_b in paths_b:
+                    n = min(len(segs_a), len(segs_b))
+                    if segs_a[:n] == segs_b[:n]:
+                        return _no(f"overlap: '{name_a}' ({rel_a}) conflicts with '{name_b}' ({rel_b})")
+    resolved, seen_all = [], set()
+    for _, t_paths in entries:
+        for rel_p, segs in t_paths:
+            if segs not in seen_all:
+                seen_all.add(segs)
+                resolved.append(rel_p)
+    return {"disjoint": True, "reason": "ok", "resolved_paths": resolved}
+
+
+def is_request_already_sharpened(raw_task, sharpened_task="", must_haves=None, verification_checks=None, tracks=None):
+    """Return {'sharpened': bool, 'reason': str} gating Fast-Start against raw, vague, or unsharpened specs."""
+    def _ans(ok, reason):
+        return {"sharpened": ok, "reason": reason}
+
+    raw_c = _strip_raw_md_symbols(raw_task or "")
+    sharp_c = _strip_raw_md_symbols(sharpened_task or "")
+    mh_list = _coerce_clean_str_list(must_haves)
+    vc_list = _coerce_clean_str_list(verification_checks)
+    tr_list = normalize_preplanned_tracks(tracks)
+    if not raw_c and not sharp_c:
+        return _ans(False, "empty_request")
+    n_raw, n_sharp = normalize_text(raw_c), normalize_text(sharp_c)
+    raw_conv = bool(_SHARPEN_CONV_RE.match(n_raw) or _SHARPEN_VAGUE_RE.search(n_raw))
+    sharp_conv = bool(n_sharp and (_SHARPEN_CONV_RE.match(n_sharp) or _SHARPEN_VAGUE_RE.search(n_sharp)))
+    sub_mh = [m for m in mh_list if len(m) >= 15 and (normalize_text(m) != n_raw or len(raw_c) >= 180)]
+    conc_vc = [v for v in vc_list if len(v) >= 12 and not _SHARPEN_GENERIC_CHECK_RE.match(normalize_text(v).strip())]
+    combined = "\n".join(
+        [sharp_c or raw_c] + sub_mh + conc_vc
+        + [" ".join(x for x in (t.get("strategy"), t.get("owned_scope"), t.get("deliverable_contract")) if x) for t in tr_list]
+    )
+    hits = len({m.group(0).lower() for m in _SHARPEN_PATH_RE.finditer(combined)} | {m.group(0).lower() for m in _SHARPEN_SPEC_RE.finditer(combined)})
+    if sharp_c or mh_list or vc_list or tr_list:
+        if sharp_c:
+            if sharp_conv:
+                return _ans(False, "conversational_or_vague_sharpened_task")
+            if len(sharp_c) < 50:
+                return _ans(False, "sharpened_task_too_short")
+            if n_sharp == n_raw and (raw_conv or len(raw_c) < 160):
+                return _ans(False, "sharpened_task_echoes_raw_prompt")
+        elif raw_conv or len(raw_c) < 120:
+            return _ans(False, "missing_sharpened_task_for_raw_prompt")
+        det_tr = sum(1 for t in tr_list if len(t.get("strategy") or "") >= 24 or (len(t.get("strategy") or "") >= 5 and (bool(t.get("owned_scope")) or len(t.get("deliverable_contract") or "") >= 12)))
+        if tr_list and det_tr == 0 and all(len(t.get("strategy") or "") < 24 for t in tr_list):
+            return _ans(False, "unsharpened_tracks_missing_detail")
+        if len(sub_mh) < 2 and not (len(sub_mh) >= 1 and det_tr >= 2):
+            return _ans(False, "missing_substantive_must_haves")
+        if not conc_vc:
+            return _ans(False, "missing_concrete_verification_checks")
+        if hits < 2:
+            return _ans(False, "missing_concrete_technical_details")
+        return _ans(True, "sharpened_spec_verified")
+    if raw_conv:
+        return _ans(False, "conversational_or_vague_prompt")
+    if len(raw_c) < 220:
+        return _ans(False, "short_unsharpened_prompt")
+    bullets = sum(1 for ln in raw_c.splitlines() if re.match(r"^\s*(?:[-*]|\d+[.)])\s+\S", ln))
+    if bullets >= 3 and hits >= 3 and _SHARPEN_VERIFY_CUE_RE.search(n_raw):
+        return _ans(True, "structured_technical_spec")
+    return _ans(False, "unstructured_raw_prompt")
+
+
+def build_fast_start_director_pack(
+    raw_task,
+    goal_title="",
+    goal_subtitle="",
+    tracks=None,
+    sharpened_task="",
+    must_haves=None,
+    verification_checks=None,
+    look_dev="",
+    shared_contracts=None,
+    studio_blend=None,
+    execution_mode="auto",
+):
+    """Build a complete dash-free director_pack matching director_schema plus goal_title/goal_subtitle."""
+    blend = studio_blend if isinstance(studio_blend, dict) else {}
+    clean_raw = _strip_raw_md_symbols(raw_task)
+    angles = normalize_preplanned_tracks(tracks)
+    clean_sharpened = _strip_raw_md_symbols(sharpened_task) if str(sharpened_task or "").strip() else clean_raw
+    clean_must_haves = _coerce_clean_str_list(must_haves) or ([clean_sharpened] if clean_sharpened else [])
+    is_video_kf = "video_motion" in set(blend.get("active_studios") or [])
+    clean_checks = _coerce_clean_str_list(verification_checks) or _dedupe_str_list([
+        _slim_rule_line(g.get("check", ""), strip_gate_echo=True, max_chars=180)
+        for g in (blend.get("hard_quality_gates") or [])
+        if isinstance(g, dict)
+        and str(g.get("check") or "").strip()
+        and not (is_video_kf and _is_keyframes_first_contradictory_gate(g.get("id"), g.get("check")))
+    ])[:3] or ["Verify every requirement and shared contract with concrete proof and exit code 0."]
+    clean_look_dev = _strip_raw_md_symbols(look_dev) if str(look_dev or "").strip() else ""
+    if not clean_look_dev:
+        stds = [strip_long_dashes(str(s)).strip() for s in ((blend.get("world_benchmark_rubric") or {}).get("reference_standards") or [])[:4] if str(s).strip()]
+        clean_look_dev = f"Flagship studio craft anchored in {'; '.join(stds)}. Zero AI slop, zero long dashes." if stds else "World-class studio craft, zero AI slop, zero long dashes."
+    clean_contracts = _coerce_clean_str_list(shared_contracts)
+    selected_skills = _dedupe_str_list([strip_long_dashes(str(s)).strip() for s in (blend.get("mandatory_local_skills") or [])[:8] if str(s).strip()])
+    selected_mcps = _dedupe_str_list([
+        strip_long_dashes(str(m.get("server") if isinstance(m, dict) else m)).strip()
+        for m in (blend.get("mandatory_mcp_servers") or [])[:6]
+        if (m.get("server") if isinstance(m, dict) else str(m).strip())
+    ])
+    expert_terms = _dedupe_str_list([_strip_raw_md_symbols(v) for v in (blend.get("curated_vocabulary") or [])[:6] if _strip_raw_md_symbols(v)])
+    pb_rules = [
+        _slim_rule_line(r, max_chars=180)
+        for r in (blend.get("billing_and_tool_rules") or [])[:4]
+        if str(r).strip() and not (is_video_kf and _is_keyframes_first_contradictory_gate("", r))
+    ]
+    if selected_skills:
+        pb_rules.insert(0, "Apply active studio skills: " + ", ".join(selected_skills[:6]) + ".")
+    skills_playbook = (
+        "\n".join(f"{i}. {r}" for i, r in enumerate(_dedupe_str_list(pb_rules), start=1))
+        if pb_rules
+        else "1. Apply active studio quality gates, honor all shared contracts, and verify with concrete proofs."
+    )
+    req_mode = str(execution_mode or "auto").strip().lower()
+    if req_mode in ("compete", "parallel_builders"):
+        resolved_mode = req_mode
+    else:
+        resolved_mode = "parallel_builders" if (sum(1 for a in angles if a.get("owned_scope")) >= 2 or clean_contracts or len(angles) >= 8) else "compete"
+    return sanitize_payload_dashes({
+        "goal_title": sanitize_goal_field(goal_title, max_chars=96),
+        "goal_subtitle": sanitize_goal_field(goal_subtitle, max_chars=140),
+        "sharpened_task": clean_sharpened,
+        "expert_terms_and_analogies": expert_terms,
+        "look_dev_and_anti_slop": clean_look_dev,
+        "skills_playbook": skills_playbook,
+        "selected_skills": selected_skills,
+        "selected_mcp_servers": selected_mcps,
+        "must_haves": clean_must_haves,
+        "verification_checks": clean_checks,
+        "execution_mode": resolved_mode,
+        "shared_contracts": clean_contracts,
+        "angles": angles,
+    })
+
+
+def build_run_brief_document(
+    raw_task,
+    director_pack,
+    studio_rules_text,
+    grounding_text="",
+    shared_contracts=None,
+    curated_vocab_text="",
+    benchmark_rubric_text="",
+):
+    """Build the complete single-source project dossier saved once to runs/<run_id>/brief.md."""
+    parts = ["FoxSwarm Project Dossier (Full Shared Reference)"]
+    g_title = sanitize_goal_field(director_pack.get("goal_title"), max_chars=96)
+    g_sub = sanitize_goal_field(director_pack.get("goal_subtitle"), max_chars=140)
+    if g_title or g_sub:
+        parts.append("\n".join(x for x in ("Goal", g_title, g_sub) if x))
+    parts.extend([
+        f"Sharpened Brief\n{_strip_raw_md_symbols(director_pack.get('sharpened_task') or raw_task)}",
+        f"Original User Request\n{_strip_raw_md_symbols(raw_task)}",
+    ])
+    if shared_contracts:
+        parts.append("Shared Cross-Module Contracts\n" + format_markdown_bullets(shared_contracts))
+    if director_pack.get("must_haves"):
+        parts.append("Must-Haves\n" + format_markdown_bullets(director_pack.get("must_haves")))
+    if director_pack.get("verification_checks"):
+        parts.append("Verification Checks\n" + format_markdown_bullets(director_pack.get("verification_checks")))
+    if director_pack.get("look_dev_and_anti_slop"):
+        parts.append("Look-Dev & Anti-Slop\n" + _strip_raw_md_symbols(director_pack["look_dev_and_anti_slop"]))
+    if director_pack.get("expert_terms_and_analogies"):
+        parts.append("Expert Terms & Analogies\n" + format_markdown_bullets(director_pack.get("expert_terms_and_analogies")))
+    if curated_vocab_text:
+        parts.append(curated_vocab_text.strip())
+    if director_pack.get("skills_playbook"):
+        parts.append("Skills Playbook\n" + _strip_raw_md_symbols(director_pack["skills_playbook"]))
+    if studio_rules_text:
+        parts.append("Studio Rules & Gates\n" + studio_rules_text.strip())
+    if benchmark_rubric_text:
+        parts.append(benchmark_rubric_text.strip())
+    if grounding_text:
+        parts.append(grounding_text.strip())
+    return "\n\n".join(p for p in parts if p) + "\n"
+
+
+def filter_contracts_for_scope(shared_contracts, owned_scope="", angle_name=""):
+    """Keep all shared contracts when compact (<= 6), or prioritize contracts touching owned_scope."""
+    contracts = [strip_long_dashes(str(c).strip()) for c in (shared_contracts or []) if str(c).strip()]
+    if len(contracts) <= 6:
+        return contracts
+    tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9_./-]{3,}", f"{owned_scope} {angle_name}".lower())
+        if tok not in ("src", "app", "the", "and", "for", "with", "all")
+    }
+    if not tokens:
+        return contracts
+    matched = [c for c in contracts if any(t in c.lower() for t in tokens)]
+    return matched if matched else contracts
+
+
+def compact_raw_request_for_downstream(raw_task, max_chars=2400):
+    """Preserve full user request when concise, or bound massive specs cleanly on word boundaries."""
+    text = _strip_raw_md_symbols(raw_task)
+    if not text or not max_chars or len(text) <= max_chars:
+        return text
+    head_len = int(max_chars * 0.72)
+    tail_len = max(320, max_chars - head_len - 72)
+    head = truncate_clean_boundary(text, head_len, suffix="").rstrip()
+    tail_start = max(len(head), len(text) - tail_len)
+    ws_match = re.search(r"\s+", text[tail_start:])
+    tail = text[tail_start + ws_match.end() :].lstrip() if ws_match and (tail_start + ws_match.end() < len(text) - 40) else text[tail_start:].lstrip()
+    omitted = max(0, len(text) - len(head) - len(tail))
+    return f"{head}\n\n[... {omitted} chars omitted; full request is in brief.md ...]\n\n{tail}"
+
+
+def format_curated_vocabulary_markdown(studio_blend):
+    """Return an offline domain vocabulary section ONLY when active studios declare curated_vocabulary."""
+    vocab = studio_blend.get("curated_vocabulary") or []
+    if not vocab:
+        return ""
+    return "Domain Craft Vocabulary\n" + format_markdown_bullets(vocab, max_items=12) + "\n"
+
+
+def format_grounding_markdown(grounding_dossier):
+    """Render grounding dossier as clean Swarm-style plain text (zero raw ## or ** noise)."""
+    if not isinstance(grounding_dossier, dict):
+        return ""
+    refs = grounding_dossier.get("verified_references") or []
+    specs = grounding_dossier.get("extracted_specs") or []
+    cliches = grounding_dossier.get("banned_cliches") or []
+    if not (refs or specs or cliches):
+        return ""
+    parts = ["Grounded References & Specs"]
+    if refs:
+        parts.append("Verified references:\n" + format_markdown_bullets(refs, max_items=8))
+    if specs:
+        parts.append("Extracted specs:\n" + format_markdown_bullets(specs, max_items=8))
+    if cliches:
+        parts.append("Avoid:\n" + format_markdown_bullets(cliches, max_items=6))
+    return "\n\n".join(parts) + "\n"
+
+
+def format_benchmark_rubric_markdown(benchmark_rubric_brief):
+    """Render world benchmark rubric as clean scannable plain text."""
+    if not isinstance(benchmark_rubric_brief, dict):
+        return ""
+    parts = ["World Benchmark Rubric"]
+    stds = benchmark_rubric_brief.get("reference_standards") or []
+    if stds:
+        parts.append("Reference standards: " + "; ".join(strip_long_dashes(str(s)) for s in stds[:6]))
+    studios = benchmark_rubric_brief.get("studios") or {}
+    for _sid, info in studios.items():
+        if not isinstance(info, dict):
+            continue
+        name = strip_long_dashes(str(info.get("display_name") or _sid))
+        w = info.get("weight", 1.0)
+        lines = [f"{name} (weight {w})"]
+        if info.get("97_to_100_world_class"):
+            lines.append(f"- 97-100 (World-Class): {truncate_clean_boundary(strip_long_dashes(str(info['97_to_100_world_class'])), 360)}")
+        if info.get("90_to_96_strong"):
+            lines.append(f"- 90-96 (Strong): {truncate_clean_boundary(strip_long_dashes(str(info['90_to_96_strong'])), 260)}")
+        if info.get("below_80_reject_or_prototype"):
+            lines.append(f"- Below 80 (Reject): {truncate_clean_boundary(strip_long_dashes(str(info['below_80_reject_or_prototype'])), 260)}")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts) + "\n"
+
+
+def format_preflight_markdown(preflight):
+    """Render deterministic 0-token local preflight probes as crisp plain-text facts."""
+    if not isinstance(preflight, dict) or not preflight:
+        return "Local Preflight Probes (0-Token Disk Facts)\n- No preflight data.\n"
+    lines = ["Local Preflight Probes (0-Token Disk Facts)"]
+    files_count = preflight.get("files_checked_count", 0)
+    lines.append(f"- Files checked: {files_count}")
+
+    dashes = preflight.get("disk_long_dashes") or {}
+    if dashes.get("found"):
+        d_files = [
+            f"{f.get('path')} ({f.get('count', 1)})"
+            for f in (dashes.get("files") or [])[:8]
+            if isinstance(f, dict)
+        ]
+        lines.append(f"- Long dashes on disk (FAIL): {dashes.get('total_count', 0)} hit(s) in {', '.join(d_files)}")
+    else:
+        lines.append("- Long dashes on disk: 0 (clean)")
+
+    vis = preflight.get("visual_artifacts") or {}
+    verified_vis = vis.get("verified") or []
+    missing_vis = vis.get("missing") or []
+    if verified_vis:
+        lines.append(f"- Verified visual artifacts ({len(verified_vis)}):")
+        for p in verified_vis[:24]:
+            lines.append(f"  - {p}")
+    elif vis.get("required"):
+        lines.append("- Visual artifacts (MISSING): 0 verified files on disk (visual proof required)")
+    if missing_vis:
+        lines.append("- Missing visual paths: " + ", ".join(str(p) for p in missing_vis[:24]))
+
+    sc = preflight.get("static_checks") or {}
+    json_errs = sc.get("json_errors") or []
+    py_errs = sc.get("py_syntax_errors") or []
+    secrets_hits = sc.get("secret_hits") or []
+    ruff_issues = sc.get("ruff_issues") or []
+    if json_errs or py_errs:
+        lines.append("- Syntax/JSON errors (FAIL):")
+        for e in (json_errs + py_errs)[:8]:
+            lines.append(f"  - {strip_long_dashes(str(e))}")
+    else:
+        lines.append("- Syntax & JSON checks: Clean (0 errors)")
+    if secrets_hits:
+        lines.append("- Secret leaks detected (FAIL): " + ", ".join(strip_long_dashes(str(x)) for x in secrets_hits[:6]))
+    else:
+        lines.append("- Secret scanner: Clean (0 hits)")
+    if ruff_issues:
+        lines.append(f"- Ruff lint notices ({len(ruff_issues)}):")
+        for r in ruff_issues[:5]:
+            lines.append(f"  - {truncate_clean_boundary(strip_long_dashes(str(r)), 200)}")
+
+    anim = preflight.get("animation_quality") or {}
+    if anim.get("low_fps_hits"):
+        lines.append("- Animation fluidity (FAIL): " + ", ".join(str(x) for x in anim["low_fps_hits"][:6]))
+    elif anim.get("checked_count"):
+        lines.append(f"- Animation fluidity: {anim['checked_count']} asset(s) verified smooth")
+
+    wp = preflight.get("web_probe") or {}
+    if wp.get("status") and wp.get("status") != "skipped":
+        w_errs = list(wp.get("console_errors") or []) + list(wp.get("page_errors") or [])
+        ovf = wp.get("horizontal_overflow") or []
+        lines.append(
+            f"- Web headless probe ({wp.get('status')}): "
+            f"{len(w_errs)} console/page error(s), {len(ovf)} overflow hit(s)"
+        )
+
+    mp = preflight.get("media_probe") or {}
+    if mp.get("status") and mp.get("status") != "skipped":
+        m_issues = mp.get("issues") or []
+        lines.append(f"- Media FFmpeg probe ({mp.get('status')}): {len(m_issues)} issue(s)")
+
+    diff_stat = str(preflight.get("git_diff_stat") or "").strip()
+    if diff_stat:
+        lines.append(f"\nGit Diff Stat\n{truncate_clean_boundary(strip_long_dashes(diff_stat), 900)}")
+
+    cd = preflight.get("change_digest") or {}
+    if isinstance(cd, dict):
+        cd_summary = str(cd.get("summary") or "").strip()
+        cd_inline = str(cd.get("inline_diff") or "").strip()
+        cd_path = str(cd.get("diff_file_path") or "").strip()
+        if cd_summary or cd_inline or cd_path:
+            lines.append("\nChanged Lines Digest (0-token preflight)")
+            if cd_summary:
+                lines.append(truncate_clean_boundary(strip_long_dashes(cd_summary), 800))
+            if cd_path:
+                lines.append(f"- Full unified diff (1 read_file call): {cd_path}")
+            if cd_inline:
+                lines.append(truncate_clean_boundary(strip_long_dashes(cd_inline), 1400))
+    return "\n".join(lines) + "\n"
+
+
+def format_judge_critique_markdown(fix_briefs):
+    """Render Judge verdicts and surgical fix instructions as clean plain text at top of Improver brief."""
+    if not fix_briefs:
+        return "Jury Feedback\n- No judge critique recorded.\n"
+    parts = ["Priority Jury Fixes (Resolve Every Item Below)"]
+    for fb in fix_briefs:
+        if not isinstance(fb, dict):
+            continue
+        judge = strip_long_dashes(str(fb.get("judge") or "Judge"))
+        score = fb.get("score", 0)
+        subs = fb.get("sub_scores") or {}
+        sub_txt = ""
+        if any(subs.get(k) is not None for k in ("engineering", "design", "polish")):
+            sub_txt = f" · Eng {subs.get('engineering', '-')}/100 · Design {subs.get('design', '-')}/100 · Polish {subs.get('polish', '-')}/100"
+        lines = [f"{judge} ({score}/100{sub_txt})"]
+        caps = fb.get("caps_applied") or []
+        if caps:
+            lines.append(f"- Caps triggered: {', '.join(str(c) for c in caps)}")
+        blockers = fb.get("blocking_issues") or []
+        if blockers:
+            lines.append("- Blocking issues (MUST FIX):")
+            for b in blockers:
+                lines.append(f"  - {_strip_raw_md_symbols(b)}")
+        minor = fb.get("minor_polish_issues") or []
+        if minor:
+            lines.append("- Minor polish:")
+            for m in minor:
+                lines.append(f"  - {_strip_raw_md_symbols(m)}")
+        anti = fb.get("anti_patterns") or fb.get("anti_patterns_triggered") or []
+        if anti:
+            lines.append("- Anti-patterns flagged:")
+            for a in anti:
+                lines.append(f"  - {_strip_raw_md_symbols(a)}")
+        instr = _strip_raw_md_symbols(fb.get("surgical_fix_instructions") or "")
+        if instr:
+            lines.append(f"- Exact fix plan: {instr}")
+        strengths = fb.get("strengths_to_preserve") or fb.get("strengths") or []
+        if strengths:
+            lines.append("- Strengths to preserve (do not break):")
+            for s in strengths:
+                lines.append(f"  - {_strip_raw_md_symbols(s)}")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts) + "\n"
+
+
+def _sanitize_track_slug(raw_slug, default="track"):
+    s = str(raw_slug or "").strip()
+    if s.lower().endswith(".md"):
+        s = s[:-3]
+    return (re.sub(r"[^a-zA-Z0-9_-]+", "_", s).strip("_-")[:96]) or default
+
+
+def _resolve_track_file_path(run_id, filename_slug, runs_dir=RUNS_DIR_PATH, default_slug="track"):
+    safe_run = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(run_id or "")).replace("..", "_").strip("._-") or "run"
+    safe_slug = _sanitize_track_slug(filename_slug, default=default_slug)
+    tracks_dir = os.path.abspath(os.path.join(runs_dir, safe_run, "tracks"))
+    os.makedirs(tracks_dir, exist_ok=True)
+    target = os.path.abspath(os.path.join(tracks_dir, f"{safe_slug}.md"))
+    if os.path.commonpath([os.path.realpath(tracks_dir), os.path.realpath(target)]) != os.path.realpath(tracks_dir):
+        raise ValueError(f"Unsafe track path outside tracks directory: {filename_slug!r}")
+    return target
+
+
+def _strip_prompt_md_noise(text, single_line=False):
+    """Strip raw Markdown clutter (#, ##, **, standalone ---) and long dashes for prompt bubbles."""
+    s = strip_long_dashes(str(text or "").strip())
+    if not s:
+        return ""
+    lines = []
+    for line in s.splitlines():
+        if re.match(r"^\s*---+\s*$", line):
+            continue
+        ln = re.sub(r"(?:^|(?<=\s))#{1,6}\s+", "", line)
+        ln = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", ln)
+        ln = re.sub(r"(?:^|\s)---+(?=\s|$)", " ", ln)
+        lines.append(re.sub(r"[ \t]{2,}", " ", ln).rstrip())
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return re.sub(r"\s+", " ", out).strip() if single_line else out
+
+
+def _clean_solution_preserving_code(raw_text):
+    """Strip long dashes and prose Markdown (##/###/** / standalone ---) while preserving single-# comments & diffs."""
+    txt = strip_long_dashes(str(raw_text or "").strip())
+    if not txt:
+        return ""
+    out_lines, in_fence = [], False
+    for line in txt.splitlines():
+        if line.strip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out_lines.append(line)
+            continue
+        if in_fence:
+            out_lines.append(line)
+            continue
+        if re.match(r"^\s*---+\s*$", line):
+            continue
+        cleaned = re.sub(r"^#{2,6}\s+", "", line)
+        out_lines.append(re.sub(r"\*\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*\*", r"\1", cleaned))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
+
+
+def _clean_prompt_str_list(raw_items):
+    seq = [raw_items] if isinstance(raw_items, str) else list(raw_items or [])
+    return [c for c in (_strip_prompt_md_noise(x, single_line=True) for x in seq) if c]
+
+
+def _write_track_record(run_id, filename_slug, candidate, runs_dir=RUNS_DIR_PATH):
+    target_path = _resolve_track_file_path(run_id, filename_slug, runs_dir=runs_dir, default_slug="track")
+    if isinstance(candidate, dict):
+        angle = _strip_prompt_md_noise(candidate.get("angle_name") or filename_slug, single_line=True)
+        summary = _strip_prompt_md_noise(candidate.get("summary") or "")
+        decisions = _clean_prompt_str_list(candidate.get("key_decisions"))
+        strengths = _clean_prompt_str_list(candidate.get("strengths"))
+        sol = _clean_solution_preserving_code(candidate.get("solution") or "")
+        parts = [f"Track: {angle}"]
+        if summary:
+            parts.append(f"Summary: {summary}")
+        if decisions:
+            parts.append("Key Decisions\n" + "\n".join(f"- {d}" for d in decisions))
+        if strengths:
+            parts.append("Strengths\n" + "\n".join(f"- {st}" for st in strengths))
+        if sol:
+            parts.append(f"Full Solution\n{sol}")
+        content = "\n\n".join(parts) + "\n"
+    else:
+        sol = _clean_solution_preserving_code(candidate)
+        content = f"Track: {_strip_prompt_md_noise(filename_slug, single_line=True)}\n\nFull Solution\n{sol}\n"
+    _atomic_write_text(target_path, content)
+    return target_path, len(content)
+
+
+def write_track_output_file(run_id, filename_slug, candidate, runs_dir=RUNS_DIR_PATH):
+    """Write untruncated UTF-8 no-BOM plain text for one track to runs/<run_id>/tracks/<slug>.md."""
+    target_path, _ = _write_track_record(run_id, filename_slug, candidate, runs_dir=runs_dir)
+    return target_path
+
+
+def write_all_track_files(run_id, candidates, prefix="track", runs_dir=RUNS_DIR_PATH):
+    """Persist all candidates losslessly to runs/<run_id>/tracks/<prefix>_<idx>.md (or <prefix><idx>.md for _g)."""
+    safe_prefix = _sanitize_track_slug(prefix, default="track")
+    compact_group_suffix = bool(re.search(r"_g$", safe_prefix))
+    entries = []
+    for idx, cand in enumerate(candidates or [], start=1):
+        slug = f"{safe_prefix}{idx}" if compact_group_suffix else f"{safe_prefix}_{idx}"
+        target_path, char_count = _write_track_record(run_id, slug, cand, runs_dir=runs_dir)
+        is_dict = isinstance(cand, dict)
+        entries.append({
+            "index": idx,
+            "angle_name": _strip_prompt_md_noise(cand.get("angle_name") or f"Track {idx}", single_line=True) if is_dict else f"Track {idx}",
+            "summary": _strip_prompt_md_noise(cand.get("summary") or "", single_line=True) if is_dict else truncate_clean_boundary(_strip_prompt_md_noise(cand, single_line=True), 220),
+            "key_decisions": _clean_prompt_str_list(cand.get("key_decisions")) if is_dict else [],
+            "strengths": _clean_prompt_str_list(cand.get("strengths")) if is_dict else [],
+            "file_path": target_path,
+            "char_count": char_count,
+        })
+    return entries
+
+
+def format_track_index_for_prompt(track_entries, heading_prefix="Track"):
+    """Format persisted tracks as crisp 3 to 5 line plain-text entries + exact read_file pointer."""
+    if not track_entries:
+        return "(none)\n"
+    clean_prefix = _strip_prompt_md_noise(heading_prefix or "Track", single_line=True) or "Track"
+    dense_mode = len(track_entries) >= 6
+    sum_cap = 110 if dense_mode else 160
+    dec_cap = 110 if dense_mode else 180
+    str_cap = 130
+    blocks = []
+    for pos, entry in enumerate(track_entries, start=1):
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("index") or pos
+        angle = _strip_prompt_md_noise(entry.get("angle_name") or f"{clean_prefix} {idx}", single_line=True)
+        chars = int(entry.get("char_count") or 0)
+        hdr = f"{clean_prefix} {idx}: {angle}" + (f" ({chars} chars)" if chars > 0 else "")
+        lines = [hdr]
+        summary = _strip_prompt_md_noise(entry.get("summary") or "", single_line=True)
+        if summary:
+            lines.append(f"- Summary: {truncate_clean_boundary(summary, sum_cap)}")
+        decisions = _clean_prompt_str_list(entry.get("key_decisions"))
+        if decisions:
+            joined_dec = "; ".join(decisions[: (2 if dense_mode else 3)])
+            lines.append(f"- Key decisions: {truncate_clean_boundary(joined_dec, dec_cap)}")
+        strengths = _clean_prompt_str_list(entry.get("strengths"))
+        if strengths and not dense_mode and len(lines) < 4:
+            lines.append(f"- Strengths: {truncate_clean_boundary('; '.join(strengths[:2]), str_cap)}")
+        fpath = str(entry.get("file_path") or "").strip()
+        if fpath:
+            lines.append(f"- Full output (read via read_file): {fpath}")
+        blocks.append("\n".join(lines[:5]))
+    return "\n\n".join(blocks) + "\n"
+
+
+def write_champion_deliverable_file(run_id, candidate, label="champion", runs_dir=RUNS_DIR_PATH, min_chars=1600):
+    """Persist full champion deliverable to runs/<run_id>/tracks/<label>.md when exceeding min_chars."""
+    if isinstance(candidate, dict):
+        raw_deliv = candidate.get("deliverable") or ""
+        summary = _strip_prompt_md_noise(candidate.get("summary") or "")
+        files_t = [str(p) for p in (candidate.get("files_touched") or []) if str(p).strip()]
+        checks = _clean_prompt_str_list(candidate.get("self_checks_run"))
+    else:
+        raw_deliv = candidate or ""
+        summary, files_t, checks = "", [], []
+    clean_deliv = _clean_solution_preserving_code(raw_deliv)
+    if not clean_deliv or len(clean_deliv) <= int(min_chars or 0):
+        return None
+    target_path = _resolve_track_file_path(run_id, label, runs_dir=runs_dir, default_slug="champion")
+    parts = [f"Champion Deliverable ({_strip_prompt_md_noise(label, single_line=True) or 'champion'})"]
+    if summary:
+        parts.append(f"Summary: {summary}")
+    if files_t:
+        parts.append("Files Touched\n" + "\n".join(f"- {p}" for p in files_t))
+    if checks:
+        parts.append("Self-Checks Run\n" + "\n".join(f"- {c}" for c in checks))
+    parts.append(f"Full Deliverable\n{clean_deliv}")
+    _atomic_write_text(target_path, "\n\n".join(parts) + "\n")
+    return target_path
+
+
+def format_champion_markdown(candidate, max_deliverable_chars=1600, deliverable_file_path=None):
+    """Render Champion candidate as lean structured plain text with clean read_file overflow pointer."""
+    deliv_ptr = str(deliverable_file_path or "").strip()
+    if not isinstance(candidate, dict):
+        raw_txt = _strip_prompt_md_noise(candidate or "")
+        shown = truncate_clean_boundary(raw_txt, max_deliverable_chars) if max_deliverable_chars else raw_txt
+        tail = f"\nFull deliverable (read via read_file): {deliv_ptr}" if deliv_ptr else ""
+        return f"Current Candidate\n{shown}{tail}\n"
+    lines = ["Current Champion Snapshot"]
+    summary = _strip_prompt_md_noise(candidate.get("summary") or "", single_line=True)
+    if summary:
+        lines.append(f"- Summary: {truncate_clean_boundary(summary, 480)}")
+    merged_all = _clean_prompt_str_list(candidate.get("merged_from") or [])
+    if merged_all:
+        tail = f" (+{len(merged_all) - 48} more)" if len(merged_all) > 48 else ""
+        lines.append("- Merged from: " + ", ".join(merged_all[:48]) + tail)
+    files_t = [str(p) for p in (candidate.get("files_touched") or []) if str(p).strip()]
+    if files_t:
+        tail = f" (+{len(files_t) - 48} more)" if len(files_t) > 48 else ""
+        lines.append(f"- Files touched ({len(files_t)}): " + ", ".join(files_t[:48]) + tail)
+    arts = [str(p) for p in (candidate.get("rendered_artifacts") or []) if str(p).strip()]
+    if arts:
+        lines.append(f"- Rendered artifacts ({len(arts)}):")
+        lines.extend(f"  - {p}" for p in arts[:24])
+        if len(arts) > 24:
+            lines.append(f"  - (+{len(arts) - 24} more)")
+    checks = _clean_prompt_str_list(candidate.get("self_checks_run") or [])
+    if checks:
+        lines.append("- Self-checks run:")
+        lines.extend(f"  - {c}" for c in checks)
+    deliv = _strip_prompt_md_noise(candidate.get("deliverable") or "")
+    if deliv:
+        is_long = max_deliverable_chars is not None and len(deliv) > int(max_deliverable_chars)
+        shown = truncate_clean_boundary(deliv, max_deliverable_chars) if is_long else deliv
+        note_parts = [shown] if shown else []
+        if deliv_ptr:
+            note_parts.append(f"Full deliverable (read via read_file): {deliv_ptr}")
+        elif is_long:
+            note_parts.append("Inspect modified workspace files via read_file for complete details.")
+        lines.append("\nDeliverable Notes\n" + "\n".join(note_parts))
+    elif deliv_ptr:
+        lines.append(f"\nFull deliverable (read via read_file): {deliv_ptr}")
+    return "\n".join(lines) + "\n"
+
+
+def format_candidates_markdown(compacted_candidates, heading_prefix="Track"):
+    """Render parallel specialist/builder outputs as clean plain-text sections."""
+    if not compacted_candidates:
+        return "(none)\n"
+    parts = []
+    for idx, cand in enumerate(compacted_candidates, start=1):
+        if not isinstance(cand, dict):
+            parts.append(f"{heading_prefix} {idx}\n{_strip_raw_md_symbols(cand)}")
+            continue
+        name = strip_long_dashes(str(cand.get("angle_name") or f"{heading_prefix} {idx}"))
+        lines = [f"{heading_prefix} {idx}: {name}"]
+        if cand.get("summary"):
+            lines.append(f"Summary: {_strip_raw_md_symbols(cand['summary'])}")
+        kd = cand.get("key_decisions") or []
+        if kd:
+            lines.append("Key decisions:")
+            lines.extend(f"- {_strip_raw_md_symbols(d)}" for d in kd[:8])
+        st = cand.get("strengths") or []
+        if st:
+            lines.append("Strengths: " + "; ".join(_strip_raw_md_symbols(x) for x in st[:5]))
+        sol = re.sub(r"(?m)^#{2,6}\s+", "", strip_long_dashes(str(cand.get("solution") or "").strip()))
+        if sol:
+            lines.append(f"\n{sol}")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts) + "\n"
+
+
+_FOLLOWUP_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*$", re.I)
+_FOLLOWUP_TAG_RE = re.compile(r"</?USER_REQUEST>", re.I)
+_FOLLOWUP_ARENA_TAG_RE = re.compile(r"(?:\n?---\n?)?\[ARENA_TAG[^\]]*\]\s*", re.I)
+_FOLLOWUP_TRIGGER_RE = re.compile(r"^/(?:foxswarm|max-quality-arena)\b", re.I)
+_FOLLOWUP_NOISE_RE = re.compile(r"^(?:The following is|\[SYSTEM\b|<system)", re.I)
+
+
+def _clean_user_step_text(raw):
+    if raw is None:
+        return ""
+    s = strip_long_dashes(str(raw))
+    s = _FOLLOWUP_META_RE.sub("", s)
+    s = _FOLLOWUP_TAG_RE.sub("", s)
+    s = _FOLLOWUP_ARENA_TAG_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def extract_new_followups(steps, seen_normalized):
+    """Pure helper: return any new mid-run USER_INPUT follow-ups, ignoring seen prompts and initial arena triggers."""
+    seen_set = {normalize_text(x) for x in (seen_normalized or ()) if str(x or "").strip()}
+    batch_seen = set()
+    out = []
+    for st in steps or []:
+        if isinstance(st, dict):
+            stype = str(st.get("type") or "").strip().upper()
+            raw_txt = st.get("text") if st.get("text") is not None else st.get("content")
+        else:
+            stype = str(getattr(st, "type", "") or "").strip().upper()
+            raw_txt = getattr(st, "text", None)
+            if raw_txt is None:
+                raw_txt = getattr(st, "content", None)
+        if stype != "USER_INPUT" or not raw_txt:
+            continue
+        cleaned = _clean_user_step_text(raw_txt)
+        if not cleaned or len(cleaned) < 2:
+            continue
+        if _FOLLOWUP_TRIGGER_RE.match(cleaned) or _FOLLOWUP_NOISE_RE.match(cleaned):
+            continue
+        norm = normalize_text(cleaned)
+        if not norm or norm in seen_set or norm in batch_seen:
+            continue
+        batch_seen.add(norm)
+        out.append(cleaned[:500])
+    return out
+
+
+def read_parent_transcript_user_steps(parent_conv_id, brain_dir=BRAIN_DIR_PATH, max_tail_bytes=220000):
+    """Portable bounded tail reader for parent transcript.jsonl USER_INPUT steps (complements frozen trajectory())."""
+    cid = str(parent_conv_id or "").strip()
+    if not cid or not _CONV_ID_SAFE_RE.match(cid) or ".." in cid:
+        return []
+    if not brain_dir or not os.path.isdir(brain_dir):
+        return []
+    tr_path = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
+    try:
+        real_base = os.path.realpath(brain_dir)
+        real_target = os.path.realpath(tr_path)
+        if os.path.commonpath([real_base, real_target]) != real_base:
+            return []
+        if not os.path.isfile(real_target):
+            return []
+        fsize = os.path.getsize(real_target)
+        with open(real_target, "rb") as f:
+            if fsize > max_tail_bytes:
+                f.seek(fsize - max_tail_bytes)
+                raw_bytes = f.read()
+                nl_idx = raw_bytes.find(b"\n")
+                if nl_idx != -1:
+                    raw_bytes = raw_bytes[nl_idx + 1 :]
+            else:
+                raw_bytes = f.read()
+        raw_text = raw_bytes.decode("utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    steps = []
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line or '"USER_INPUT"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and str(obj.get("type") or "").upper() == "USER_INPUT":
+            txt = obj.get("text") if obj.get("text") is not None else obj.get("content")
+            if txt:
+                steps.append({"type": "USER_INPUT", "text": str(txt), "created_at": obj.get("created_at")})
+    return steps
+
+
+def format_live_followup_block(followups):
+    """Format live mid-run user follow-up steering messages as a clean plain-text section."""
+    clean = [strip_long_dashes(str(m).strip()) for m in (followups or []) if str(m).strip()]
+    if not clean:
+        return ""
+    bullets = "\n".join(f"- {m}" for m in clean)
+    return f"\nLive User Follow-Up Steering (Must Honor)\n{bullets}\n"
+
+
+def summarize_trajectory_steps(steps, max_chars=2400):
+    """Extract recent user instructions and error snippets from run_workflow trajectory()."""
+    if not steps:
+        return ""
+    lines = []
+    for st in steps:
+        stype = (st.get("type") if isinstance(st, dict) else getattr(st, "type", None)) or ""
+        status = (st.get("status") if isinstance(st, dict) else getattr(st, "status", None)) or ""
+        text = (st.get("text") if isinstance(st, dict) else getattr(st, "text", None)) or ""
+        tool = (st.get("tool") if isinstance(st, dict) else getattr(st, "tool", None)) or ""
+        output = (st.get("output") if isinstance(st, dict) else getattr(st, "output", None)) or ""
+
+        if stype == "USER_INPUT" and text.strip():
+            lines.append(f"[USER] {truncate_clean_boundary(strip_long_dashes(text.strip()), 400)}")
+        elif stype == "GENERIC" and status == "ERROR" and tool:
+            lines.append(f"[TOOL_ERR:{tool}] {truncate_clean_boundary(strip_long_dashes(str(output).strip()), 240)}")
+        elif stype == "PLANNER_RESPONSE" and text.strip():
+            lines.append(f"[ASSISTANT] {truncate_clean_boundary(strip_long_dashes(text.strip()), 220)}")
+
+    recent = lines[-10:]
+    joined = "\n".join(recent)
+    if max_chars and len(joined) > max_chars:
+        kept, used = [], 0
+        for ln in reversed(recent):
+            extra = len(ln) + (1 if kept else 0)
+            if kept and used + extra > max_chars:
+                break
+            kept.append(ln)
+            used += extra
+        joined = "\n".join(reversed(kept))
+        if len(joined) > max_chars:
+            joined = truncate_clean_boundary(joined, max_chars)
+    return joined
+
+
+def _resolve_workspace_file(path_str, work_dir):
+    if not path_str:
+        return None
+    p = str(path_str).strip()
+    if not p:
+        return None
+    if os.path.isabs(p):
+        return os.path.normpath(p)
+    return os.path.normpath(os.path.join(work_dir, p))
+
+
+def is_greenfield_visual_task(task, work_dir=None):
+    """Return True only for greenfield visual creation (avoid slow 2-PNG A/B on existing app refactors)."""
+    nt = normalize_text(task)
+    refactor_signals = (
+        "refonte", "bug", "corrige", "fix", "audit", "optimis", "refactor",
+        "repare", "migre", "nettoie", "deploi", "packaging", "backend", "sqlite", "api ",
+    )
+    greenfield_signals = (
+        "from scratch", "nouveau", "nouvelle", "cree un", "cree une", "creer un", "creer une",
+        "landing page", "logo", "affiche", "poster", "maquette", "design system", "concept",
+    )
+    has_refactor = any(sig in nt for sig in refactor_signals)
+    has_greenfield = any(sig in nt for sig in greenfield_signals)
+    if has_greenfield and not has_refactor:
+        return True
+    if has_refactor:
+        return False
+    # If workspace already looks like an existing code repo, default to False unless explicit greenfield
+    if work_dir and os.path.isdir(work_dir):
+        try:
+            entries = set(os.listdir(work_dir))
+            if entries & {"package.json", "pyproject.toml", "Cargo.toml", "project.godot"}:
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def should_use_compact_engineering_tracks(task, active_studios):
+    """Use 3 crisp 1200-word tracks instead of 5 giant blueprints on detailed code_strategy specs."""
+    if "code_strategy" not in set(active_studios or []):
+        return False
+    txt = str(task or "").strip()
+    if len(txt) >= 260:
+        return True
+    bullet_lines = sum(1 for ln in txt.splitlines() if ln.strip().startswith(("-", "*", "1.", "2.", "3.")))
+    return bullet_lines >= 2
+
+
+def should_run_express_round_3(ranking, target_score, profile_name, wall_elapsed_s=0.0, max_wall_minutes=None):
+    """Allow one fast targeted Round 3 micro-polish only when Round 2 nearly passed (>= 90, <= 2 blockers)."""
+    if str(profile_name or "").strip().lower() not in ("studio", "adaptive"):
+        return False
+    min_sc = int((ranking or {}).get("min_score", 0))
+    blockers = int((ranking or {}).get("blocking_total", 999))
+    floor_score = max(89, int(target_score) - 3)
+    try:
+        limit_min = 0.0 if max_wall_minutes is None else float(max_wall_minutes)
+    except (TypeError, ValueError):
+        limit_min = 0.0
+    remaining_min = float("inf") if limit_min <= 0.0 else (limit_min - (float(wall_elapsed_s) / 60.0))
+    needs_polish = (min_sc < int(target_score)) or (blockers > 0)
+    return min_sc >= floor_score and needs_polish and blockers <= 2 and remaining_min >= 3.0
+
+
+def verify_visual_ab_variants(ab_variants, work_dir):
+    """Verify A/B visual prototype artifacts actually exist as non-empty image/visual files on disk."""
+    verified = []
+    missing = []
+    for item in ab_variants or []:
+        if not isinstance(item, dict):
+            continue
+        raw_p = str(item.get("artifact_path") or "").strip()
+        abs_p = _resolve_workspace_file(raw_p, work_dir)
+        _, ext = os.path.splitext(abs_p or "")
+        if abs_p and os.path.isfile(abs_p) and os.path.getsize(abs_p) > 0 and ext.lower() in VISUAL_ARTIFACT_EXTS:
+            verified.append(
+                {
+                    "label": strip_long_dashes(str(item.get("label") or f"V{len(verified)+1}")),
+                    "concept": strip_long_dashes(str(item.get("concept") or ""))[:300],
+                    "artifact_path": abs_p,
+                }
+            )
+        elif raw_p:
+            missing.append(raw_p)
+    return {"verified": verified[:4], "missing": missing[:4], "ready_for_ab": len(verified) >= 2}
+
+
+ANIMATION_MEDIA_EXTS = {".webp", ".gif", ".webm", ".mp4", ".mov"}
+ANIMATION_TASK_HINTS = (
+    "animation",
+    "anime",
+    "animee",
+    "animees",
+    "vivant",
+    "vivante",
+    "vivantes",
+    "mascotte",
+    "mascottes",
+    "video",
+    "gif",
+    "60fps",
+    "24fps",
+    "30fps",
+    "fluide",
+    "sprite",
+    "motion",
+)
+
+
+def is_animation_quality_task(raw_task):
+    norm = normalize_text(raw_task or "")
+    return any(tok in norm for tok in ANIMATION_TASK_HINTS)
+
+
+def _parse_webp_animation_header(abs_path):
+    """Exact RIFF/ANMF parser for animated WebP: returns (n_frames, total_ms) in < 0.1 ms."""
+    try:
+        with open(abs_path, "rb") as f:
+            data = f.read()
+        if len(data) < 16 or data[0:4] != b"RIFF" or data[8:12] != b"WEBP":
+            return None
+        pos = 12
+        n_frames = 0
+        total_ms = 0
+        size = len(data)
+        while pos + 8 <= size:
+            fourcc = data[pos : pos + 4]
+            chunk_sz = int.from_bytes(data[pos + 4 : pos + 8], "little")
+            payload_start = pos + 8
+            if fourcc == b"ANMF" and payload_start + 15 <= size:
+                n_frames += 1
+                dur_ms = int.from_bytes(data[payload_start + 12 : payload_start + 15], "little")
+                total_ms += max(10, dur_ms)
+            pos = payload_start + chunk_sz + (chunk_sz & 1)
+        if n_frames > 0:
+            return (n_frames, total_ms)
+    except Exception:
+        return None
+    return None
+
+
+def probe_animated_media_assets(
+    files_touched=None,
+    rendered_artifacts=None,
+    work_dir="",
+    require_fluid=False,
+    min_frames=20,
+    min_fps=15.0,
+):
+    """
+    Deterministic 0-token animation fluidity probe (RIFF/ANMF + Pillow + ffprobe).
+    Detects choppy low-frame slideshows (e.g. 4 frames @ 3.8 fps) BEFORE Judges run
+    so visual/animation benchmarks can never be fooled by a single static screenshot.
+    """
+    candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
+    probed = []
+    low_fps_hits = []
+    ffprobe_exe = shutil.which("ffprobe")
+
+    try:
+        from PIL import Image as _PilImage
+    except Exception:
+        _PilImage = None
+
+    for raw_p in candidates[:24]:
+        abs_p = _resolve_workspace_file(raw_p, work_dir)
+        if not abs_p or not os.path.isfile(abs_p):
+            continue
+        _, ext = os.path.splitext(abs_p)
+        ext_low = ext.lower()
+        if ext_low not in ANIMATION_MEDIA_EXTS:
+            continue
+
+        info = {
+            "path": raw_p,
+            "ext": ext_low,
+            "is_animated": False,
+            "n_frames": 1,
+            "fps": 0.0,
+            "duration_s": 0.0,
+        }
+
+        if ext_low == ".webp":
+            parsed_webp = _parse_webp_animation_header(abs_p)
+            if parsed_webp is not None:
+                n_fr, total_ms = parsed_webp
+                is_anim = n_fr > 1
+                dur_s = round(total_ms / 1000.0, 3) if total_ms > 0 else 0.0
+                fps = round(n_fr / dur_s, 1) if (is_anim and dur_s > 0) else 0.0
+                info.update({
+                    "is_animated": is_anim,
+                    "n_frames": n_fr,
+                    "fps": fps,
+                    "duration_s": dur_s,
+                })
+        elif ext_low == ".gif" and _PilImage is not None:
+            try:
+                with _PilImage.open(abs_p) as im:
+                    n_fr = int(getattr(im, "n_frames", 1) or 1)
+                    is_anim = bool(getattr(im, "is_animated", False)) or n_fr > 1
+                    total_ms = 0
+                    if is_anim:
+                        for i in range(min(n_fr, 240)):
+                            try:
+                                im.seek(i)
+                                d = int(im.info.get("duration", 100) or 100)
+                                total_ms += max(10, d)
+                            except EOFError:
+                                break
+                    dur_s = round(total_ms / 1000.0, 3) if total_ms > 0 else 0.0
+                    fps = round(n_fr / dur_s, 1) if (is_anim and dur_s > 0) else 0.0
+                    info.update({
+                        "is_animated": is_anim,
+                        "n_frames": n_fr,
+                        "fps": fps,
+                        "duration_s": dur_s,
+                    })
+            except Exception:
+                continue
+        elif ext_low in (".mp4", ".webm", ".mov") and ffprobe_exe:
+            try:
+                pr = subprocess.run(
+                    [
+                        ffprobe_exe,
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "format=duration:stream=nb_frames,r_frame_rate,avg_frame_rate,duration",
+                        "-of",
+                        "json",
+                        abs_p,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    creationflags=NO_WINDOW_FLAGS,
+                )
+                if pr.returncode == 0 and pr.stdout.strip():
+                    data = json.loads(pr.stdout)
+                    st = (data.get("streams") or [{}])[0]
+                    fmt = data.get("format") or {}
+                    dur_s = float(st.get("duration") or fmt.get("duration") or 0.0)
+                    rate_str = st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1"
+                    fps = 0.0
+                    if "/" in str(rate_str):
+                        num, den = str(rate_str).split("/", 1)
+                        if float(den) > 0:
+                            fps = round(float(num) / float(den), 1)
+                    nb_raw = st.get("nb_frames")
+                    if nb_raw and str(nb_raw).isdigit():
+                        n_fr = int(nb_raw)
+                    else:
+                        n_fr = int(round(fps * dur_s)) if (fps > 0 and dur_s > 0) else 1
+                    info.update({
+                        "is_animated": n_fr > 1,
+                        "n_frames": n_fr,
+                        "fps": fps,
+                        "duration_s": round(dur_s, 3),
+                    })
+            except Exception:
+                continue
+
+        probed.append(info)
+        if require_fluid and info["is_animated"]:
+            if info["n_frames"] < min_frames or info["fps"] < min_fps:
+                low_fps_hits.append(
+                    f"{raw_p} ({info['n_frames']} frames, {info['fps']} fps < minimum {min_frames} frames / {int(min_fps)} fps)"
+                )
+
+    return {
+        "required_fluid": bool(require_fluid),
+        "checked_count": len(probed),
+        "probed": probed[:12],
+        "low_fps_hits": low_fps_hits[:8],
+    }
+
+
+_WEB_PROBE_CHILD_SCRIPT = r"""
+import json, pathlib, sys
+payload = json.loads(sys.stdin.read() or "{}")
+files = payload.get("files") or []
+out = {"status": "ok", "reason": "", "files": [], "console_errors": [], "page_errors": [], "horizontal_overflow": [], "severe_overflow_hits": []}
+try:
+    from playwright.sync_api import sync_playwright
+except Exception:
+    print(json.dumps({"status": "skipped", "reason": "tool_not_installed", "files": [], "console_errors": [], "page_errors": [], "horizontal_overflow": [], "severe_overflow_hits": []}))
+    sys.exit(0)
+try:
+    with sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "executable" in msg or "playwright install" in msg or "cannot find" in msg:
+                print(json.dumps({"status": "skipped", "reason": "tool_not_installed", "files": [], "console_errors": [], "page_errors": [], "horizontal_overflow": [], "severe_overflow_hits": []}))
+                sys.exit(0)
+            raise
+        try:
+            for item in files:
+                raw_p = item["raw"]
+                uri = pathlib.Path(item["abs"]).as_uri()
+                f_rec = {"path": raw_p, "viewports": {}}
+                seen_ce = set()
+                seen_pe = set()
+                for vp_name, vp_w, vp_h in (("420px", 420, 900), ("1280px", 1280, 800)):
+                    page = browser.new_page(viewport={"width": vp_w, "height": vp_h})
+                    page.on("console", lambda m: seen_ce.add(str(m.text)[:180]) if m.type == "error" else None)
+                    page.on("pageerror", lambda e: seen_pe.add(str(e)[:180]))
+                    try:
+                        page.goto(uri, wait_until="load", timeout=10000)
+                        page.wait_for_timeout(150)
+                        dims = page.evaluate("() => ({sw: document.documentElement.scrollWidth, iw: window.innerWidth})")
+                        sw, iw = int(dims.get("sw") or 0), int(dims.get("iw") or vp_w)
+                        ov = max(0, sw - iw)
+                        has_ov = sw > iw + 2
+                        f_rec["viewports"][vp_name] = {"scroll_width": sw, "inner_width": iw, "overflow_px": ov, "has_overflow": has_ov}
+                        if has_ov:
+                            hit = f"{raw_p} ({vp_name}: scrollWidth {sw}px > innerWidth {iw}px, +{ov}px)"
+                            out["horizontal_overflow"].append(hit)
+                            if ov > 20:
+                                out["severe_overflow_hits"].append(hit)
+                    except Exception as exc:
+                        seen_pe.add(f"navigation_error({vp_name}): {str(exc)[:140]}")
+                    finally:
+                        page.close()
+                for ce in sorted(seen_ce):
+                    out["console_errors"].append(f"{raw_p}: {ce}")
+                for pe in sorted(seen_pe):
+                    out["page_errors"].append(f"{raw_p}: {pe}")
+                out["files"].append(f_rec)
+        finally:
+            browser.close()
+except Exception as exc:
+    out["status"] = "skipped"
+    out["reason"] = f"probe_error:{str(exc)[:120]}"
+if out["status"] == "ok" and (out["console_errors"] or out["page_errors"] or out["horizontal_overflow"]):
+    out["status"] = "issues_found"
+print(json.dumps(out))
+"""
+
+
+def probe_web_deliverable_headless(
+    work_dir,
+    files_touched=None,
+    rendered_artifacts=None,
+    timeout=25,
+    _playwright_available=None,
+):
+    """
+    Opportunistic 0-token SILENT headless Chromium check for HTML/web deliverables.
+    Runs in an isolated CREATE_NO_WINDOW subprocess (asyncio-safe) at 420px and 1280px.
+    Degrades cleanly to {"status": "skipped", "reason": ...} when absent.
+    """
+    empty = {
+        "status": "skipped",
+        "reason": "no_web_deliverable",
+        "files": [],
+        "console_errors": [],
+        "page_errors": [],
+        "horizontal_overflow": [],
+        "severe_overflow_hits": [],
+    }
+    candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
+    targets = []
+    for raw_p in candidates:
+        abs_p = _resolve_workspace_file(raw_p, work_dir)
+        if not abs_p or not os.path.isfile(abs_p):
+            continue
+        _, ext = os.path.splitext(abs_p)
+        if ext.lower() not in WEB_PROBE_EXTS:
+            continue
+        try:
+            if os.path.getsize(abs_p) > 20 * 1024 * 1024:
+                continue
+        except OSError:
+            continue
+        targets.append({"raw": raw_p, "abs": abs_p})
+        if len(targets) >= 6:
+            break
+
+    if not targets:
+        return empty
+
+    has_pw = (
+        bool(_playwright_available)
+        if _playwright_available is not None
+        else (importlib.util.find_spec("playwright") is not None)
+    )
+    if not has_pw:
+        return {**empty, "reason": "tool_not_installed"}
+
+    try:
+        pr = run_subprocess_bounded(
+            [sys.executable, "-c", _WEB_PROBE_CHILD_SCRIPT],
+            input_data=json.dumps({"files": targets}),
+            timeout=max(5, int(timeout)),
+            text=True,
+        )
+        if pr.returncode == 0 and pr.stdout.strip():
+            data = json.loads(pr.stdout.strip().splitlines()[-1])
+            if isinstance(data, dict) and data.get("status"):
+                return sanitize_payload_dashes(data)
+        return {**empty, "reason": "probe_failed"}
+    except subprocess.TimeoutExpired:
+        return {**empty, "reason": "probe_timeout"}
+    except Exception:
+        return {**empty, "reason": "probe_failed"}
+
+
+def _parse_ebur128_integrated_lufs(stderr_text):
+    """Extract Integrated Loudness (LUFS) from FFmpeg ebur128 stderr output."""
+    if not stderr_text:
+        return None
+    m_sum = re.search(
+        r"Integrated\s+loudness:\s*\r?\n\s*I:\s*(-?\d+(?:\.\d+)?|-inf)\s*LUFS",
+        stderr_text,
+        re.I,
+    )
+    raw_val = m_sum.group(1) if m_sum else None
+    if raw_val is None:
+        all_hits = re.findall(r"\bI:\s*(-?\d+(?:\.\d+)?|-inf)\s*LUFS", stderr_text, re.I)
+        raw_val = all_hits[-1] if all_hits else None
+    if raw_val is None:
+        return None
+    if raw_val.lower() == "-inf":
+        return float("-inf")
+    try:
+        return round(float(raw_val), 2)
+    except ValueError:
+        return None
+
+
+def probe_video_audio_ffmpeg(
+    work_dir,
+    files_touched=None,
+    rendered_artifacts=None,
+    timeout=25,
+    _ffprobe_path=None,
+    _ffmpeg_path=None,
+):
+    """
+    Opportunistic 0-token SILENT FFprobe/FFmpeg probe for video/audio deliverables.
+    Checks resolution, fps, duration, audio stream, and EBU R128 loudness vs -14.0 LUFS (>3.0 LU flag).
+    Degrades cleanly to {"status": "skipped", "reason": ...} when absent.
+    """
+    empty = {
+        "status": "skipped",
+        "reason": "no_media_deliverable",
+        "files": [],
+        "loudness_warnings": [],
+        "errors": [],
+    }
+    candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
+    targets = []
+    for raw_p in candidates:
+        abs_p = _resolve_workspace_file(raw_p, work_dir)
+        if not abs_p or not os.path.isfile(abs_p):
+            continue
+        _, ext = os.path.splitext(abs_p)
+        if ext.lower() not in MEDIA_PROBE_EXTS:
+            continue
+        targets.append((raw_p, abs_p, ext.lower()))
+        if len(targets) >= 6:
+            break
+
+    if not targets:
+        return empty
+
+    ffprobe_exe = shutil.which("ffprobe") if _ffprobe_path is None else (_ffprobe_path or None)
+    ffmpeg_exe = shutil.which("ffmpeg") if _ffmpeg_path is None else (_ffmpeg_path or None)
+    if not ffprobe_exe and not ffmpeg_exe:
+        return {**empty, "reason": "tool_not_installed"}
+
+    probed_files = []
+    loudness_warnings = []
+    errors = []
+    per_cmd_timeout = max(5, min(15, int(timeout)))
+
+    for raw_p, abs_p, ext_low in targets:
+        rec = {
+            "path": raw_p,
+            "ext": ext_low,
+            "width": 0,
+            "height": 0,
+            "fps": 0.0,
+            "duration_s": 0.0,
+            "has_audio": False,
+            "video_codec": "",
+            "audio_codec": "",
+            "integrated_lufs": None,
+            "lufs_delta": None,
+        }
+        if ffprobe_exe:
+            try:
+                pr = run_subprocess_bounded(
+                    [
+                        ffprobe_exe,
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,duration",
+                        "-of",
+                        "json",
+                        abs_p,
+                    ],
+                    timeout=per_cmd_timeout,
+                    text=True,
+                )
+                if pr.returncode != 0 or not pr.stdout.strip():
+                    errors.append(f"{raw_p}: ffprobe failed to read media stream")
+                    probed_files.append(rec)
+                    continue
+                data = json.loads(pr.stdout)
+                fmt = data.get("format") or {}
+                rec["duration_s"] = round(float(fmt.get("duration") or 0.0), 3)
+                for st in data.get("streams") or []:
+                    ctype = str(st.get("codec_type") or "").lower()
+                    if ctype == "video" and not rec["video_codec"]:
+                        rec["video_codec"] = str(st.get("codec_name") or "")
+                        rec["width"] = int(st.get("width") or 0)
+                        rec["height"] = int(st.get("height") or 0)
+                        rate_str = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1")
+                        if "/" in rate_str:
+                            num, den = rate_str.split("/", 1)
+                            if float(den) > 0:
+                                rec["fps"] = round(float(num) / float(den), 2)
+                        if not rec["duration_s"] and st.get("duration"):
+                            rec["duration_s"] = round(float(st["duration"]), 3)
+                    elif ctype == "audio" and not rec["has_audio"]:
+                        rec["has_audio"] = True
+                        rec["audio_codec"] = str(st.get("codec_name") or "")
+            except Exception as exc:
+                errors.append(f"{raw_p}: ffprobe error ({str(exc)[:100]})")
+                probed_files.append(rec)
+                continue
+        else:
+            rec["has_audio"] = ext_low in (".wav", ".mp3", ".m4a", ".mp4", ".mov", ".webm", ".mkv")
+
+        if rec["has_audio"] and ffmpeg_exe:
+            try:
+                p_lufs = run_subprocess_bounded(
+                    [
+                        ffmpeg_exe,
+                        "-nostats",
+                        "-i",
+                        abs_p,
+                        "-af",
+                        "ebur128=framelog=quiet",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    timeout=per_cmd_timeout,
+                    text=True,
+                )
+                lufs = _parse_ebur128_integrated_lufs(p_lufs.stderr or "")
+                if lufs == float("-inf"):
+                    rec["integrated_lufs"] = "-inf"
+                    loudness_warnings.append(f"{raw_p}: silent or unmeasurable audio (-inf LUFS vs -14.0 LUFS target)")
+                elif lufs is not None:
+                    delta = round(abs(lufs - (-14.0)), 2)
+                    rec["integrated_lufs"] = lufs
+                    rec["lufs_delta"] = delta
+                    if delta > 3.0:
+                        loudness_warnings.append(
+                            f"{raw_p}: integrated loudness {lufs:.1f} LUFS deviates by {delta:.1f} LU from -14.0 LUFS target (> 3.0 LU)"
+                        )
+            except Exception as exc:
+                errors.append(f"{raw_p}: ffmpeg loudness error ({str(exc)[:100]})")
+
+        probed_files.append(rec)
+
+    status = "issues_found" if (errors or loudness_warnings) else "ok"
+    return {
+        "status": status,
+        "reason": "",
+        "files": probed_files,
+        "loudness_warnings": loudness_warnings[:8],
+        "errors": errors[:8],
+    }
+
+
+_DIFF_SKIP_BASENAMES = frozenset({
+    "foxswarm.html",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+})
+_DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _should_skip_diff_file(rel_path, size_bytes=0):
+    low = str(rel_path or "").replace("\\", "/").lower()
+    base = os.path.basename(low)
+    if base in _DIFF_SKIP_BASENAMES or low.endswith((".min.js", ".min.css", ".map")):
+        return True
+    _, ext = os.path.splitext(low)
+    if ext not in TEXT_SCAN_EXTS:
+        return True
+    return size_bytes > 200 * 1024
+
+
+def _extract_hunk_ranges(diff_lines, max_ranges=5):
+    ranges = []
+    for ln in diff_lines:
+        m = _DIFF_HUNK_RE.match(ln)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        end = start + max(0, count - 1)
+        ranges.append(f"L{start}" if end <= start else f"L{start}-{end}")
+        if len(ranges) >= max_ranges:
+            break
+    return ranges
+
+
+def build_preflight_change_digest(
+    work_dir,
+    *,
+    files_touched=None,
+    backup_entries=None,
+    git_root=None,
+    temp_git_index=None,
+    base_tree_sha=None,
+    run_id=None,
+    round_idx=1,
+    runs_dir=RUNS_DIR_PATH,
+    max_file_diff_bytes=64 * 1024,
+    inline_cap_chars=1300,
+):
+    """Build a 0-token unified diff summary + optional disk .diff file for Judges (Git and non-Git)."""
+    summary_lines = []
+    diff_chunks = []
+    diff_stat = ""
+    source = "none"
+
+    if git_root and temp_git_index and base_tree_sha:
+        try:
+            cur_tree, _ = snapshot_git_tree(git_root, temp_git_index, timeout=15)
+            if cur_tree:
+                p_st = run_subprocess_bounded(
+                    ["git", "diff", "--stat", base_tree_sha, cur_tree],
+                    cwd=git_root,
+                    timeout=12,
+                    text=True,
+                )
+                if p_st.returncode == 0:
+                    diff_stat = p_st.stdout.strip()[:2500]
+                p_nm = run_subprocess_bounded(
+                    ["git", "diff", "--numstat", base_tree_sha, cur_tree],
+                    cwd=git_root,
+                    timeout=12,
+                    text=True,
+                )
+                changed_paths = []
+                if p_nm.returncode == 0:
+                    for row in p_nm.stdout.splitlines():
+                        parts = row.split("\t")
+                        if len(parts) < 3:
+                            continue
+                        add_s, del_s, rel_p = parts[0], parts[1], parts[2].strip()
+                        abs_p = os.path.join(git_root, *rel_p.split("/"))
+                        sz = os.path.getsize(abs_p) if os.path.isfile(abs_p) else 0
+                        if _should_skip_diff_file(rel_p, sz):
+                            summary_lines.append(f"- {rel_p} (compiled/binary/large skipped, {sz // 1024} KB)")
+                            continue
+                        changed_paths.append((rel_p, add_s, del_s))
+                if changed_paths:
+                    source = "git"
+                    p_df = run_subprocess_bounded(
+                        ["git", "diff", "--unified=1", "--no-color", base_tree_sha, cur_tree, "--", *[x[0] for x in changed_paths[:20]]],
+                        cwd=git_root,
+                        timeout=15,
+                        text=True,
+                    )
+                    full_git_diff = p_df.stdout if p_df.returncode == 0 else ""
+                    if full_git_diff.strip():
+                        diff_chunks.append(full_git_diff.strip())
+                    for rel_p, add_s, del_s in changed_paths[:20]:
+                        summary_lines.append(f"- {rel_p} (+{add_s}/-{del_s} lines)")
+        except Exception:
+            pass
+
+    if source == "none" and backup_entries:
+        real_cwd = os.path.realpath(os.path.abspath(work_dir)) if work_dir and os.path.isdir(work_dir) else ""
+        seen_srcs = set()
+        for entry in backup_entries:
+            if not isinstance(entry, dict):
+                continue
+            src = entry.get("src")
+            bak = entry.get("backup")
+            if not src or not bak or not os.path.isfile(bak):
+                continue
+            key = os.path.normcase(os.path.realpath(src))
+            if key in seen_srcs:
+                continue
+            seen_srcs.add(key)
+            rel = os.path.relpath(src, real_cwd).replace("\\", "/") if real_cwd and _path_within(real_cwd, src) else os.path.basename(src)
+            sz = os.path.getsize(src) if os.path.isfile(src) else 0
+            if _should_skip_diff_file(rel, sz):
+                if os.path.isfile(src) and os.path.getsize(bak) != sz:
+                    summary_lines.append(f"- {rel} (compiled/large updated, {sz // 1024} KB)")
+                continue
+            try:
+                old_lines = pathlib.Path(bak).read_text(encoding="utf-8", errors="ignore").splitlines()
+                new_lines = pathlib.Path(src).read_text(encoding="utf-8", errors="ignore").splitlines() if os.path.isfile(src) else []
+            except OSError:
+                continue
+            if old_lines == new_lines:
+                continue
+            udiff = list(difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="", n=1))
+            if not udiff:
+                continue
+            source = "backup"
+            added = sum(1 for ln in udiff if ln.startswith("+") and not ln.startswith("+++"))
+            removed = sum(1 for ln in udiff if ln.startswith("-") and not ln.startswith("---"))
+            hunks = _extract_hunk_ranges(udiff)
+            h_txt = f" ({', '.join(hunks)})" if hunks else ""
+            summary_lines.append(f"- {rel} (+{added}/-{removed} lines){h_txt}")
+            diff_chunks.append("\n".join(udiff))
+
+        for raw_p in _dedupe_str_list(files_touched or []):
+            abs_p = _resolve_workspace_file(raw_p, work_dir)
+            if not abs_p or not os.path.isfile(abs_p):
+                continue
+            key = os.path.normcase(os.path.realpath(abs_p))
+            if key in seen_srcs:
+                continue
+            seen_srcs.add(key)
+            rel = os.path.relpath(abs_p, real_cwd).replace("\\", "/") if real_cwd and _path_within(real_cwd, abs_p) else raw_p
+            sz = os.path.getsize(abs_p)
+            if _should_skip_diff_file(rel, sz):
+                summary_lines.append(f"- {rel} (new compiled/large file, {sz // 1024} KB)")
+                continue
+            try:
+                new_lines = pathlib.Path(abs_p).read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            source = "backup"
+            summary_lines.append(f"- {rel} (new file, +{len(new_lines)} lines)")
+            preview = new_lines[:60]
+            diff_chunks.append(f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(preview)} @@\n" + "\n".join(f"+{ln}" for ln in preview))
+
+    combined_diff = "\n\n".join(c for c in diff_chunks if c).strip()
+    if len(combined_diff) > max_file_diff_bytes:
+        combined_diff = combined_diff[:max_file_diff_bytes] + "\n... (diff capped at 64 KB)"
+
+    diff_file_path = ""
+    if combined_diff and run_id and runs_dir:
+        try:
+            t_dir = os.path.dirname(_resolve_track_file_path(run_id, "preflight", runs_dir=runs_dir))
+            diff_file_path = os.path.join(t_dir, f"preflight_diff_r{int(round_idx)}.diff")
+            _atomic_write_text(diff_file_path, combined_diff + "\n")
+        except OSError:
+            diff_file_path = ""
+
+    inline_diff = combined_diff if (combined_diff and len(combined_diff) <= inline_cap_chars) else ""
+    return {
+        "source": source,
+        "files_changed": len(summary_lines),
+        "summary": "\n".join(summary_lines[:24]),
+        "inline_diff": inline_diff,
+        "diff_file_path": diff_file_path,
+        "git_diff_stat": diff_stat,
+    }
+
+
+def run_local_preflight_probes(
+    work_dir,
+    files_touched=None,
+    rendered_artifacts=None,
+    active_studios=None,
+    apply_to_workspace=False,
+    git_root=None,
+    temp_git_index=None,
+    base_tree_sha=None,
+    raw_task="",
+    backup_entries=None,
+    run_id=None,
+    round_idx=1,
+    runs_dir=RUNS_DIR_PATH,
+):
+    """
+    Deterministic 0-token local probes executed in Python BEFORE Stage 3 Judges:
+    1. Real disk em-dash / en-dash scan across touched files
+    2. Real visual artifact existence check on disk for visual studios
+    3. Compact git diff --stat (when Git safety is enabled)
+    4. Fast JSON / Python AST / ruff syntax check + secret leak scan on touched files
+    """
+    studios_set = set(active_studios or [])
+    is_visual_studio = bool(studios_set & VISUAL_STUDIO_IDS)
+
+    disk_dash_files = []
+    disk_dash_total = 0
+    json_errors = []
+    py_syntax_errors = []
+    py_files_for_ruff = []
+    secret_hits = []
+    checked_files = []
+
+    for raw_p in _dedupe_str_list(files_touched or []):
+        abs_p = _resolve_workspace_file(raw_p, work_dir)
+        if not abs_p or not os.path.isfile(abs_p):
+            continue
+        _, ext = os.path.splitext(abs_p)
+        ext_low = ext.lower()
+        checked_files.append(raw_p)
+        if ext_low not in TEXT_SCAN_EXTS:
+            continue
+        try:
+            if os.path.getsize(abs_p) > 512 * 1024:
+                continue
+            with open(abs_p, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+        except OSError:
+            continue
+
+        dscan = detect_long_dashes(content)
+        if dscan["found"]:
+            disk_dash_total += dscan["count"]
+            disk_dash_files.append({
+                "path": raw_p,
+                "count": dscan["count"],
+                "samples": dscan["samples"][:2],
+            })
+
+        for pat_name, pat_re in SECRET_LEAK_PATTERNS:
+            if pat_re.search(content):
+                secret_hits.append(f"{raw_p} ({pat_name})")
+
+        if ext_low == ".json":
+            try:
+                json.loads(content)
+            except Exception as exc:
+                json_errors.append(f"{raw_p}: {str(exc)[:120]}")
+        elif ext_low == ".py":
+            py_files_for_ruff.append(abs_p)
+            try:
+                ast.parse(content, filename=abs_p)
+            except SyntaxError as exc:
+                py_syntax_errors.append(f"{raw_p}:{exc.lineno}: {exc.msg}")
+
+    ruff_issues = []
+    if py_files_for_ruff:
+        ruff_exe = shutil.which("ruff")
+        if ruff_exe:
+            try:
+                pr = run_subprocess_bounded(
+                    [ruff_exe, "check", "--output-format", "concise", *py_files_for_ruff[:12]],
+                    cwd=work_dir if os.path.isdir(work_dir) else None,
+                    timeout=12,
+                    text=True,
+                )
+                if pr.returncode != 0 and pr.stdout.strip():
+                    ruff_issues = [ln.strip() for ln in pr.stdout.strip().splitlines()[:8]]
+            except Exception:
+                pass
+
+    verified_artifacts = []
+    missing_artifacts = []
+    for raw_a in _dedupe_str_list(rendered_artifacts or []):
+        abs_a = _resolve_workspace_file(raw_a, work_dir)
+        _, ext = os.path.splitext(abs_a or "")
+        if abs_a and os.path.isfile(abs_a) and os.path.getsize(abs_a) > 0 and ext.lower() in VISUAL_ARTIFACT_EXTS:
+            verified_artifacts.append(abs_a)
+        else:
+            missing_artifacts.append(raw_a)
+
+    change_digest = build_preflight_change_digest(
+        work_dir,
+        files_touched=files_touched,
+        backup_entries=backup_entries,
+        git_root=git_root,
+        temp_git_index=temp_git_index,
+        base_tree_sha=base_tree_sha,
+        run_id=run_id,
+        round_idx=round_idx,
+        runs_dir=runs_dir,
+    )
+    diff_stat = change_digest.get("git_diff_stat") or ""
+    if not diff_stat and git_root and temp_git_index and base_tree_sha:
+        try:
+            diff_stat = get_git_diff_stat(git_root, temp_git_index, base_tree_sha, timeout=15)
+        except Exception:
+            diff_stat = ""
+
+    anim_probe = probe_animated_media_assets(
+        files_touched=files_touched,
+        rendered_artifacts=rendered_artifacts,
+        work_dir=work_dir,
+        require_fluid=is_animation_quality_task(raw_task),
+    )
+    web_probe = probe_web_deliverable_headless(
+        work_dir=work_dir,
+        files_touched=files_touched,
+        rendered_artifacts=rendered_artifacts,
+    )
+    media_probe = probe_video_audio_ffmpeg(
+        work_dir=work_dir,
+        files_touched=files_touched,
+        rendered_artifacts=rendered_artifacts,
+    )
+
+    return {
+        "files_checked_count": len(checked_files),
+        "disk_long_dashes": {
+            "found": disk_dash_total > 0,
+            "total_count": disk_dash_total,
+            "files": disk_dash_files[:6],
+        },
+        "visual_artifacts": {
+            "required": bool(apply_to_workspace and is_visual_studio),
+            "verified": verified_artifacts[:24],
+            "missing": missing_artifacts[:24],
+        },
+        "animation_quality": anim_probe,
+        "web_probe": web_probe,
+        "media_probe": media_probe,
+        "static_checks": {
+            "json_errors": json_errors[:6],
+            "py_syntax_errors": py_syntax_errors[:6],
+            "ruff_issues": ruff_issues,
+            "secret_hits": secret_hits[:6],
+        },
+        "git_diff_stat": diff_stat,
+        "change_digest": {
+            "source": change_digest.get("source", "none"),
+            "files_changed": change_digest.get("files_changed", 0),
+            "summary": change_digest.get("summary", ""),
+            "inline_diff": change_digest.get("inline_diff", ""),
+            "diff_file_path": change_digest.get("diff_file_path", ""),
+        },
+    }
+
+
+def _has_dash_ap(entries, disk_only=False):
+    for entry in entries:
+        nx = normalize_text(entry)
+        if not any(t in nx for t in ("long dash", "em-dash", "em dash", "en-dash", "en dash", "tiret long")):
+            continue
+        is_disk = any(loc in nx for loc in ("on disk", "sur disque"))
+        if is_disk == disk_only:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# DUAL CODE-ENFORCED SCORE CAPS & ROUND RANKING
+# ---------------------------------------------------------------------------
+def enforce_dual_caps(
+    verdicts,
+    strict_proof=True,
+    strict_benchmark=True,
+    deliverable_text="",
+    disk_dash_hits=None,
+    require_visual_proof=False,
+    verified_visual_artifacts=None,
+    static_errors=None,
+    animation_quality=None,
+    web_probe=None,
+    media_probe=None,
+):
+    """
+    Hard code-level enforcement on judge verdicts:
+    1. Missing/false concrete_proof_verified (defaults False!) when strict_proof=True -> cap 80/100.
+    2. Visual studio with apply_to_workspace=True and zero verified visual artifacts on disk
+       when require_visual_proof=True -> cap 80/100 (`visual_proof_cap_80`).
+    3. Missing/false world_benchmark_passed (defaults False!) when strict_benchmark=True -> cap 80/100.
+    4. Non-empty anti_patterns_triggered, deterministic text/disk long-dash hit, or fatal static
+       syntax/secret/web-runtime/media-corrupt hit when strict_benchmark=True -> cap 75/100 and inject blockers.
+    """
+    dash_scan = detect_long_dashes(deliverable_text)
+    disk_dash = disk_dash_hits if isinstance(disk_dash_hits, dict) else {"found": False, "total_count": 0, "files": []}
+    static_err = static_errors if isinstance(static_errors, dict) else {}
+    anim_q = animation_quality if isinstance(animation_quality, dict) else {}
+    low_fps_hits = list(anim_q.get("low_fps_hits") or [])
+    wp = web_probe if isinstance(web_probe, dict) and web_probe.get("status") != "skipped" else {}
+    web_err_hits = list(wp.get("page_errors") or []) + list(wp.get("console_errors") or [])
+    web_severe_ov = list(wp.get("severe_overflow_hits") or [])
+    mp = media_probe if isinstance(media_probe, dict) and media_probe.get("status") != "skipped" else {}
+    media_err_hits = list(mp.get("errors") or [])
+    media_lufs_hits = list(mp.get("loudness_warnings") or [])
+    adjusted = []
+
+    for v in verdicts:
+        item = dict(v)
+        raw_score = max(0, min(100, int(item.get("score", 0))))
+        proof_ok = bool(item.get("concrete_proof_verified", False))
+        bench_default = False if strict_benchmark else True
+        bench_ok = bool(item.get("world_benchmark_passed", bench_default))
+
+        clean_blockers = clean_issue_list(item.get("blocking_issues"))
+        clean_anti_patterns = clean_issue_list(item.get("anti_patterns_triggered"))
+        clean_minor = clean_issue_list(item.get("minor_polish_issues"))
+
+        summary_text = item.get("verdict_summary") or item.get("verdict_fr") or item.get("verdict") or ""
+        if summary_text:
+            clean_sum = strip_long_dashes(str(summary_text).strip())
+            item["verdict_summary"] = clean_sum
+            item["verdict_fr"] = clean_sum
+        strengths_raw = item.get("strengths") or item.get("points_forts_fr") or []
+        if isinstance(strengths_raw, list):
+            clean_st = [strip_long_dashes(str(x).strip()) for x in strengths_raw if str(x).strip()]
+            item["strengths"] = clean_st
+            item["points_forts_fr"] = clean_st
+        lessons_raw = item.get("durable_lessons") or item.get("durable_lessons_fr") or []
+        if isinstance(lessons_raw, list):
+            clean_ls = [strip_long_dashes(str(x).strip()) for x in lessons_raw if str(x).strip()]
+            item["durable_lessons"] = clean_ls
+            item["durable_lessons_fr"] = clean_ls
+
+        if dash_scan["found"]:
+            cnt = int(dash_scan["count"])
+            noun = "occurrence" if cnt == 1 else "occurrences"
+            dash_msg = f"Forbidden long dash detected automatically in deliverable ({cnt} {noun})."
+            if not _has_dash_ap(clean_anti_patterns, disk_only=False):
+                clean_anti_patterns.append(dash_msg)
+
+        if disk_dash.get("found"):
+            file_list = ", ".join(f["path"] for f in (disk_dash.get("files") or [])[:4])
+            cnt = int(disk_dash.get("total_count", 0))
+            noun = "occurrence" if cnt == 1 else "occurrences"
+            disk_msg = f"Forbidden long dash detected on disk ({cnt} {noun}) in: {file_list}"
+            if not _has_dash_ap(clean_anti_patterns, disk_only=True):
+                clean_anti_patterns.append(disk_msg)
+
+        for sec in (static_err.get("secret_hits") or []):
+            clean_anti_patterns.append(f"Potential secret or API key detected on disk: {sec}")
+        for syn in (static_err.get("json_errors") or []) + (static_err.get("py_syntax_errors") or []):
+            clean_blockers.append(f"Syntax error detected by local probe: {syn}")
+
+        item["concrete_proof_verified"] = proof_ok
+        item["world_benchmark_passed"] = bench_ok
+        item["anti_patterns_triggered"] = [strip_long_dashes(x) for x in _dedupe_str_list(clean_anti_patterns)]
+        item["minor_polish_issues"] = [strip_long_dashes(x) for x in _dedupe_str_list(clean_minor)]
+
+        capped_score = raw_score
+        caps_applied = []
+
+        # Minor polish issues deduct -1 pt each (max -3), never triggering an unfair hard 75/80 cap
+        if item["minor_polish_issues"]:
+            penalty = min(3, len(item["minor_polish_issues"]))
+            capped_score = max(0, capped_score - penalty)
+
+        if strict_proof and not proof_ok:
+            if capped_score > 80:
+                capped_score = 80
+            caps_applied.append("proof_cap_80")
+            clean_blockers.append(
+                "Auto-cap 80/100 applied: no verified execution or visual proof provided."
+            )
+
+        if require_visual_proof and not (verified_visual_artifacts or []):
+            if capped_score > 80:
+                capped_score = 80
+            caps_applied.append("visual_proof_cap_80")
+            clean_blockers.append(
+                "Auto-cap 80/100 applied: no rendered visual artifact (PNG, screenshot, or SVG) verified on disk."
+            )
+
+        if strict_benchmark and not bench_ok:
+            if capped_score > 80:
+                capped_score = 80
+            caps_applied.append("benchmark_cap_80")
+            clean_blockers.append(
+                "Auto-cap 80/100 applied: world benchmark standard not met."
+            )
+
+        if strict_benchmark and item["anti_patterns_triggered"]:
+            if capped_score > 75:
+                capped_score = 75
+            caps_applied.append("anti_pattern_cap_75")
+            for ap in item["anti_patterns_triggered"]:
+                clean_blockers.append(f"Disqualifying anti-pattern: {ap}")
+
+        if static_err.get("json_errors") or static_err.get("py_syntax_errors"):
+            if capped_score > 75:
+                capped_score = 75
+            caps_applied.append("static_syntax_cap_75")
+
+        if strict_benchmark and low_fps_hits:
+            if capped_score > 75:
+                capped_score = 75
+            caps_applied.append("animation_fluidity_cap_75")
+            for hit in low_fps_hits:
+                clean_blockers.append(
+                    f"Choppy animation detected by local probe (75/100 cap): {hit}"
+                )
+
+        if strict_benchmark and web_err_hits:
+            if capped_score > 75:
+                capped_score = 75
+            caps_applied.append("web_runtime_cap_75")
+            for hit in web_err_hits:
+                clean_blockers.append(
+                    f"Web runtime/console error detected by headless probe (75/100 cap): {hit}"
+                )
+
+        if strict_benchmark and web_severe_ov:
+            if capped_score > 80:
+                capped_score = 80
+            caps_applied.append("web_overflow_cap_80")
+            for hit in web_severe_ov:
+                clean_blockers.append(
+                    f"Severe horizontal overflow detected by headless probe (80/100 cap): {hit}"
+                )
+
+        if strict_benchmark and media_err_hits:
+            if capped_score > 75:
+                capped_score = 75
+            caps_applied.append("media_corrupt_cap_75")
+            for hit in media_err_hits:
+                clean_blockers.append(
+                    f"Corrupt or unreadable media file detected by ffprobe (75/100 cap): {hit}"
+                )
+
+        if strict_benchmark and media_lufs_hits:
+            if capped_score > 80:
+                capped_score = 80
+            caps_applied.append("media_loudness_cap_80")
+            for hit in media_lufs_hits:
+                clean_blockers.append(
+                    f"Audio loudness outside -14 LUFS target detected by ffmpeg (80/100 cap): {hit}"
+                )
+
+        if capped_score < raw_score:
+            item["score_before_cap"] = raw_score
+        item["score"] = capped_score
+        # Preserve and clamp the 3 real Jury sub-scores (Engineering / Design / Polish) when provided
+        for sub_k in ("score_engineering", "score_design", "score_polish"):
+            if item.get(sub_k) is not None:
+                try:
+                    sub_v = max(0, min(100, int(item[sub_k])))
+                    if caps_applied and sub_v > capped_score + 5:
+                        sub_v = min(sub_v, capped_score + 5)
+                    item[sub_k] = sub_v
+                except (TypeError, ValueError):
+                    item.pop(sub_k, None)
+        item["caps_applied"] = caps_applied
+        item["blocking_issues"] = [strip_long_dashes(x) for x in _dedupe_str_list(clean_blockers)]
+        adjusted.append(item)
+
+    return adjusted
+
+
+def enforce_proof_cap(verdicts, strict_proof):
+    """Backward-compatible v3.0 wrapper calling enforce_dual_caps with proof cap only."""
+    return enforce_dual_caps(verdicts, strict_proof=strict_proof, strict_benchmark=False)
+
+
+def compute_round_ranking(verdicts):
+    """Compute round aggregate metrics and Keep/Discard ranking tuple."""
+    if not verdicts:
+        return {
+            "min_score": 0,
+            "avg_score": 0.0,
+            "blocking_total": 999,
+            "all_proofs_verified": False,
+            "all_benchmarks_passed": False,
+            "proof_caps_triggered": 0,
+            "benchmark_caps_triggered": 0,
+            "anti_patterns_caught": 0,
+            "rank_tuple": (0, -999, 0.0, 0),
+        }
+
+    scores = [int(v.get("score", 0)) for v in verdicts]
+    min_score = min(scores)
+    avg_score = round(sum(scores) / len(scores), 2)
+    blocking_total = sum(len(v.get("blocking_issues") or []) for v in verdicts)
+    all_proofs = all(bool(v.get("concrete_proof_verified", False)) for v in verdicts)
+    all_bench = all(bool(v.get("world_benchmark_passed", True)) for v in verdicts)
+    proof_caps = sum(
+        1
+        for v in verdicts
+        if "proof_cap_80" in (v.get("caps_applied") or [])
+        or "visual_proof_cap_80" in (v.get("caps_applied") or [])
+    )
+    bench_caps = sum(1 for v in verdicts if "benchmark_cap_80" in (v.get("caps_applied") or []))
+    ap_caught = sum(len(v.get("anti_patterns_triggered") or []) for v in verdicts)
+
+    rank_tuple = (min_score, -blocking_total, avg_score, int(all_bench))
+    return {
+        "min_score": min_score,
+        "avg_score": avg_score,
+        "blocking_total": blocking_total,
+        "all_proofs_verified": all_proofs,
+        "all_benchmarks_passed": all_bench,
+        "proof_caps_triggered": proof_caps,
+        "benchmark_caps_triggered": bench_caps,
+        "anti_patterns_caught": ap_caught,
+        "rank_tuple": rank_tuple,
+    }
+
+
+# ---------------------------------------------------------------------------
+# DOMAIN-TAGGED PERSISTENT MEMORY (BACKWARD-COMPATIBLE WITH V3.0)
+# ---------------------------------------------------------------------------
+_MEMORY_HEADER_RE = re.compile(
+    r"^##\s+\[(?P<stamp>[^\]]+)\]\s*(?:\[studios:(?P<studios>[^\]]+)\]\s*)?(?P<title>.*)$"
+)
+
+
+def parse_memory_blocks(raw_text):
+    """Parse lessons_learned.md into structured blocks, treating untagged v3.0 entries as ['global']."""
+    if not raw_text:
+        return []
+    blocks = []
+    parts = re.split(r"(?m)^(?=##\s+)", raw_text)
+    for part in parts:
+        chunk = part.strip()
+        if not chunk.startswith("## "):
+            continue
+        first_line = chunk.splitlines()[0].strip()
+        m = _MEMORY_HEADER_RE.match(first_line)
+        if m:
+            stamp = m.group("stamp").strip()
+            raw_studios = m.group("studios")
+            studios = (
+                [s.strip() for s in raw_studios.split(",") if s.strip()]
+                if raw_studios
+                else ["global"]
+            )
+            title = m.group("title").strip()
+        else:
+            stamp = ""
+            studios = ["global"]
+            title = first_line[3:].strip()
+        is_permanent = "regles permanentes de base" in normalize_text(title)
+        blocks.append(
+            {
+                "stamp": stamp,
+                "studios": studios,
+                "title": title,
+                "is_permanent": is_permanent,
+                "raw": chunk,
+            }
+        )
+    return blocks
+
+
+def load_memory_lessons(active_studios=None, max_chars=5500, memory_path=MEMORY_FILE_PATH):
+    """
+    Load persistent lessons prioritizing permanent/[global] blocks first, then blocks
+    matching active_studios (newest first), then recent other blocks within max_chars.
+    """
+    if not memory_path or not os.path.exists(memory_path):
+        return ""
+    try:
+        with open(memory_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read().strip()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+
+    blocks = parse_memory_blocks(raw)
+    if not blocks:
+        return raw[-max_chars:] if len(raw) > max_chars else raw
+
+    active_set = set(active_studios or [])
+    permanent = [b for b in blocks if b["is_permanent"]]
+    global_blocks = [b for b in blocks if not b["is_permanent"] and "global" in b["studios"]]
+    matching_blocks = [
+        b for b in blocks
+        if not b["is_permanent"] and "global" not in b["studios"] and bool(active_set & set(b["studios"]))
+    ]
+    other_blocks = [
+        b for b in blocks
+        if not b["is_permanent"] and "global" not in b["studios"] and not (active_set & set(b["studios"]))
+    ]
+
+    # Order: permanent base rules, global lessons (newest first), studio-matched (newest first),
+    # then recent general lessons if space remains.
+    ordered = permanent + list(reversed(global_blocks)) + list(reversed(matching_blocks)) + list(reversed(other_blocks))
+
+    selected = []
+    used = 0
+    for b in ordered:
+        text = b["raw"]
+        sep = 2 if selected else 0
+        if used + sep + len(text) > max_chars:
+            if not selected:
+                selected.append(text[:max_chars])
+            continue
+        selected.append(text)
+        used += sep + len(text)
+
+    return "\n\n".join(selected)
+
+
+def append_memory_lessons(
+    task_title,
+    lessons,
+    studios=None,
+    max_per_studio=12,
+    max_total=60,
+    memory_path=MEMORY_FILE_PATH,
+):
+    """Append domain-tagged durable lessons with per-studio retention so no domain evicts another."""
+    if not lessons:
+        return False
+    os.makedirs(os.path.dirname(memory_path), exist_ok=True)
+    header = "# Lecons persistantes de l'Arene Qualite Maximale\n\n"
+
+    existing_blocks = []
+    if os.path.exists(memory_path):
+        with open(memory_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read()
+        existing_blocks = parse_memory_blocks(raw)
+
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    clean_title = strip_long_dashes(task_title).replace("\n", " ").strip()[:90]
+    clean_items = []
+    for item in lessons[:4]:
+        s = strip_long_dashes(str(item)).strip()
+        if s:
+            clean_items.append(f"- {s}")
+    if not clean_items:
+        return False
+
+    studio_tags = _dedupe_str_list(studios or ["global"])
+    tag_str = ",".join(studio_tags)
+    new_raw = f"## [{stamp}] [studios:{tag_str}] {clean_title}\n" + "\n".join(clean_items)
+    existing_blocks.append(
+        {
+            "stamp": stamp,
+            "studios": studio_tags,
+            "title": clean_title,
+            "is_permanent": False,
+            "raw": new_raw,
+        }
+    )
+
+    permanent = [b for b in existing_blocks if b["is_permanent"]]
+    dynamic = [b for b in existing_blocks if not b["is_permanent"]]
+
+    # Per-studio retention (newest kept up to max_per_studio per primary tag)
+    counts_by_tag = {}
+    kept_reversed = []
+    for b in reversed(dynamic):
+        primary_tag = b["studios"][0] if b["studios"] else "global"
+        c = counts_by_tag.get(primary_tag, 0)
+        if c < max_per_studio:
+            kept_reversed.append(b)
+            counts_by_tag[primary_tag] = c + 1
+    kept_dynamic = list(reversed(kept_reversed))[-max_total:]
+
+    final_blocks = permanent + kept_dynamic
+    content = header + "\n\n".join(b["raw"] for b in final_blocks) + "\n"
+    _atomic_write_text(memory_path, content)
+    return True
+
+
+def _atomic_write_text(target_path, content):
+    parent = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# HARDENED NON-DESTRUCTIVE GIT TREE CHECKPOINT & ROLLBACK
+# ---------------------------------------------------------------------------
+def is_git_repo(work_dir):
+    try:
+        p = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=NO_WINDOW_FLAGS,
+        )
+        return p.returncode == 0 and p.stdout.strip().lower() == "true"
+    except Exception:
+        return False
+
+
+def get_git_root(work_dir):
+    p = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        creationflags=NO_WINDOW_FLAGS,
+    )
+    return p.stdout.strip() if p.returncode == 0 else work_dir
+
+
+def snapshot_git_tree(repo_root, temp_index_path, timeout=60):
+    """Capture full working-tree snapshot (tracked + untracked) without touching real .git/index or git log."""
+    env = os.environ.copy()
+    env["GIT_INDEX_FILE"] = temp_index_path
+    real_idx = os.path.join(repo_root, ".git", "index")
+    if os.path.exists(real_idx):
+        shutil.copy2(real_idx, temp_index_path)
+    elif os.path.exists(temp_index_path):
+        os.remove(temp_index_path)
+
+    p_add = subprocess.run(["git", "add", "-A"], cwd=repo_root, env=env, capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW_FLAGS)
+    if p_add.returncode != 0:
+        return None, set()
+    p_tree = subprocess.run(["git", "write-tree"], cwd=repo_root, env=env, capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW_FLAGS)
+    if p_tree.returncode != 0:
+        return None, set()
+    tree_sha = p_tree.stdout.strip()
+    p_ls = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "-z", tree_sha],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        timeout=timeout,
+        creationflags=NO_WINDOW_FLAGS,
+    )
+    files = set()
+    if p_ls.returncode == 0 and p_ls.stdout:
+        files = {x.decode("utf-8", errors="surrogateescape") for x in p_ls.stdout.split(b"\x00") if x}
+    return tree_sha, files
+
+
+def _prune_empty_parent_dirs(abs_file_path, repo_root):
+    """Safely prune empty directories left after removing discarded untracked files."""
+    norm_root = os.path.normcase(os.path.abspath(repo_root))
+    cur = os.path.dirname(os.path.abspath(abs_file_path))
+    while cur and os.path.normcase(cur) != norm_root:
+        if os.path.basename(cur) == ".git":
+            break
+        try:
+            os.rmdir(cur)
+        except OSError:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
+def restore_git_tree(repo_root, temp_index_path, target_tree_sha, target_files, timeout=60):
+    """Restore workspace cleanly to target_tree_sha, removing extra untracked files and empty dirs."""
+    if not target_tree_sha:
+        return False
+    _, current_files = snapshot_git_tree(repo_root, temp_index_path, timeout=timeout)
+    extra_files = current_files - set(target_files or set())
+    for rel_path in extra_files:
+        abs_path = os.path.join(repo_root, *rel_path.split("/"))
+        if os.path.isfile(abs_path) or os.path.islink(abs_path):
+            try:
+                os.remove(abs_path)
+                _prune_empty_parent_dirs(abs_path, repo_root)
+            except OSError:
+                pass
+    env = os.environ.copy()
+    env["GIT_INDEX_FILE"] = temp_index_path
+    p_chk = subprocess.run(
+        ["git", "checkout", target_tree_sha, "--", "."],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=NO_WINDOW_FLAGS,
+    )
+    return p_chk.returncode == 0
+
+
+def get_git_diff_stat(repo_root, temp_index_path, base_tree_sha, timeout=30):
+    """Return compact git diff --stat between base_tree_sha and current working tree."""
+    if not base_tree_sha:
+        return ""
+    cur_tree, _ = snapshot_git_tree(repo_root, temp_index_path, timeout=timeout)
+    if not cur_tree:
+        return ""
+    p = subprocess.run(
+        ["git", "diff", "--stat", base_tree_sha, cur_tree],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=NO_WINDOW_FLAGS,
+    )
+    return p.stdout.strip()[:2500] if p.returncode == 0 else ""
+
+
+# ---------------------------------------------------------------------------
+# ATOMIC CRASH-SAFE CHECKPOINTING & RESUME (OUTSIDE TARGET WORKSPACE)
+# ---------------------------------------------------------------------------
+def create_run_id(task):
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    slug = re.sub(r"[^a-z0-9]+", "_", normalize_text(task)[:32]).strip("_") or "mission"
+    rand = secrets.token_hex(2)
+    return f"{stamp}_{slug}_{rand}"
+
+
+def get_checkpoint_path(run_id, runs_dir=RUNS_DIR_PATH):
+    safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(run_id))
+    return os.path.join(runs_dir, safe_id, "arena_state.json")
+
+
+def get_live_events_path(run_id, runs_dir=RUNS_DIR_PATH):
+    safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(run_id))
+    return os.path.join(runs_dir, safe_id, "live_events.jsonl")
+
+
+def append_live_event(run_id, event_type, payload=None, runs_dir=RUNS_DIR_PATH):
+    """Append one compact, dash-sanitized JSONL real-time telemetry event for Arena Studio UI."""
+    try:
+        path = get_live_events_path(run_id, runs_dir=runs_dir)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        record = {
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
+            "run_id": str(run_id),
+            "type": str(event_type),
+        }
+        if isinstance(payload, dict):
+            record["data"] = sanitize_payload_dashes(payload)
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(line)
+            f.flush()
+        return path
+    except Exception:
+        return None
+
+
+def update_latest_run_pointer(run_id, status, raw_task="", extra=None, runs_dir=RUNS_DIR_PATH):
+    """Atomically write runs/latest_run.json so Arena Studio UI detects active runs instantly."""
+    try:
+        os.makedirs(runs_dir, exist_ok=True)
+        ptr_path = os.path.join(runs_dir, "latest_run.json")
+        payload = {
+            "run_id": str(run_id),
+            "status": str(status),
+            "raw_task": strip_long_dashes(str(raw_task))[:240],
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        }
+        if isinstance(extra, dict):
+            payload.update(sanitize_payload_dashes(extra))
+        _atomic_write_text(ptr_path, json.dumps(payload, indent=2, ensure_ascii=False))
+        return ptr_path
+    except Exception:
+        return None
+
+
+def prune_old_runs(runs_dir=RUNS_DIR_PATH, max_runs=20, keep_run_id=None):
+    """Keep at most max_runs newest checkpoint directories inside runs_dir."""
+    if not os.path.isdir(runs_dir):
+        return 0
+    entries = []
+    for name in os.listdir(runs_dir):
+        full = os.path.join(runs_dir, name)
+        if os.path.isdir(full):
+            try:
+                mtime = os.path.getmtime(full)
+            except OSError:
+                mtime = 0.0
+            entries.append((mtime, name, full))
+    entries.sort(reverse=True)
+    removed = 0
+    for idx, (_, name, full) in enumerate(entries):
+        if idx < max_runs:
+            continue
+        if keep_run_id and name == keep_run_id:
+            continue
+        shutil.rmtree(full, ignore_errors=True)
+        removed += 1
+    return removed
+
+
+def save_checkpoint(run_id, state_dict, runs_dir=RUNS_DIR_PATH, max_runs=20):
+    """Atomically persist workflow state outside target Git workspace."""
+    path = get_checkpoint_path(run_id, runs_dir=runs_dir)
+    payload = dict(state_dict)
+    payload["run_id"] = run_id
+    payload["updated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
+    prune_old_runs(runs_dir=runs_dir, max_runs=max_runs, keep_run_id=run_id)
+    return path
+
+
+def load_checkpoint(run_id, runs_dir=RUNS_DIR_PATH):
+    """Load an existing crash-safe checkpoint by run_id."""
+    path = get_checkpoint_path(run_id, runs_dir=runs_dir)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Checkpoint not found for run_id={run_id!r}: {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ---------------------------------------------------------------------------
+# NON-GIT FILE BACKUP & ROLLBACK (SAFE FALLBACK OUTSIDE GIT REPOS)
+# ---------------------------------------------------------------------------
+def snapshot_workspace_files(work_dir, file_paths, backup_dir):
+    """Save lightweight copies of touched files so Discard rollback works even outside Git repos."""
+    saved = []
+    if not file_paths or not backup_dir:
+        return saved
+    os.makedirs(backup_dir, exist_ok=True)
+    for raw_p in file_paths:
+        abs_p = _resolve_workspace_file(raw_p, work_dir)
+        if not abs_p or not os.path.isfile(abs_p):
+            continue
+        try:
+            rel = os.path.relpath(abs_p, work_dir)
+            if rel.startswith(".."):
+                rel = os.path.basename(abs_p)
+            dst = os.path.join(backup_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(abs_p, dst)
+            saved.append({"src": abs_p, "backup": dst})
+        except OSError:
+            continue
+    return saved
+
+
+def snapshot_owned_scopes_backup(cwd, paths, backup_dir):
+    """Snapshot existing files across concrete file/directory scopes into backup_dir for restore_workspace_files()."""
+    saved = []
+    if not cwd or not paths or not backup_dir or not os.path.isdir(cwd):
+        return saved
+    real_cwd = os.path.realpath(os.path.abspath(cwd))
+    os.makedirs(backup_dir, exist_ok=True)
+    real_bak = os.path.realpath(os.path.abspath(backup_dir))
+    seen = set()
+
+    def _backup_one(abs_file):
+        if os.path.islink(abs_file):
+            return
+        real_f = os.path.realpath(abs_file)
+        key = os.path.normcase(real_f)
+        if not os.path.isfile(real_f) or key in seen or not _path_within(real_cwd, real_f) or _path_within(real_bak, real_f):
+            return
+        seen.add(key)
+        try:
+            rel = os.path.relpath(real_f, real_cwd)
+            if rel.startswith(".."):
+                return
+            dst = os.path.join(backup_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(real_f, dst)
+            saved.append({"src": real_f, "backup": dst})
+        except OSError:
+            return
+
+    for raw_p in _split_scope_tokens(paths):
+        raw_os = raw_p.replace("/", os.sep)
+        cand = os.path.abspath(raw_os) if os.path.isabs(raw_os) else os.path.abspath(os.path.join(real_cwd, raw_os))
+        real_cand = os.path.realpath(cand)
+        if not _path_within(real_cwd, real_cand):
+            continue
+        if os.path.isfile(real_cand):
+            _backup_one(cand)
+        elif os.path.isdir(real_cand):
+            for dirpath, dirs, files in os.walk(real_cand, topdown=True, followlinks=False):
+                dirs[:] = [
+                    d for d in sorted(dirs)
+                    if d not in SKIP_SCAN_DIRS
+                    and not os.path.islink(os.path.join(dirpath, d))
+                    and os.path.normcase(os.path.realpath(os.path.join(dirpath, d))) != os.path.normcase(real_bak)
+                ]
+                for fname in sorted(files):
+                    _backup_one(os.path.join(dirpath, fname))
+    return saved
+
+
+def restore_workspace_files(saved_entries):
+    """Restore files saved by snapshot_workspace_files when a round regresses."""
+    ok = True
+    for entry in saved_entries or []:
+        src = entry.get("src")
+        bak = entry.get("backup")
+        if not src or not bak or not os.path.isfile(bak):
+            continue
+        try:
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            shutil.copy2(bak, src)
+        except OSError:
+            ok = False
+    return ok
+
+
+_TRANSIENT_TRANSPORT_PATTERNS = (
+    "transport error",
+    "http 404",
+    "code 404",
+    "not_found",
+    "requested entity was not found",
+    "http 429",
+    "code 429",
+    "rate limit",
+    "resource_exhausted",
+    "too many requests",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "internal error",
+    "unavailable",
+    "deadline exceeded",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "temporarily unavailable",
+)
+
+
+def is_transient_transport_error(exc):
+    """Return True when an agent error is a transient network/transport failure worth auto-retrying."""
+    msg = str(exc or "").lower()
+    if not msg:
+        return False
+    return any(pat in msg for pat in _TRANSIENT_TRANSPORT_PATTERNS)
+
+
+def compute_wave_stagger_delay(idx, total_in_wave=1, step_s=0.25, max_s=6.0):
+    """Return 0.0s for waves <= 8 agents, or gentle stagger on larger waves to avoid burst 404/429 spikes."""
+    try:
+        i = max(0, int(idx))
+        wave_n = int(total_in_wave)
+        step = max(0.0, float(step_s))
+        cap = max(0.0, float(max_s))
+    except (TypeError, ValueError):
+        return 0.0
+    if wave_n <= 8 or i == 0 or step <= 0.0:
+        return 0.0
+    return round(min(i * step, cap), 3)
+
+
+# ---------------------------------------------------------------------------
+# ANTI-HANG WATCHDOG, BOUNDED SUBPROCESSES & PROGRESS TRACKING
+# ---------------------------------------------------------------------------
+
+
+class AgentStallError(TimeoutError):
+    """Raised when an agent stalls with zero transcript progress or hits its hard ceiling."""
+
+    def __init__(self, message, *, kind="stall", elapsed_s=0.0, idle_s=0.0):
+        super().__init__(message)
+        self.kind = str(kind or "stall")
+        self.elapsed_s = round(float(elapsed_s or 0.0), 2)
+        self.idle_s = round(float(idle_s or 0.0), 2)
+
+
+def resolve_agent_timeouts(
+    phase_name,
+    active_studios=None,
+    stall_override=None,
+    hard_override=None,
+    poll_override=None,
+):
+    """Return stage- and studio-calibrated anti-hang stall and hard timeout ceilings in seconds."""
+    p = str(phase_name or "").lower()
+    studios = {str(s).lower() for s in (active_studios or [])}
+    heavy_media = bool(studios & {"video_motion", "3d_webgl"})
+
+    if "judge" in p:
+        stall_s, hard_s = 240.0, 480.0
+    elif "stage_1" in p or "director" in p or "grounding" in p:
+        stall_s, hard_s = 300.0, 600.0
+    elif "semi" in p:
+        stall_s, hard_s = 360.0, 900.0
+    elif "synth" in p or "visual_ab" in p:
+        stall_s = 660.0 if heavy_media else 480.0
+        hard_s = 2700.0 if heavy_media else 1800.0
+    elif "compete" in p or "improve" in p:
+        stall_s = 600.0 if heavy_media else 420.0
+        hard_s = 2400.0 if heavy_media else 1500.0
+    else:
+        stall_s, hard_s = 360.0, 1200.0
+
+    if stall_override is not None:
+        try:
+            v = float(stall_override)
+            if v > 0:
+                stall_s = v
+        except (TypeError, ValueError):
+            pass
+    if hard_override is not None:
+        try:
+            v = float(hard_override)
+            if v > 0:
+                hard_s = v
+        except (TypeError, ValueError):
+            pass
+    if hard_s < stall_s:
+        hard_s = stall_s
+
+    poll_s = 10.0
+    if poll_override is not None:
+        try:
+            v = float(poll_override)
+            if v > 0:
+                poll_s = v
+        except (TypeError, ValueError):
+            pass
+    poll_s = min(poll_s, max(0.02, stall_s / 3.0))
+
+    return {
+        "stall_timeout_s": round(stall_s, 3),
+        "hard_timeout_s": round(hard_s, 3),
+        "poll_interval_s": round(poll_s, 3),
+    }
+
+
+def find_agent_transcript_file(run_id, agent_key, brain_dir=BRAIN_DIR_PATH, conv_id=None, max_dirs=80):
+    """Locate an in-flight agent's transcript.jsonl safely via conv_id or recent [ARENA_TAG] header scan."""
+    if not brain_dir or not os.path.isdir(brain_dir):
+        return None
+    real_base = os.path.realpath(brain_dir)
+    cid = str(conv_id or "").strip()
+    if cid and _CONV_ID_SAFE_RE.match(cid) and ".." not in cid:
+        cand = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
+        try:
+            real_c = os.path.realpath(cand)
+            if os.path.commonpath([real_base, real_c]) == real_base and os.path.isfile(real_c):
+                return real_c
+        except (OSError, ValueError):
+            pass
+
+    if not run_id or not agent_key:
+        return None
+    tag_needle = f"[ARENA_TAG run={run_id} agent={agent_key}]"
+    try:
+        dirs = []
+        for name in os.listdir(brain_dir):
+            if not _CONV_ID_SAFE_RE.match(name):
+                continue
+            full = os.path.join(brain_dir, name)
+            if not os.path.isdir(full):
+                continue
+            try:
+                dirs.append((os.path.getmtime(full), full))
+            except OSError:
+                continue
+        dirs.sort(reverse=True)
+    except OSError:
+        return None
+
+    for _, dpath in dirs[:max_dirs]:
+        tr_path = os.path.join(dpath, ".system_generated", "logs", "transcript.jsonl")
+        if not os.path.isfile(tr_path):
+            continue
+        try:
+            with open(tr_path, "rb") as f:
+                head = f.read(6144).decode("utf-8", errors="ignore")
+            if tag_needle in head:
+                return os.path.realpath(tr_path)
+        except OSError:
+            continue
+    return None
+
+
+def read_transcript_progress_signature(transcript_path):
+    """Return lightweight (mtime_ns, size) signature for an agent transcript (None if unavailable)."""
+    if not transcript_path:
+        return None
+    try:
+        st = os.stat(transcript_path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _kill_process_tree_silent(proc):
+    """Kill a timed-out subprocess and all its descendants silently (zero visible window, zero zombies)."""
+    if proc is None:
+        return
+    try:
+        if os.name == "nt" and proc.pid:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=NO_WINDOW_FLAGS,
+            )
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        pass
+
+
+def run_subprocess_bounded(cmd, *, timeout=15, cwd=None, env=None, input_data=None, text=True):
+    """Run a child process silently with strict timeout and guaranteed process-tree cleanup on timeout."""
+    bound = max(0.2, float(timeout))
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=bool(text),
+        creationflags=NO_WINDOW_FLAGS,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input_data, timeout=bound)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree_silent(proc)
+        try:
+            proc.communicate(timeout=1)
+        except Exception:
+            pass
+        raise subprocess.TimeoutExpired(cmd, bound)
+
+
+# ---------------------------------------------------------------------------
+# TELEMETRY TRACKER
+# ---------------------------------------------------------------------------
+
+
+class TelemetryTracker:
+    """Track agent calls, durations, retries, stalls, conversation IDs, declared tools, and cap hits."""
+
+    def __init__(self, start_time=None):
+        self.start_time = start_time if start_time is not None else time.monotonic()
+        self.calls = []
+        self.declared_tools = []
+        self.proof_caps_total = 0
+        self.benchmark_caps_total = 0
+        self.anti_patterns_caught_total = 0
+        self.stalled_agents_total = 0
+
+    def record(
+        self,
+        phase_name,
+        role,
+        model,
+        duration_s,
+        ok,
+        retries=0,
+        conversation_id=None,
+        error=None,
+        type_name="self",
+        stalled=False,
+    ):
+        entry = {
+            "phase": phase_name,
+            "role": role,
+            "model": model,
+            "type_name": str(type_name or "self"),
+            "duration_s": round(float(duration_s), 2),
+            "ok": bool(ok),
+            "retries": int(retries),
+            "conversation_id": conversation_id,
+        }
+        if stalled:
+            entry["stalled"] = True
+            self.stalled_agents_total += 1
+        if error:
+            entry["error"] = strip_long_dashes(str(error))[:220]
+        self.calls.append(entry)
+
+    def add_declared_tools(self, tools):
+        for t in tools or []:
+            s = str(t).strip()
+            if s and s not in self.declared_tools:
+                self.declared_tools.append(s)
+
+    def record_round_caps(self, ranking):
+        self.proof_caps_total += int(ranking.get("proof_caps_triggered", 0))
+        self.benchmark_caps_total += int(ranking.get("benchmark_caps_triggered", 0))
+        self.anti_patterns_caught_total += int(ranking.get("anti_patterns_caught", 0))
+
+    def summary(self):
+        by_phase = {}
+        succeeded = 0
+        failed = 0
+        retries = 0
+        for c in self.calls:
+            p = c["phase"]
+            bucket = by_phase.setdefault(p, {"spawned": 0, "ok": 0, "failed": 0, "duration_s": 0.0})
+            bucket["spawned"] += 1
+            if c["ok"]:
+                bucket["ok"] += 1
+                succeeded += 1
+            else:
+                bucket["failed"] += 1
+                failed += 1
+            bucket["duration_s"] = round(bucket["duration_s"] + c["duration_s"], 2)
+            retries += c["retries"]
+
+        return {
+            "total_agents_spawned": len(self.calls),
+            "agents_succeeded": succeeded,
+            "agents_failed": failed,
+            "stalled_agents_count": self.stalled_agents_total,
+            "total_retries": retries,
+            "total_wall_s": round(time.monotonic() - self.start_time, 2),
+            "proof_caps_triggered": self.proof_caps_total,
+            "benchmark_caps_triggered": self.benchmark_caps_total,
+            "anti_patterns_caught": self.anti_patterns_caught_total,
+            "declared_tools_used": list(self.declared_tools),
+            "by_phase": by_phase,
+            "agent_calls": list(self.calls),
+        }
