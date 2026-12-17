@@ -87,11 +87,12 @@ flowchart LR
 
 ### Core Capabilities
 
-1. **Unbounded Adaptive Parallel Scaling**: Automatically selects 2 to 3 agents for targeted fixes, 4 to 8 for features, or scales to 20 to 50+ parallel specialists with hierarchical 8-10 group synthesis so lead integration never truncates.
-2. **Direct Disjoint Parallel Builders**: Detects multi-file workspace tasks and assigns disjoint `owned_scope` modules with explicit `shared_contracts`, minimizing merge conflicts and round-trip latency.
-3. **Plain-Text Contractor Memos**: Every sub-agent receives clean structured briefs with explicit ownership boundaries and `DON'T / INSTEAD / BECAUSE` constraints rather than noisy JSON dumps.
-4. **Live Mid-Run Steering**: Follow-up messages sent in the chat while a run is active are detected automatically and injected directly into synthesis and revision rounds.
-5. **Zero-Config Portability**: Dynamically discovers installed global, plugin, and project-local skills and MCP servers with zero hardcoded paths. Runtime history and lessons are stored under `~/.gemini/foxswarm/`.
+1. **Built-In Reframe + Sharpen Stage (inspired by [@poteto](https://github.com/poteto))**: Before dispatching workers, Stage 1 applies the `/reframe` and `/sharpen` prompt-engineering workflow (originally created by Lauren Tan / `@poteto` in `pstack` and `poteto/noodle`), surfacing exact domain vocabulary, raw source materials, and objective external verification criteria so sub-agents execute deeper, not just bigger.
+2. **Unbounded Adaptive Parallel Scaling**: Automatically selects 2 to 3 agents for targeted fixes, 4 to 8 for features, or scales to 20 to 50+ parallel specialists with hierarchical 8-10 group synthesis so lead integration never truncates.
+3. **Direct Disjoint Parallel Builders**: Detects multi-file workspace tasks and assigns disjoint `owned_scope` modules with explicit `shared_contracts`, minimizing merge conflicts and round-trip latency.
+4. **Plain-Text Contractor Memos**: Every sub-agent receives clean structured briefs with explicit ownership boundaries and `DON'T / INSTEAD / BECAUSE` constraints rather than noisy JSON dumps.
+5. **Live Mid-Run Steering**: Follow-up messages sent in the chat while a run is active are detected automatically and injected directly into synthesis and revision rounds.
+6. **Zero-Config Portability**: Dynamically discovers installed global, plugin, and project-local skills (including community skill suites) and MCP servers with zero hardcoded paths. Runtime history and lessons are stored under `~/.gemini/foxswarm/`.
 
 ---
 
@@ -176,6 +177,13 @@ python skills/foxswarm/scripts/test_foxswarm.py
 ```
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
+---
+
+## Credits & Acknowledgements
+
+- **Prompt Reframing & Sharpening (`/reframe`, `/sharpen`)**: Inspired by [Lauren Tan (`@poteto`)](https://github.com/poteto) and her open-source work on [poteto/noodle](https://github.com/poteto/noodle) and the `pstack` skills collection (`cursor/plugins`). FoxSwarm embeds the Reframe + Sharpen discipline directly into Stage 1 and automatically discovers compatible local skills installed in your Antigravity environment.
+- **Open-Source Ecosystem**: Works seamlessly alongside community skills and MCP servers (`playwright`, `context7`, `mobbin`, `60fps`, `remotion`, `blender`, `sonarqube`, and more) with zero required dependencies.
 
 ---
 
