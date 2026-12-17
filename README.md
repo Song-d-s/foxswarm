@@ -12,11 +12,17 @@
 **Multi-stage agent orchestration, 0-token preflight verification, and an independent Jury in one self-contained Antigravity plugin.**
 
 <p>
+  <a href="https://antigravity.google">
+    <img src="https://img.shields.io/badge/Built%20for-Google%20Antigravity-181A1F?style=flat-square&logo=google&logoColor=white" alt="Built for Google Antigravity" />
+  </a>
   <a href="https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4">
     <img src="https://img.shields.io/badge/Launch%20Film-36s%20%C2%B7%201080p60-F5A623?style=flat-square&logo=youtube&logoColor=white" alt="Watch 36s Launch Film" />
   </a>
   <a href="https://github.com/YanisYK/foxswarm/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/YanisYK/foxswarm/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" />
+  </a>
+  <a href="https://github.com/YanisYK/foxswarm/stargazers">
+    <img src="https://img.shields.io/github/stars/YanisYK/foxswarm?style=flat-square&color=F5A623&label=Stars" alt="GitHub Stars" />
   </a>
   <a href="CHANGELOG.md">
     <img src="https://img.shields.io/badge/Release-v1.0.0-181A1F?style=flat-square" alt="Release v1.0.0" />
